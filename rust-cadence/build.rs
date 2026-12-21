@@ -31,12 +31,12 @@ fn main() {
         if res_compiled {
             // hexa.rc already embeds 1 24 "hexa.exe.manifest" and VERSIONINFO;
             // disable MSVC auto-manifest generation to prevent CVT1100 duplicate manifest errors.
-            println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
-            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+            println!("cargo:rustc-link-arg-bin=hexa=/MANIFEST:NO");
+            println!("cargo:rustc-link-arg-bin=hexa={}", res_path.display());
         } else {
             // Guarantee requireAdministrator UAC elevation even without rc.exe on PATH
-            println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-            println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:level='requireAdministrator'");
+            println!("cargo:rustc-link-arg-bin=hexa=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg-bin=hexa=/MANIFESTUAC:level='requireAdministrator'");
         }
         return;
     }
@@ -75,7 +75,7 @@ fn main() {
 
     match status {
         Ok(s) if s.success() => {
-            println!("cargo:rustc-link-arg-bins={}", res_obj.display());
+            println!("cargo:rustc-link-arg-bin=hexa={}", res_obj.display());
         }
         Ok(s) => {
             panic!("windres failed with status {s} while compiling hexa.rc");
