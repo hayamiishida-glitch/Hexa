@@ -1,0 +1,650 @@
+import React, { useState } from 'react';
+import {
+  Play,
+  Square,
+  Circle,
+  SkipBack,
+  Repeat,
+  Upload,
+  Undo2,
+  Redo2,
+  SlidersHorizontal,
+  Download,
+  FolderOpen,
+  PanelBottom,
+  PanelLeft,
+  Music2,
+  Plus,
+  ChevronDown,
+} from 'lucide-react';
+import { ProjectData, ScaleId, WorkspacePreferences } from '../types/daw';
+import { beatsToSeconds, formatBarBeatTick, formatTimeMMSS, NOTE_NAMES } from '../utils/music';
+import { formatKeyName, getKeyAtBeat, SCALE_DEFINITIONS } from '../utils/theory';
+
+const MetronomeIcon: React.FC<{ size?: number; active?: boolean }> = ({ size = 14, active }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.85"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M9.5 3.2h5l4.2 16.4a1.2 1.2 0 0 1-1.16 1.5H6.46a1.2 1.2 0 0 1-1.16-1.5L9.5 3.2Z" />
+    <path d="M6.6 16.8h10.8" opacity="0.55" />
+    <line x1="12" y1="16.8" x2={active ? '18.8' : '16.5'} y2={active ? '5.4' : '7.8'} />
+    <rect
+      x={active ? '14.3' : '13.1'}
+      y={active ? '8.4' : '10.1'}
+      width="3.2"
+      height="2.4"
+      rx="0.4"
+      fill="currentColor"
+      stroke="none"
+      transform={`rotate(${active ? 31 : 27} ${active ? '15.9' : '14.7'} ${active ? '9.6' : '11.3'})`}
+    />
+  </svg>
+);
+
+interface TransportBarProps {
+  project: ProjectData;
+  prefs: WorkspacePreferences;
+  isPlaying: boolean;
+  isRecording: boolean;
+  playheadBeat: number;
+  canUndo: boolean;
+  canRedo: boolean;
+  onTogglePlay: () => void;
+  onStop: () => void;
+  onToggleRecord: () => void;
+  onToggleLoop: () => void;
+  onToggleMetronome: () => void;
+  onBpmChange: (bpm: number) => void;
+  onTimeSigChange: (ts: [number, number]) => void;
+  onKeyChange?: (root: number, scale: ScaleId) => void;
+  onAddKeyChangeAtPlayhead?: (root: number, scale: ScaleId) => void;
+  onProjectNameChange: (name: string) => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onToggleBottomDock: () => void;
+  onToggleBrowser: () => void;
+  onOpenCustomize: () => void;
+  onOpenExport: () => void;
+  onOpenProjectMenu: () => void;
+  onImportAudio?: () => void;
+}
+
+export const TransportBar: React.FC<TransportBarProps> = ({
+  project,
+  prefs,
+  isPlaying,
+  isRecording,
+  playheadBeat,
+  canUndo,
+  canRedo,
+  onTogglePlay,
+  onStop,
+  onToggleRecord,
+  onToggleLoop,
+  onToggleMetronome,
+  onBpmChange,
+  onTimeSigChange,
+  onKeyChange,
+  onAddKeyChangeAtPlayhead,
+  onProjectNameChange,
+  onUndo,
+  onRedo,
+  onToggleBottomDock,
+  onToggleBrowser,
+  onOpenCustomize,
+  onOpenExport,
+  onOpenProjectMenu,
+  onImportAudio,
+}) => {
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(project.name);
+  const [showKeyMenu, setShowKeyMenu] = useState(false);
+  const [showHexaMenu, setShowHexaMenu] = useState(false);
+
+  React.useEffect(() => {
+    if (!showHexaMenu && !showKeyMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowHexaMenu(false);
+        setShowKeyMenu(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showHexaMenu, showKeyMenu]);
+
+  const beatsPerBar = project.timeSignature[0];
+  const currentSec = beatsToSeconds(playheadBeat, project.bpm);
+  const activeKey = getKeyAtBeat(project, playheadBeat);
+
+  const commitTitle = () => {
+    setEditingTitle(false);
+    const trimmed = titleDraft.trim();
+    if (trimmed) onProjectNameChange(trimmed);
+    else setTitleDraft(project.name);
+  };
+
+  return (
+    <header
+      className="flex items-center justify-between gap-4 px-3 h-12 shrink-0 select-none border-b"
+      style={{
+        backgroundColor: 'var(--bg-surface)',
+        borderColor: 'var(--border-subtle)',
+      }}
+    >
+      {/* Left Zone: Hexa Brand Logo Menu + Project Name */}
+      <div className="flex items-center gap-3 min-w-0 shrink-0">
+        <div className="relative shrink-0">
+          <button
+            onClick={() => setShowHexaMenu((v) => !v)}
+            className="flex items-center gap-2 px-1.5 py-1 rounded-md hover:bg-[var(--bg-hover)] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            style={{
+              backgroundColor: showHexaMenu ? 'var(--bg-elevated)' : 'transparent',
+            }}
+            aria-haspopup="menu"
+            aria-expanded={showHexaMenu}
+            title="Hexa menu — Project & Export"
+          >
+            {/* Geometric Hexa Logo Mark */}
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M12 2L20.66 7V17L12 22L3.34 17V7L12 2Z"
+                fill="color-mix(in srgb, var(--accent) 18%, transparent)"
+                stroke="var(--accent)"
+                strokeWidth="1.9"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M12 6.8L16.5 9.4V14.6L12 17.2L7.5 14.6V9.4L12 6.8Z"
+                fill="var(--accent)"
+                fillOpacity="0.88"
+              />
+              <path
+                d="M9.6 12H10.9L11.7 9.8L12.6 14.2L13.4 11.4L14.4 12"
+                stroke="var(--accent-contrast)"
+                strokeWidth="1.35"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span
+              className="text-[15px] font-bold tracking-tight whitespace-nowrap"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              Hexa
+            </span>
+            <ChevronDown
+              size={12}
+              style={{
+                color: 'var(--text-muted)',
+                transform: showHexaMenu ? 'rotate(180deg)' : 'rotate(0deg)',
+                transition: 'transform 140ms ease',
+              }}
+            />
+          </button>
+
+          {showHexaMenu && (
+            <>
+              <div
+                className="fixed inset-0 z-[80]"
+                onClick={() => setShowHexaMenu(false)}
+              />
+              <div
+                role="menu"
+                className="absolute left-0 top-full mt-2 z-[90] w-56 p-1.5 rounded-lg border backdrop-blur-md shadow-2xl select-none"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--bg-surface) 94%, transparent)',
+                  borderColor: 'var(--border-strong)',
+                  boxShadow: '0 14px 36px rgba(0, 0, 0, 0.48)',
+                }}
+              >
+                <div
+                  className="px-2.5 pt-1 pb-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] flex items-center justify-between"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <span>Hexa Studio</span>
+                  <span className="font-mono text-[9px] opacity-75">v0.1 Alpha</span>
+                </div>
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setShowHexaMenu(false);
+                    onOpenProjectMenu();
+                  }}
+                  className="flex items-center gap-2.5 w-full px-2.5 py-2 rounded-md text-[12px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer transition-colors text-left"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <FolderOpen size={14} style={{ color: 'var(--text-secondary)' }} />
+                  <div className="flex flex-col min-w-0">
+                    <span className="leading-tight">Project…</span>
+                    <span className="text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                      New, open & save .dawproject
+                    </span>
+                  </div>
+                </button>
+                {onImportAudio && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setShowHexaMenu(false);
+                      onImportAudio();
+                    }}
+                    className="flex items-center gap-2.5 w-full px-2.5 py-2 rounded-md text-[12px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer transition-colors text-left"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <Upload size={14} style={{ color: 'var(--text-secondary)' }} />
+                    <div className="flex flex-col min-w-0">
+                      <span className="leading-tight">Import Audio…</span>
+                      <span className="text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                        Add WAV, MP3, or OGG clip
+                      </span>
+                    </div>
+                  </button>
+                )}
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setShowHexaMenu(false);
+                    onOpenExport();
+                  }}
+                  className="flex items-center gap-2.5 w-full px-2.5 py-2 rounded-md text-[12px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer transition-colors text-left"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <Download size={14} style={{ color: 'var(--accent)' }} />
+                  <div className="flex flex-col min-w-0">
+                    <span className="leading-tight">Export Audio…</span>
+                    <span className="text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                      Render stereo WAV mixdown
+                    </span>
+                  </div>
+                </button>
+                <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setShowHexaMenu(false);
+                    onOpenCustomize();
+                  }}
+                  className="flex items-center gap-2.5 w-full px-2.5 py-1.5 rounded-md text-[12px] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors text-left"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <SlidersHorizontal size={13} />
+                  <span>Customize Interface…</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        <span
+          aria-hidden="true"
+          className="h-4 w-px shrink-0"
+          style={{ backgroundColor: 'var(--border-strong)' }}
+        />
+
+        {editingTitle ? (
+          <input
+            autoFocus
+            value={titleDraft}
+            onChange={(e) => setTitleDraft(e.target.value)}
+            onBlur={commitTitle}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') commitTitle();
+              if (e.key === 'Escape') {
+                setTitleDraft(project.name);
+                setEditingTitle(false);
+              }
+            }}
+            className="text-[13px] font-medium px-1.5 py-0.5 rounded border w-36 outline-none"
+            style={{
+              backgroundColor: 'var(--bg-sunken)',
+              borderColor: 'var(--accent)',
+              color: 'var(--text-primary)',
+            }}
+          />
+        ) : (
+          <button
+            onClick={() => {
+              setTitleDraft(project.name);
+              setEditingTitle(true);
+            }}
+            className="text-[13px] font-medium truncate max-w-[140px] hover:underline whitespace-nowrap shrink-0"
+            style={{ color: 'var(--text-secondary)' }}
+            title="Click to rename project"
+          >
+            {project.name}
+          </button>
+        )}
+
+        <div className="hidden xl:flex items-center gap-0.5 ml-1">
+          <button
+            onClick={onUndo}
+            disabled={!canUndo}
+            className="p-1.5 rounded hover:bg-[var(--bg-hover)] disabled:opacity-30 transition-colors cursor-pointer disabled:cursor-default"
+            title="Undo (Ctrl/Cmd + Z)"
+            aria-label="Undo"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <Undo2 size={14} />
+          </button>
+          <button
+            onClick={onRedo}
+            disabled={!canRedo}
+            className="p-1.5 rounded hover:bg-[var(--bg-hover)] disabled:opacity-30 transition-colors cursor-pointer disabled:cursor-default"
+            title="Redo (Ctrl/Cmd + Shift + Z)"
+            aria-label="Redo"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <Redo2 size={14} />
+          </button>
+        </div>
+      </div>
+
+      {/* Center Zone: Primary Transport + Clock + BPM */}
+      <div className="flex items-center gap-2.5 shrink-0">
+        {/* Transport buttons */}
+        <div
+          className="flex items-center p-0.5 rounded-md border"
+          style={{
+            backgroundColor: 'var(--bg-sunken)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <button
+            onClick={onStop}
+            className="p-1.5 rounded hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+            title="Return to start (Enter)"
+            aria-label="Return to start"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <SkipBack size={14} />
+          </button>
+          <button
+            onClick={onTogglePlay}
+            className="p-1.5 rounded transition-colors cursor-pointer"
+            title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
+            aria-label={isPlaying ? 'Pause' : 'Play'}
+            style={{
+              backgroundColor: isPlaying ? 'var(--accent)' : 'transparent',
+              color: isPlaying ? 'var(--accent-contrast)' : 'var(--text-primary)',
+            }}
+          >
+            {isPlaying ? <Square size={13} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
+          </button>
+          <button
+            onClick={onToggleRecord}
+            className="p-1.5 rounded hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+            title="Record armed or selected track (R)"
+            aria-label="Record"
+            style={{
+              backgroundColor: isRecording ? 'var(--rec-color)' : 'transparent',
+              color: isRecording ? '#ffffff' : 'var(--rec-color)',
+            }}
+          >
+            <Circle size={12} fill="currentColor" />
+          </button>
+        </div>
+
+        {/* Loop, Metronome & Project Key alongside Record / Play / Stop */}
+        <div
+          className="flex items-center gap-1 p-0.5 rounded-md border"
+          style={{
+            backgroundColor: 'var(--bg-sunken)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <button
+            onClick={onToggleLoop}
+            className="p-1.5 rounded border transition-colors cursor-pointer"
+            title="Toggle loop region"
+            aria-label="Toggle loop"
+            style={{
+              backgroundColor: project.loopEnabled ? 'var(--accent-soft)' : 'transparent',
+              borderColor: project.loopEnabled ? 'var(--accent)' : 'transparent',
+              color: project.loopEnabled ? 'var(--accent)' : 'var(--text-secondary)',
+            }}
+          >
+            <Repeat size={14} />
+          </button>
+          <button
+            onClick={onToggleMetronome}
+            className="p-1.5 rounded border transition-colors cursor-pointer"
+            title="Toggle metronome click (M)"
+            aria-label="Toggle metronome"
+            style={{
+              backgroundColor: prefs.metronomeEnabled ? 'var(--accent-soft)' : 'transparent',
+              borderColor: prefs.metronomeEnabled ? 'var(--accent)' : 'transparent',
+              color: prefs.metronomeEnabled ? 'var(--accent)' : 'var(--text-secondary)',
+            }}
+          >
+            <MetronomeIcon size={14} active={prefs.metronomeEnabled} />
+          </button>
+
+          <span
+            aria-hidden="true"
+            className="h-3.5 w-px mx-0.5"
+            style={{ backgroundColor: 'var(--border-strong)' }}
+          />
+
+          {/* Active Musical Key / Scale Selector */}
+          <div className="relative">
+            <button
+              onClick={() => setShowKeyMenu((v) => !v)}
+              className="flex items-center gap-1 px-1.5 py-1 rounded hover:bg-[var(--bg-hover)] text-[11.5px] font-mono font-semibold whitespace-nowrap cursor-pointer transition-colors"
+              style={{
+                color: activeKey.source === 'marker' ? '#b3a6f7' : 'var(--text-primary)',
+              }}
+              title="Project Key & Scale (click to change or add mid-song key change)"
+              aria-label="Key and scale"
+            >
+              <Music2 size={11} style={{ color: activeKey.source === 'marker' ? '#8b7be8' : 'var(--accent)' }} />
+              <span>{formatKeyName(activeKey.root, activeKey.scale, true)}</span>
+            </button>
+
+            {showKeyMenu && (
+              <>
+                <div
+                  className="fixed inset-0 z-[80]"
+                  onClick={() => setShowKeyMenu(false)}
+                />
+                <div
+                  className="absolute left-0 top-full mt-2 z-[90] w-60 p-3 rounded-lg border shadow-2xl select-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-strong)',
+                  }}
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-[0.12em]" style={{ color: 'var(--text-muted)' }}>
+                      Project Key
+                    </span>
+                    {activeKey.source === 'marker' && (
+                      <span className="text-[9.5px] font-mono" style={{ color: '#8b7be8' }}>
+                        Changed at playhead
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-6 gap-1 mb-2.5">
+                    {NOTE_NAMES.map((note, idx) => {
+                      const isRoot = (project.keyRoot ?? 0) === idx;
+                      return (
+                        <button
+                          key={note}
+                          onClick={() => onKeyChange?.(idx, project.scaleId ?? 'major')}
+                          className="py-1 rounded text-[11px] font-mono font-semibold border cursor-pointer transition-colors"
+                          style={{
+                            backgroundColor: isRoot ? 'var(--accent)' : 'var(--bg-sunken)',
+                            borderColor: isRoot ? 'var(--accent)' : 'var(--border-subtle)',
+                            color: isRoot ? 'var(--accent-contrast)' : 'var(--text-primary)',
+                          }}
+                        >
+                          {note}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <label className="flex items-center justify-between gap-2 text-[11px] mb-2.5" style={{ color: 'var(--text-secondary)' }}>
+                    <span>Scale</span>
+                    <select
+                      value={project.scaleId ?? 'major'}
+                      onChange={(e) => onKeyChange?.(project.keyRoot ?? 0, e.target.value as ScaleId)}
+                      className="flex-1 rounded border px-2 py-1 text-[11px] font-mono outline-none cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--bg-sunken)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      {SCALE_DEFINITIONS.map((sc) => (
+                        <option key={sc.id} value={sc.id} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                          {sc.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {onAddKeyChangeAtPlayhead && (
+                    <button
+                      onClick={() => {
+                        const nextRoot = ((activeKey.root + 2) % 12);
+                        onAddKeyChangeAtPlayhead(nextRoot, activeKey.scale);
+                        setShowKeyMenu(false);
+                      }}
+                      className="flex items-center justify-center gap-1.5 w-full py-1.5 rounded-md border text-[11px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <Plus size={12} style={{ color: '#8b7be8' }} />
+                      <span>Add Key Change at Bar {Math.floor(playheadBeat / beatsPerBar) + 1}</span>
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Position & Time Display */}
+        <div
+          className="hidden sm:flex items-center gap-3 px-2.5 py-1 rounded-md border font-mono"
+          style={{
+            backgroundColor: 'var(--bg-sunken)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <span
+            className="text-[13px] font-semibold tabular-nums tracking-tight whitespace-nowrap"
+            style={{ color: 'var(--text-primary)' }}
+            title="Bars.Beats.Sixteenths"
+          >
+            {formatBarBeatTick(playheadBeat, beatsPerBar)}
+          </span>
+          <span
+            className="text-[11px] tabular-nums whitespace-nowrap"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {formatTimeMMSS(currentSec)}
+          </span>
+        </div>
+
+        {/* BPM & Time Signature */}
+        <div
+          className="flex items-center gap-1.5 px-2 py-1 rounded-md border"
+          style={{
+            backgroundColor: 'var(--bg-sunken)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <input
+            type="number"
+            min={40}
+            max={240}
+            value={project.bpm}
+            onChange={(e) => {
+              const val = parseInt(e.target.value, 10);
+              if (!isNaN(val)) onBpmChange(Math.max(40, Math.min(240, val)));
+            }}
+            aria-label="Tempo BPM"
+            className="w-10 bg-transparent text-right font-mono text-[13px] font-semibold tabular-nums outline-none"
+            style={{ color: 'var(--text-primary)' }}
+          />
+          <span className="text-[11px] whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
+            BPM
+          </span>
+          <span
+            aria-hidden="true"
+            className="h-3.5 w-px mx-0.5"
+            style={{ backgroundColor: 'var(--border-strong)' }}
+          />
+          <select
+            value={`${project.timeSignature[0]}/${project.timeSignature[1]}`}
+            onChange={(e) => {
+              const [n, d] = e.target.value.split('/').map(Number);
+              onTimeSigChange([n, d]);
+            }}
+            aria-label="Time signature"
+            className="bg-transparent font-mono text-[12px] outline-none cursor-pointer"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <option value="4/4" style={{ backgroundColor: 'var(--bg-surface)' }}>4/4</option>
+            <option value="3/4" style={{ backgroundColor: 'var(--bg-surface)' }}>3/4</option>
+            <option value="6/8" style={{ backgroundColor: 'var(--bg-surface)' }}>6/8</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Right Zone: Layout + Actions */}
+      <div className="flex items-center gap-2 shrink-0">
+
+        <button
+          onClick={onToggleBrowser}
+          className="p-1.5 rounded border transition-colors cursor-pointer"
+          title="Toggle Side bar"
+          aria-label="Toggle Side bar"
+          style={{
+            backgroundColor: prefs.showBrowser ? 'var(--accent-soft)' : 'transparent',
+            borderColor: prefs.showBrowser ? 'var(--accent)' : 'transparent',
+            color: prefs.showBrowser ? 'var(--accent)' : 'var(--text-secondary)',
+          }}
+        >
+          <PanelLeft size={15} />
+        </button>
+        <button
+          onClick={onToggleBottomDock}
+          className="p-1.5 rounded border transition-colors cursor-pointer"
+          title="Toggle bottom studio dock"
+          aria-label="Toggle bottom dock"
+          style={{
+            backgroundColor: prefs.showBottomDock ? 'var(--accent-soft)' : 'transparent',
+            borderColor: prefs.showBottomDock ? 'var(--accent)' : 'transparent',
+            color: prefs.showBottomDock ? 'var(--accent)' : 'var(--text-secondary)',
+          }}
+        >
+          <PanelBottom size={15} />
+        </button>
+        <button
+          onClick={onOpenCustomize}
+          className="p-1.5 rounded hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+          title="Customize theme & layout"
+          aria-label="Customize interface"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          <SlidersHorizontal size={15} />
+        </button>
+      </div>
+    </header>
+  );
+};

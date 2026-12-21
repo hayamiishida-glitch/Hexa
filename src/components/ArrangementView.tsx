@@ -1,0 +1,3295 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Plus,
+  Scissors,
+  Copy,
+  Trash2,
+  Mic,
+  Upload,
+  ZoomIn,
+  ZoomOut,
+  Volume2,
+  VolumeX,
+  Music,
+  Drum,
+  AudioWaveform,
+  ChevronDown,
+  Headphones,
+  Activity,
+  Music2,
+  Play,
+  RefreshCw,
+} from 'lucide-react';
+import {
+  AutomationLane,
+  AutomationParamId,
+  InstrumentKind,
+  KeyChangeMarker,
+  ProjectData,
+  ScaleId,
+  TimelineClip,
+  TRACK_COLORS,
+  Track,
+  TrackSends,
+  TrackType,
+  WorkspacePreferences,
+} from '../types/daw';
+import { createDefaultTrackSends, INSTRUMENT_LABELS } from '../data/presets';
+import { gainToDb, NOTE_NAMES, snapValue, uid } from '../utils/music';
+import { classifyDragTransfer, classifyDroppedFile, DragItemKind } from '../utils/midiImport';
+import {
+  AUTOMATION_PARAMS,
+  evaluateAutomationLane,
+  formatAutoValue,
+  formatKeyName,
+  getKeyAtBeat,
+  getKeyColor,
+  getSortedKeyChanges,
+  getTrackParamDefaultNorm,
+  SCALE_DEFINITIONS,
+} from '../utils/theory';
+import {
+  ChordSourceMode,
+  DetectedChord,
+  detectChordsFromAudioBuffer,
+  detectChordsFromProjectMidi,
+  formatPitchClass,
+  getChordAtBeat,
+  isPercussionClip,
+  isPercussionTrack,
+  mergeMidiAndAudioChords,
+  prefersFlats,
+} from '../utils/chords';
+import { FloatingScrollbar } from './FloatingScrollbar';
+import { LevelMeter } from './LevelMeter';
+import { AutomationLaneView } from './AutomationLaneView';
+import { audioEngine } from '../audio/engine';
+
+interface LiveTakeInfo {
+  trackId: string;
+  type: 'audio' | 'midi' | 'drum';
+  startBeat: number;
+  clipId?: string;
+}
+
+const LiveAudioTakeWaveform: React.FC<{ pxPerBeat: number }> = ({ pxPerBeat }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    let rafId = 0;
+    const draw = () => {
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const w = Math.max(1, canvas.clientWidth);
+        const h = Math.max(1, canvas.clientHeight);
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, w, h);
+          const rec = audioEngine.getLiveRecordingState();
+          if (rec && rec.peaks.length > 0) {
+            const mid = h * 0.5;
+            const barStep = Math.max(2, rec.stepBeats * pxPerBeat);
+            ctx.fillStyle = '#ff6b72';
+            for (let i = 0; i < rec.peaks.length; i++) {
+              const x = i * barStep;
+              if (x > w) break;
+              const amp = Math.min(1, rec.peaks[i]) * (h * 0.44);
+              const bh = Math.max(2, amp * 2);
+              ctx.fillRect(x, mid - bh * 0.5, Math.max(1.5, barStep * 0.65), bh);
+            }
+          }
+        }
+      }
+      rafId = requestAnimationFrame(draw);
+    };
+    rafId = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(rafId);
+  }, [pxPerBeat]);
+
+  return <canvas ref={canvasRef} className="w-full h-full block" />;
+};
+
+interface ArrangementViewProps {
+  project: ProjectData;
+  prefs: WorkspacePreferences;
+  selectedTrackId: string | null;
+  selectedClipId: string | null;
+  playheadBeat: number;
+  isRecording: boolean;
+  liveTake?: LiveTakeInfo | null;
+  trackLevels: Record<string, number>;
+  trackLevelsStereo?: Record<string, { l: number; r: number }>;
+  inputLevel: number;
+  onSelectTrack: (trackId: string | null) => void;
+  onSelectClip: (trackId: string, clipId: string | null) => void;
+  onOpenClipEditor: (trackId: string, clipId: string) => void;
+  onSeek: (beat: number) => void;
+  onUpdateLoop: (startBeat: number, endBeat: number) => void;
+  onAddTrack: (type: TrackType, instrument?: InstrumentKind) => void;
+  onUpdateTrack: (trackId: string, patch: Partial<Track>) => void;
+  onDeleteTrack: (trackId: string) => void;
+  onDuplicateTrack: (trackId: string) => void;
+  onAddClip: (trackId: string, startBeat: number, durationBeats?: number) => void;
+  onUpdateClip: (trackId: string, clipId: string, patch: Partial<TimelineClip>) => void;
+  onMoveClip: (fromTrackId: string, toTrackId: string, clipId: string, nextStartBeat: number) => void;
+  onSplitClip: () => void;
+  onDuplicateClip: () => void;
+  onDeleteClip: () => void;
+  onImportAudioFile: (trackId: string | null, file: File, startBeat?: number) => void;
+  onImportMidiFile?: (trackId: string | null, file: File, startBeat?: number) => void;
+  onNotify?: (msg: string) => void;
+  onSnapChange: (snap: number) => void;
+  onZoomChange: (zoom: number) => void;
+  onAddBars?: () => void;
+  onAddKeyChange?: (beat: number, root: number, scale: ScaleId) => void;
+  onUpdateKeyChange?: (id: string, patch: Partial<KeyChangeMarker>) => void;
+  onDeleteKeyChange?: (id: string) => void;
+  onTransposeSectionToKey?: (markerId: string) => void;
+  onUpdateAutomation?: (trackId: string, lane: AutomationLane) => void;
+}
+
+const RULER_HEIGHT = 28;
+const KEY_LANE_HEIGHT = 22;
+const CHORD_LANE_HEIGHT = 22;
+const AUTO_LANE_HEIGHT = 60;
+const HEADER_WIDTH = 228;
+
+export const ArrangementView: React.FC<ArrangementViewProps> = ({
+  project,
+  prefs,
+  selectedTrackId,
+  selectedClipId,
+  playheadBeat,
+  isRecording,
+  liveTake = null,
+  trackLevels,
+  trackLevelsStereo,
+  inputLevel,
+  onSelectTrack,
+  onSelectClip,
+  onOpenClipEditor,
+  onSeek,
+  onUpdateLoop,
+  onAddTrack,
+  onUpdateTrack,
+  onDeleteTrack,
+  onDuplicateTrack,
+  onAddClip,
+  onUpdateClip,
+  onMoveClip,
+  onSplitClip,
+  onDuplicateClip,
+  onDeleteClip,
+  onImportAudioFile,
+  onImportMidiFile,
+  onNotify,
+  onSnapChange,
+  onZoomChange,
+  onAddKeyChange,
+  onUpdateKeyChange,
+  onDeleteKeyChange,
+  onTransposeSectionToKey,
+  onUpdateAutomation,
+}) => {
+  const vScrollRef = useRef<HTMLDivElement | null>(null);
+  const hTrackRef = useRef<HTMLDivElement | null>(null);
+  const hThumbRef = useRef<HTMLDivElement | null>(null);
+  const hDragRef = useRef<{ startX: number; startScrollLeft: number; maxScroll: number; maxThumbX: number } | null>(null);
+  const rulerViewportRef = useRef<HTMLDivElement | null>(null);
+  const rulerTrackRef = useRef<HTMLDivElement | null>(null);
+  const keyTrackRef = useRef<HTMLDivElement | null>(null);
+  const chordTrackRef = useRef<HTMLDivElement | null>(null);
+  const lanesViewportRef = useRef<HTMLDivElement | null>(null);
+  const lanesTrackRef = useRef<HTMLDivElement | null>(null);
+  const playheadCapRef = useRef<HTMLDivElement | null>(null);
+  const playheadLineRef = useRef<HTMLDivElement | null>(null);
+  const scrubBeatRef = useRef<number | null>(null);
+  const scrubDirtyRef = useRef(false);
+  const playheadBeatRef = useRef(playheadBeat);
+  const pxPerBeatRef = useRef(prefs.zoomX);
+  const onSeekRef = useRef(onSeek);
+  const scrollLeftRef = useRef(0);
+  const timelineWidthRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const importTargetTrackRef = useRef<string | null>(null);
+
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    kind: 'empty' | 'track' | 'clip';
+    trackId?: string;
+    clipId?: string;
+    beat?: number;
+  } | null>(null);
+  const [editingTrackId, setEditingTrackId] = useState<string | null>(null);
+  const [trackNameDraft, setTrackNameDraft] = useState('');
+  const [dragOverTrackId, setDragOverTrackId] = useState<string | null>(null);
+  const [fileDropPreview, setFileDropPreview] = useState<{
+    kind: Exclude<DragItemKind, 'none'>;
+    targetTrackId: string | null;
+    createTrackType: 'audio' | 'midi' | null;
+    beat: number;
+    valid: boolean;
+    label: string;
+    reason?: string;
+  } | null>(null);
+  const fileDragDepthRef = useRef(0);
+  const [expandedTrackIds, setExpandedTrackIds] = useState<Record<string, boolean>>({});
+  const [autoOpenByTrack, setAutoOpenByTrack] = useState<Record<string, boolean>>({});
+  const [autoParamByTrack, setAutoParamByTrack] = useState<Record<string, AutomationParamId>>({});
+  const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
+  const [keyMenuPos, setKeyMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const keyDragRef = useRef<{ id: string; startX: number; originBeat: number } | null>(null);
+  const [showChords, setShowChords] = useState(true);
+  const [chordSource, setChordSource] = useState<ChordSourceMode>('all');
+  const [audioChords, setAudioChords] = useState<DetectedChord[]>([]);
+  const [audioScanNonce, setAudioScanNonce] = useState(0);
+  const [inspectChordId, setInspectChordId] = useState<string | null>(null);
+  const [inspectChordPos, setInspectChordPos] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    const clearDrag = () => {
+      fileDragDepthRef.current = 0;
+      setDragOverTrackId(null);
+      setFileDropPreview(null);
+    };
+    window.addEventListener('dragend', clearDrag);
+    window.addEventListener('drop', clearDrag);
+    return () => {
+      window.removeEventListener('dragend', clearDrag);
+      window.removeEventListener('drop', clearDrag);
+    };
+  }, []);
+
+  const buildFileDropPreview = (
+    kind: Exclude<DragItemKind, 'none'>,
+    targetTrack: Track | null,
+    beat: number
+  ) => {
+    const cleanBeat = Math.max(0, beat);
+    if (!targetTrack) {
+      return {
+        kind,
+        targetTrackId: null,
+        createTrackType: kind === 'audio' ? ('audio' as const) : kind === 'midi' ? ('midi' as const) : null,
+        beat: cleanBeat,
+        valid: true,
+        label:
+          kind === 'audio'
+            ? '+ New Audio Track'
+            : kind === 'midi'
+            ? '+ New MIDI Track'
+            : '+ New Track (Audio / MIDI)',
+      };
+    }
+
+    if (kind === 'audio') {
+      if (targetTrack.type === 'audio') {
+        return {
+          kind,
+          targetTrackId: targetTrack.id,
+          createTrackType: null,
+          beat: cleanBeat,
+          valid: true,
+          label: 'Drop Audio Clip',
+        };
+      }
+      return {
+        kind,
+        targetTrackId: targetTrack.id,
+        createTrackType: null,
+        beat: cleanBeat,
+        valid: false,
+        label: 'Audio Track Only',
+        reason: 'Drop on an Audio track or empty space below',
+      };
+    }
+
+    if (kind === 'midi') {
+      if (targetTrack.type === 'midi' && targetTrack.id === selectedTrackId) {
+        return {
+          kind,
+          targetTrackId: targetTrack.id,
+          createTrackType: null,
+          beat: cleanBeat,
+          valid: true,
+          label: 'Drop MIDI Clip',
+        };
+      }
+      if (targetTrack.type === 'midi') {
+        return {
+          kind,
+          targetTrackId: targetTrack.id,
+          createTrackType: null,
+          beat: cleanBeat,
+          valid: false,
+          label: 'Select Track First',
+          reason: 'MIDI files can only drop on the selected MIDI track',
+        };
+      }
+      return {
+        kind,
+        targetTrackId: targetTrack.id,
+        createTrackType: null,
+        beat: cleanBeat,
+        valid: false,
+        label: 'MIDI Track Only',
+        reason: 'Drop on the selected MIDI track or empty space below',
+      };
+    }
+
+    // Unknown MIME during dragover (common for .mid/.flac/.m4a on some OSes)
+    if (targetTrack.type === 'audio') {
+      return {
+        kind,
+        targetTrackId: targetTrack.id,
+        createTrackType: null,
+        beat: cleanBeat,
+        valid: true,
+        label: 'Drop Audio File',
+      };
+    }
+    if (targetTrack.type === 'midi' && targetTrack.id === selectedTrackId) {
+      return {
+        kind,
+        targetTrackId: targetTrack.id,
+        createTrackType: null,
+        beat: cleanBeat,
+        valid: true,
+        label: 'Drop MIDI File',
+      };
+    }
+    return {
+      kind,
+      targetTrackId: targetTrack.id,
+      createTrackType: null,
+      beat: cleanBeat,
+      valid: false,
+      label: targetTrack.type === 'midi' ? 'Select MIDI Track' : 'Audio / MIDI Track',
+      reason:
+        targetTrack.type === 'midi'
+          ? 'Select this MIDI track first to drop a MIDI file'
+          : 'Drop on an Audio track, selected MIDI track, or empty space',
+    };
+  };
+
+  const handleFileDropOnTarget = (
+    e: React.DragEvent,
+    targetTrack: Track | null,
+    beat: number
+  ) => {
+    const kind = classifyDragTransfer(e.dataTransfer);
+    if (kind === 'none') return;
+    e.preventDefault();
+    e.stopPropagation();
+    fileDragDepthRef.current = 0;
+    setDragOverTrackId(null);
+    setFileDropPreview(null);
+
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    const realKind = classifyDroppedFile(file);
+    if (realKind === 'unsupported') {
+      onNotify?.('Unsupported file. Drop an audio (.wav, .mp3, .ogg, .flac, .m4a) or MIDI (.mid, .midi) file.');
+      return;
+    }
+
+    const cleanBeat = Math.max(0, beat);
+    if (!targetTrack) {
+      if (realKind === 'audio') {
+        onImportAudioFile(null, file, cleanBeat);
+      } else {
+        onImportMidiFile?.(null, file, cleanBeat);
+      }
+      return;
+    }
+
+    if (realKind === 'audio') {
+      if (targetTrack.type !== 'audio') {
+        onNotify?.('Audio files can only be dropped on an Audio track or empty space below.');
+        return;
+      }
+      onImportAudioFile(targetTrack.id, file, cleanBeat);
+      return;
+    }
+
+    // MIDI file strictly requires dropping onto the currently selected MIDI track
+    if (targetTrack.type !== 'midi') {
+      onNotify?.('MIDI files can only be dropped on the selected MIDI track or empty space below.');
+      return;
+    }
+    if (targetTrack.id !== selectedTrackId) {
+      onNotify?.(`Select "${targetTrack.name}" first to drop a MIDI file on it.`);
+      return;
+    }
+    onImportMidiFile?.(targetTrack.id, file, cleanBeat);
+  };
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    const onScroll = () => setContextMenu(null);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onScroll);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onScroll);
+    };
+  }, [contextMenu]);
+
+  const openContextMenu = (
+    e: React.MouseEvent,
+    menu: Omit<{ x: number; y: number; kind: 'empty' | 'track' | 'clip'; trackId?: string; clipId?: string; beat?: number }, 'x' | 'y'>
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({ x: e.clientX, y: e.clientY, ...menu });
+  };
+
+  const toggleTrackExpanded = (trackId: string) => {
+    setExpandedTrackIds((prev) => ({ ...prev, [trackId]: !prev[trackId] }));
+  };
+
+  const toggleTrackAutomation = (trackId: string) => {
+    setAutoOpenByTrack((prev) => ({ ...prev, [trackId]: !prev[trackId] }));
+  };
+
+  const getOrInitAutomationLane = (track: Track, param: AutomationParamId): AutomationLane => {
+    const existing = (track.automation || []).find((l) => l.param === param);
+    if (existing) return existing;
+    return {
+      id: uid('auto'),
+      param,
+      enabled: true,
+      points: [],
+    };
+  };
+
+  const updateTrackSend = (
+    track: Track,
+    which: 'reverb' | 'delay',
+    patch: Partial<{ enabled: boolean; amount: number }>
+  ) => {
+    const base: TrackSends = {
+      reverb: track.sends?.reverb ?? createDefaultTrackSends().reverb,
+      delay: track.sends?.delay ?? createDefaultTrackSends().delay,
+    };
+    onUpdateTrack(track.id, {
+      sends: {
+        ...base,
+        [which]: {
+          ...base[which],
+          ...patch,
+        },
+      },
+    });
+  };
+
+  const getHorizontalMetrics = () => {
+    const vpW = lanesViewportRef.current?.clientWidth || rulerViewportRef.current?.clientWidth || 1;
+    const totalW = Math.max(vpW, timelineWidthRef.current);
+    const maxScroll = Math.max(0, totalW - vpW);
+    const trackW = Math.max(1, (hTrackRef.current?.clientWidth || vpW) - 6);
+    const ratio = Math.min(1, vpW / Math.max(1, totalW));
+    const thumbW = maxScroll <= 0 ? trackW : Math.max(44, Math.min(trackW, trackW * ratio));
+    const maxThumbX = Math.max(0, trackW - thumbW);
+    return { vpW, totalW, maxScroll, trackW, thumbW, maxThumbX };
+  };
+
+  const applyHorizontalScroll = (nextLeft: number) => {
+    const { maxScroll, thumbW, maxThumbX } = getHorizontalMetrics();
+    const clamped = Math.max(0, Math.min(maxScroll, nextLeft));
+    scrollLeftRef.current = clamped;
+    const t = `translate3d(${-clamped}px, 0, 0)`;
+    if (rulerTrackRef.current) rulerTrackRef.current.style.transform = t;
+    if (keyTrackRef.current) keyTrackRef.current.style.transform = t;
+    if (chordTrackRef.current) chordTrackRef.current.style.transform = t;
+    if (lanesTrackRef.current) lanesTrackRef.current.style.transform = t;
+    if (hThumbRef.current) {
+      const x = maxScroll > 0 ? (clamped / maxScroll) * maxThumbX : 0;
+      hThumbRef.current.style.width = `${thumbW}px`;
+      hThumbRef.current.style.transform = `translate3d(${x}px, 0, 0)`;
+      hThumbRef.current.style.opacity = maxScroll > 0 ? '0.92' : '0.4';
+    }
+  };
+
+  const handleHThumbPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const { maxScroll, maxThumbX } = getHorizontalMetrics();
+    if (maxScroll <= 0) return;
+    hDragRef.current = {
+      startX: e.clientX,
+      startScrollLeft: scrollLeftRef.current,
+      maxScroll,
+      maxThumbX: Math.max(1, maxThumbX),
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    e.currentTarget.style.backgroundColor = 'var(--accent)';
+  };
+
+  const handleHThumbPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!hDragRef.current) return;
+    const dx = e.clientX - hDragRef.current.startX;
+    const scrollDelta = (dx / hDragRef.current.maxThumbX) * hDragRef.current.maxScroll;
+    applyHorizontalScroll(hDragRef.current.startScrollLeft + scrollDelta);
+  };
+
+  const handleHThumbPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!hDragRef.current) return;
+    hDragRef.current = null;
+    e.currentTarget.style.backgroundColor = 'var(--text-muted)';
+  };
+
+  const handleHTrackPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.target === hThumbRef.current) return;
+    const track = hTrackRef.current;
+    if (!track) return;
+    const rect = track.getBoundingClientRect();
+    const { maxScroll, thumbW, maxThumbX } = getHorizontalMetrics();
+    if (maxScroll <= 0) return;
+    const targetThumbX = Math.max(0, Math.min(maxThumbX, e.clientX - rect.left - 3 - thumbW * 0.5));
+    const nextLeft = maxThumbX > 0 ? (targetThumbX / maxThumbX) * maxScroll : 0;
+    applyHorizontalScroll(nextLeft);
+  };
+
+  // Route trackpad horizontal wheel (deltaX) and Shift+Wheel smoothly into timeline horizontal scroll
+  useEffect(() => {
+    const targets = [rulerViewportRef.current, lanesViewportRef.current, hTrackRef.current].filter(
+      (n): n is HTMLDivElement => Boolean(n)
+    );
+    if (targets.length === 0) return;
+
+    const onWheel = (e: WheelEvent) => {
+      const horizontalDelta = e.shiftKey && Math.abs(e.deltaX) < Math.abs(e.deltaY)
+        ? e.deltaY
+        : e.deltaX;
+      if (horizontalDelta !== 0) {
+        e.preventDefault();
+        applyHorizontalScroll(scrollLeftRef.current + horizontalDelta);
+      }
+    };
+
+    const ro = new ResizeObserver(() => {
+      applyHorizontalScroll(scrollLeftRef.current);
+    });
+    if (lanesViewportRef.current) ro.observe(lanesViewportRef.current);
+    if (hTrackRef.current) ro.observe(hTrackRef.current);
+
+    applyHorizontalScroll(scrollLeftRef.current);
+
+    targets.forEach((el) => el.addEventListener('wheel', onWheel, { passive: false }));
+    return () => {
+      targets.forEach((el) => el.removeEventListener('wheel', onWheel));
+      ro.disconnect();
+    };
+  }, []);
+
+  const [dragPreview, setDragPreview] = useState<{
+    clipId: string;
+    sourceTrackId: string;
+    targetTrackId: string;
+    clipName: string;
+    clipType: TimelineClip['type'];
+    durationBeats: number;
+    startBeat: number;
+    valid: boolean;
+  } | null>(null);
+
+  const dragStateRef = useRef<{
+    mode: 'move' | 'resize' | 'loop-start' | 'loop-end' | 'scrub';
+    trackId?: string;
+    clipId?: string;
+    clipName?: string;
+    clipType?: TimelineClip['type'];
+    startX: number;
+    startY: number;
+    originBeat: number;
+    originDur?: number;
+    targetTrackId?: string;
+    currentBeat?: number;
+    valid?: boolean;
+    moved?: boolean;
+  } | null>(null);
+  const justDraggedRef = useRef(false);
+
+  const beatsPerBar = project.timeSignature[0];
+  const furthestClipEndBeat = project.tracks.reduce((max, tr) => {
+    const trMax = tr.clips.reduce((cm, c) => Math.max(cm, c.startBeat + c.durationBeats), 0);
+    return Math.max(max, trMax);
+  }, 0);
+  const furthestClipBar = Math.ceil(furthestClipEndBeat / beatsPerBar);
+  const loopEndBar = project.loopEnabled ? Math.ceil(project.loopEndBeat / beatsPerBar) : 0;
+  const playheadBar = Math.ceil(
+    (playheadBeat + (isRecording ? beatsPerBar * 8 : beatsPerBar * 2)) / beatsPerBar
+  );
+  const dragEndBar = dragPreview
+    ? Math.ceil((dragPreview.startBeat + dragPreview.durationBeats) / beatsPerBar)
+    : 0;
+  const adaptiveBars = Math.max(
+    16,
+    project.totalBars,
+    furthestClipBar + 4,
+    loopEndBar + 2,
+    playheadBar,
+    dragEndBar + 2
+  );
+  const totalBeats = adaptiveBars * beatsPerBar;
+  const pxPerBeat = prefs.zoomX;
+  pxPerBeatRef.current = pxPerBeat;
+  playheadBeatRef.current = playheadBeat;
+  onSeekRef.current = onSeek;
+  const timelineWidth = Math.max(960, totalBeats * pxPerBeat + 80);
+  timelineWidthRef.current = timelineWidth;
+
+  const applyPlayheadDomPosition = (beat: number) => {
+    const t = `translate3d(${beat * pxPerBeatRef.current}px, 0, 0) translateX(-50%)`;
+    if (playheadCapRef.current) playheadCapRef.current.style.transform = t;
+    if (playheadLineRef.current) playheadLineRef.current.style.transform = t;
+  };
+
+  // Drive the insert marker (playhead) smoothly at 60Hz+ directly on the GPU compositor
+  useEffect(() => {
+    let rafId = 0;
+    const tick = () => {
+      if (scrubBeatRef.current !== null) {
+        const sb = scrubBeatRef.current;
+        applyPlayheadDomPosition(sb);
+        if (scrubDirtyRef.current) {
+          scrubDirtyRef.current = false;
+          onSeekRef.current(sb);
+        }
+      } else {
+        const beat = audioEngine.getIsPlaying()
+          ? audioEngine.getSmoothPlayheadBeat()
+          : playheadBeatRef.current;
+        applyPlayheadDomPosition(beat);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  useEffect(() => {
+    applyHorizontalScroll(scrollLeftRef.current);
+  }, [timelineWidth, prefs.showTrackHeaders]);
+
+  // Smooth horizontal auto-follow while recording so infinite takes stay in view
+  useEffect(() => {
+    if (!isRecording) return;
+    const vpW = lanesViewportRef.current?.clientWidth || rulerViewportRef.current?.clientWidth || 0;
+    if (vpW <= 0) return;
+    const playheadX = playheadBeat * pxPerBeat;
+    const rightMargin = Math.min(180, vpW * 0.22);
+    if (playheadX - scrollLeftRef.current > vpW - rightMargin) {
+      applyHorizontalScroll(playheadX - (vpW - rightMargin));
+    }
+  }, [isRecording, playheadBeat, pxPerBeat]);
+
+  const rowHeight =
+    prefs.density === 'compact' ? 54 : prefs.density === 'spacious' ? 84 : 68;
+  const expandedExtraHeight = 96;
+  const getMainTrackHeight = (trackId: string) =>
+    expandedTrackIds[trackId] ? rowHeight + expandedExtraHeight : rowHeight;
+  const getTrackHeight = (trackId: string) =>
+    getMainTrackHeight(trackId) + (autoOpenByTrack[trackId] ? AUTO_LANE_HEIGHT : 0);
+  const sortedKeyChanges = getSortedKeyChanges(project);
+
+  // Instantaneous MIDI chord detection (re-runs smoothly as notes are recorded or edited)
+  const midiChords = React.useMemo(() => {
+    if (!showChords || chordSource === 'audio') return [];
+    const specificTrack =
+      chordSource !== 'all' && chordSource !== 'midi'
+        ? project.tracks.find((t) => t.id === chordSource)
+        : undefined;
+    if (specificTrack && specificTrack.type !== 'midi') return [];
+    return detectChordsFromProjectMidi(project, specificTrack?.id);
+  }, [
+    showChords,
+    chordSource,
+    project.tracks,
+    project.keyRoot,
+    project.scaleId,
+    project.keyChanges,
+  ]);
+
+  // Signature for tonal audio clips so chromagram analysis skips drums/percussion and runs only when needed
+  const audioClipSignature = project.tracks
+    .filter((t) => t.type === 'audio' && !t.muted && !isPercussionTrack(t))
+    .map(
+      (t) =>
+        `${t.id}:${t.clips
+          .filter((c) => !isPercussionClip(c))
+          .map((c) => `${c.id}@${c.startBeat}+${c.durationBeats}#${c.audioId || ''}`)
+          .join(',')}`
+    )
+    .join('|');
+  const hasAudioClips = audioClipSignature.includes('#aud_');
+
+  useEffect(() => {
+    if (!showChords || chordSource === 'midi') {
+      setAudioChords([]);
+      return;
+    }
+    const specificTrack =
+      chordSource !== 'all' && chordSource !== 'audio'
+        ? project.tracks.find((t) => t.id === chordSource)
+        : undefined;
+    if (specificTrack && (specificTrack.type !== 'audio' || isPercussionTrack(specificTrack))) {
+      setAudioChords([]);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      const found: DetectedChord[] = [];
+      for (const tr of project.tracks) {
+        if (tr.type !== 'audio' || isPercussionTrack(tr)) continue;
+        if (specificTrack ? tr.id !== specificTrack.id : tr.muted) continue;
+        for (const clip of tr.clips) {
+          if (isPercussionClip(clip) || !clip.audioId) continue;
+          const buf = audioEngine.getAudioBuffer(clip.audioId);
+          if (!buf) continue;
+          const detected = detectChordsFromAudioBuffer(
+            buf,
+            clip.startBeat,
+            clip.durationBeats,
+            clip.audioOffsetSec || 0,
+            project.bpm,
+            project,
+            clip.id
+          );
+          found.push(...detected);
+        }
+      }
+      if (!cancelled) setAudioChords(found);
+    }, 60);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    showChords,
+    chordSource,
+    audioClipSignature,
+    audioScanNonce,
+    project.bpm,
+    project.keyRoot,
+    project.scaleId,
+    project.keyChanges,
+  ]);
+
+  const detectedChords = React.useMemo(() => {
+    if (!showChords) return [];
+    if (chordSource === 'midi') return midiChords;
+    if (chordSource === 'audio') return audioChords;
+    return mergeMidiAndAudioChords(midiChords, audioChords);
+  }, [showChords, chordSource, midiChords, audioChords]);
+
+  const activeChordAtPlayhead = React.useMemo(
+    () => getChordAtBeat(detectedChords, playheadBeat),
+    [detectedChords, playheadBeat]
+  );
+
+  const trackAtClientY = (clientY: number): Track | null => {
+    const el = vScrollRef.current;
+    if (!el || project.tracks.length === 0) return null;
+    const rect = el.getBoundingClientRect();
+    const yInTimeline = clientY - rect.top + el.scrollTop;
+    if (yInTimeline < 0) return project.tracks[0];
+    let acc = 0;
+    for (const tr of project.tracks) {
+      const h = getTrackHeight(tr.id);
+      if (yInTimeline >= acc && yInTimeline < acc + h) {
+        return tr;
+      }
+      acc += h;
+    }
+    return project.tracks[project.tracks.length - 1];
+  };
+
+  const trackOffsetTop = (trackId: string): number => {
+    let acc = 0;
+    for (const tr of project.tracks) {
+      if (tr.id === trackId) return acc;
+      acc += getTrackHeight(tr.id);
+    }
+    return 0;
+  };
+
+  const beatFromClientX = (clientX: number): number => {
+    const el = lanesViewportRef.current || rulerViewportRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    const x = clientX - rect.left + scrollLeftRef.current;
+    return Math.max(0, x / pxPerBeat);
+  };
+
+  const startScrubAt = (e: React.PointerEvent, captureEl?: HTMLElement | null) => {
+    const beat = Math.max(0, beatFromClientX(e.clientX));
+    scrubBeatRef.current = beat;
+    scrubDirtyRef.current = false;
+    applyPlayheadDomPosition(beat);
+    onSeekRef.current(beat);
+    if (captureEl) {
+      try {
+        captureEl.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if element cannot capture
+      }
+    }
+    dragStateRef.current = {
+      mode: 'scrub',
+      startX: e.clientX,
+      startY: e.clientY,
+      originBeat: beat,
+    };
+  };
+
+  const handleRulerPointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    startScrubAt(e, e.currentTarget as HTMLElement);
+  };
+
+  const handleLoopHandleDown = (e: React.PointerEvent, which: 'loop-start' | 'loop-end') => {
+    e.stopPropagation();
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dragStateRef.current = {
+      mode: which,
+      startX: e.clientX,
+      startY: e.clientY,
+      originBeat: which === 'loop-start' ? project.loopStartBeat : project.loopEndBeat,
+    };
+  };
+
+  const handleClipPointerDown = (
+    e: React.PointerEvent,
+    track: Track,
+    clip: TimelineClip,
+    mode: 'move' | 'resize'
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    justDraggedRef.current = false;
+    onSelectTrack(track.id);
+    onSelectClip(track.id, clip.id);
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dragStateRef.current = {
+      mode,
+      trackId: track.id,
+      clipId: clip.id,
+      clipName: clip.name,
+      clipType: clip.type,
+      startX: e.clientX,
+      startY: e.clientY,
+      originBeat: clip.startBeat,
+      originDur: clip.durationBeats,
+      targetTrackId: track.id,
+      currentBeat: clip.startBeat,
+      valid: true,
+      moved: false,
+    };
+  };
+
+  const handleGlobalPointerMove = (e: React.PointerEvent) => {
+    if (keyDragRef.current) {
+      const kd = keyDragRef.current;
+      const dBeats = (e.clientX - kd.startX) / pxPerBeat;
+      const snapped = Math.max(beatsPerBar * 0.25, snapValue(kd.originBeat + dBeats, prefs.snapBeats || beatsPerBar));
+      onUpdateKeyChange?.(kd.id, { beat: snapped });
+      return;
+    }
+    const d = dragStateRef.current;
+    if (!d) return;
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY;
+    const dBeats = dx / pxPerBeat;
+
+    if (d.mode === 'scrub') {
+      const beat = Math.max(0, beatFromClientX(e.clientX));
+      scrubBeatRef.current = beat;
+      scrubDirtyRef.current = true;
+      applyPlayheadDomPosition(beat);
+      return;
+    }
+
+    if (d.mode === 'loop-start') {
+      const next = snapValue(d.originBeat + dBeats, prefs.snapBeats || 1);
+      onUpdateLoop(Math.max(0, Math.min(project.loopEndBeat - 1, next)), project.loopEndBeat);
+      return;
+    }
+
+    if (d.mode === 'loop-end') {
+      const next = snapValue(d.originBeat + dBeats, prefs.snapBeats || 1);
+      onUpdateLoop(project.loopStartBeat, Math.max(project.loopStartBeat + 1, next));
+      return;
+    }
+
+    if (d.mode === 'move' && d.trackId && d.clipId && d.clipType) {
+      if (!d.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) {
+        return;
+      }
+      d.moved = true;
+      const nextStart = Math.max(0, snapValue(d.originBeat + dBeats, prefs.snapBeats));
+      const hoveredTrack = trackAtClientY(e.clientY);
+      const targetTrackId = hoveredTrack?.id ?? d.trackId;
+      const valid = (hoveredTrack?.type ?? d.clipType) === d.clipType;
+      d.targetTrackId = targetTrackId;
+      d.currentBeat = nextStart;
+      d.valid = valid;
+
+      setDragPreview({
+        clipId: d.clipId,
+        sourceTrackId: d.trackId,
+        targetTrackId,
+        clipName: d.clipName || 'Clip',
+        clipType: d.clipType,
+        durationBeats: d.originDur ?? 4,
+        startBeat: nextStart,
+        valid,
+      });
+      return;
+    }
+
+    if (d.mode === 'resize' && d.trackId && d.clipId && typeof d.originDur === 'number') {
+      const rawDur = d.originDur + dBeats;
+      const snapped = prefs.snapBeats ? Math.round(rawDur / prefs.snapBeats) * prefs.snapBeats : rawDur;
+      onUpdateClip(d.trackId, d.clipId, {
+        durationBeats: Math.max(0.5, snapped),
+      });
+    }
+  };
+
+  const handleGlobalPointerUp = () => {
+    keyDragRef.current = null;
+    const d = dragStateRef.current;
+    if (d && d.mode === 'scrub' && scrubBeatRef.current !== null) {
+      const finalBeat = scrubBeatRef.current;
+      scrubBeatRef.current = null;
+      scrubDirtyRef.current = false;
+      applyPlayheadDomPosition(finalBeat);
+      onSeekRef.current(finalBeat);
+      dragStateRef.current = null;
+      return;
+    }
+    if (
+      d &&
+      d.mode === 'move' &&
+      d.moved &&
+      d.trackId &&
+      d.clipId &&
+      d.targetTrackId &&
+      typeof d.currentBeat === 'number'
+    ) {
+      if (d.valid) {
+        justDraggedRef.current = true;
+        onMoveClip(d.trackId, d.targetTrackId, d.clipId, d.currentBeat);
+      } else {
+        justDraggedRef.current = true;
+      }
+    }
+    dragStateRef.current = null;
+    setDragPreview(null);
+  };
+
+  const triggerAudioUpload = (trackId: string) => {
+    importTargetTrackRef.current = trackId;
+    fileInputRef.current?.click();
+  };
+
+  const renderClipPreview = (clip: TimelineClip, color: string) => {
+    if (clip.type === 'audio' && clip.peaks && clip.peaks.length > 0) {
+      const peaks = clip.peaks;
+      const barCount = Math.min(peaks.length, 160);
+      const step = peaks.length / barCount;
+      return (
+        <svg
+          className="w-full h-full pointer-events-none"
+          viewBox={`0 0 ${barCount} 40`}
+          preserveAspectRatio="none"
+        >
+          {Array.from({ length: barCount }).map((_, i) => {
+            const p = peaks[Math.floor(i * step)] || 0;
+            const h = Math.max(1.5, p * 34);
+            return (
+              <rect
+                key={i}
+                x={i + 0.15}
+                y={20 - h / 2}
+                width={0.65}
+                height={h}
+                rx={0.2}
+                fill={color}
+                fillOpacity={0.78}
+              />
+            );
+          })}
+        </svg>
+      );
+    }
+
+    if (!clip.notes || clip.notes.length === 0) {
+      return (
+        <div
+          className="flex items-center justify-center w-full h-full text-[10px] pointer-events-none"
+          style={{ color: 'var(--text-muted)' }}
+        >
+          Double-click to edit
+        </div>
+      );
+    }
+
+    const pitches = clip.notes.map((n) => n.pitch);
+    const minP = Math.min(...pitches) - 2;
+    const maxP = Math.max(...pitches) + 2;
+    const range = Math.max(8, maxP - minP);
+
+    return (
+      <svg
+        className="w-full h-full pointer-events-none"
+        viewBox={`0 0 ${Math.max(1, clip.durationBeats)} ${range}`}
+        preserveAspectRatio="none"
+      >
+        {clip.notes.map((note) => {
+          const y = range - (note.pitch - minP) - 1;
+          return (
+            <rect
+              key={note.id}
+              x={note.startBeat}
+              y={Math.max(0, y)}
+              width={Math.max(0.12, note.durationBeats * 0.94)}
+              height={clip.type === 'drum' ? Math.max(0.65, range * 0.08) : Math.max(0.8, range * 0.09)}
+              rx={0.08}
+              fill={color}
+              fillOpacity={0.45 + note.velocity * 0.55}
+            />
+          );
+        })}
+      </svg>
+    );
+  };
+
+  return (
+    <div
+      className="flex flex-col flex-1 min-h-0 overflow-hidden select-none"
+      style={{ backgroundColor: 'var(--bg-canvas)' }}
+      onPointerMove={handleGlobalPointerMove}
+      onPointerUp={handleGlobalPointerUp}
+      onPointerCancel={handleGlobalPointerUp}
+    >
+      {/* Hidden file input for audio import */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="audio/*"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          const tid = importTargetTrackRef.current;
+          if (file && tid) {
+            onImportAudioFile(tid, file);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {/* Fixed Top Row: Corner Header + Measure Ruler */}
+      <div
+        className="flex shrink-0 border-b"
+        style={{
+          height: RULER_HEIGHT,
+          borderColor: 'var(--border-subtle)',
+          backgroundColor: 'var(--bg-elevated)',
+        }}
+      >
+        {prefs.showTrackHeaders && (
+          <div
+            className="flex items-center justify-between px-3 shrink-0 border-r text-[11px] font-medium"
+            style={{
+              width: HEADER_WIDTH,
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            <span>Tracks ({project.tracks.length})</span>
+            <span className="font-mono text-[10px]">Vol / M / S</span>
+          </div>
+        )}
+
+        <div
+          ref={rulerViewportRef}
+          onPointerDown={handleRulerPointerDown}
+          className="relative flex-1 min-w-0 overflow-hidden cursor-pointer"
+          style={{ backgroundColor: 'var(--bg-elevated)' }}
+        >
+          <div
+            ref={rulerTrackRef}
+            className="relative h-full will-change-transform"
+            style={{
+              width: timelineWidth,
+              transform: `translate3d(${-scrollLeftRef.current}px, 0, 0)`,
+            }}
+          >
+            {/* Loop Region Bracket */}
+            {project.loopEnabled && (
+              <div
+                className="absolute top-0 bottom-0"
+                style={{
+                  left: project.loopStartBeat * pxPerBeat,
+                  width: Math.max(12, (project.loopEndBeat - project.loopStartBeat) * pxPerBeat),
+                  backgroundColor: 'var(--accent-soft)',
+                  borderTop: '2px solid var(--accent)',
+                }}
+              >
+                <div
+                  onPointerDown={(e) => handleLoopHandleDown(e, 'loop-start')}
+                  className="absolute left-0 top-0 bottom-0 w-2.5 cursor-ew-resize hover:bg-[var(--accent)] opacity-75"
+                  title="Drag loop start"
+                />
+                <div
+                  onPointerDown={(e) => handleLoopHandleDown(e, 'loop-end')}
+                  className="absolute right-0 top-0 bottom-0 w-2.5 cursor-ew-resize hover:bg-[var(--accent)] opacity-75"
+                  title="Drag loop end"
+                />
+              </div>
+            )}
+
+            {/* Bar numbers & tick marks (adaptive length, scales smoothly for long recordings) */}
+            {Array.from({ length: adaptiveBars }).map((_, barIdx) => {
+              const left = barIdx * beatsPerBar * pxPerBeat;
+              // Thin out bar labels automatically when zoomed way out on very long recordings
+              const barPx = beatsPerBar * pxPerBeat;
+              const labelStep = barPx < 24 ? 4 : barPx < 44 ? 2 : 1;
+              if (barIdx % labelStep !== 0) return null;
+              return (
+                <div
+                  key={barIdx}
+                  className="absolute top-0 bottom-0 pointer-events-none"
+                  style={{ left }}
+                >
+                  <div
+                    className="h-full w-px"
+                    style={{ backgroundColor: 'var(--grid-bar)' }}
+                  />
+                  <span
+                    className="absolute top-1 left-1.5 font-mono text-[10px] font-medium tabular-nums"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    {barIdx + 1}
+                  </span>
+                  {pxPerBeat >= 32 &&
+                    Array.from({ length: beatsPerBar - 1 }).map((__, b) => (
+                      <div
+                        key={b}
+                        className="absolute bottom-0 w-px h-2"
+                        style={{
+                          left: (b + 1) * pxPerBeat,
+                          backgroundColor: 'var(--border-strong)',
+                        }}
+                      />
+                    ))}
+                </div>
+              );
+            })}
+
+            {/* Symmetrical Playhead Insert Marker Cap inside Ruler */}
+            <div
+              ref={playheadCapRef}
+              className="absolute bottom-[-1px] left-0 z-30 pointer-events-none flex items-end justify-center will-change-transform"
+              style={{
+                transform: `translate3d(${playheadBeat * pxPerBeat}px, 0, 0) translateX(-50%)`,
+                filter: `drop-shadow(0 1px 3px color-mix(in srgb, ${isRecording ? 'var(--rec-color)' : 'var(--accent)'} 45%, rgba(0,0,0,0.45)))`,
+              }}
+            >
+              <svg width="13" height="12" viewBox="0 0 13 12" fill="none" aria-hidden="true">
+                <path
+                  d="M2.5 1.5H10.5C11.0523 1.5 11.5 1.94772 11.5 2.5V6.2L6.5 11.2L1.5 6.2V2.5C1.5 1.94772 1.94772 1.5 2.5 1.5Z"
+                  fill={isRecording ? 'var(--rec-color)' : 'var(--accent)'}
+                  stroke="rgba(0,0,0,0.45)"
+                  strokeWidth="0.9"
+                  strokeLinejoin="round"
+                />
+                <line x1="6.5" y1="3.4" x2="6.5" y2="7.1" stroke="rgba(255,255,255,0.65)" strokeWidth="1" strokeLinecap="round" />
+              </svg>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Synced Key Signature & Pro Tools-style Detected Chord Track */}
+      <div
+        className="flex flex-col shrink-0 border-b"
+        style={{
+          borderColor: 'var(--border-subtle)',
+          backgroundColor: 'var(--bg-sunken)',
+        }}
+      >
+        {/* Row 1: Key Signature & Mid-Song Key Changes */}
+        <div className="flex shrink-0" style={{ height: KEY_LANE_HEIGHT }}>
+          {prefs.showTrackHeaders && (
+            <div
+              className="flex items-center justify-between gap-1 px-2.5 shrink-0 border-r text-[9.5px] font-medium"
+              style={{
+                width: HEADER_WIDTH,
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              <span className="flex items-center gap-1 uppercase tracking-wider shrink-0">
+                <Music2 size={10} style={{ color: 'var(--accent)' }} />
+                Key Track
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => setShowChords((v) => !v)}
+                  className="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase tracking-wider cursor-pointer transition-colors border"
+                  style={{
+                    backgroundColor: showChords ? 'var(--accent-soft)' : 'transparent',
+                    borderColor: showChords ? 'color-mix(in srgb, var(--accent) 55%, transparent)' : 'transparent',
+                    color: showChords ? 'var(--text-primary)' : 'var(--text-muted)',
+                  }}
+                  title={showChords ? 'Hide Chord Identifier' : 'Show Chord Identifier'}
+                >
+                  Chord ID
+                </button>
+                {onAddKeyChange && (
+                  <button
+                    onClick={() => {
+                      const barBeat = Math.max(
+                        beatsPerBar,
+                        Math.round(playheadBeat / beatsPerBar) * beatsPerBar
+                      );
+                      const nextRoot = ((project.keyRoot ?? 0) + 2) % 12;
+                      onAddKeyChange(barBeat, nextRoot, project.scaleId ?? 'major');
+                    }}
+                    className="flex items-center gap-0.5 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] text-[9.5px] font-mono cursor-pointer transition-colors"
+                    style={{ color: 'var(--text-secondary)' }}
+                    title="Insert a mid-song key change marker at the playhead bar"
+                  >
+                    <Plus size={9} />
+                    Key
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div
+            onDoubleClick={(e) => {
+              if (!onAddKeyChange) return;
+              const beat = Math.max(
+                beatsPerBar * 0.25,
+                snapValue(beatFromClientX(e.clientX), prefs.snapBeats || beatsPerBar)
+              );
+              const nextRoot = ((project.keyRoot ?? 0) + 2) % 12;
+              onAddKeyChange(beat, nextRoot, project.scaleId ?? 'major');
+            }}
+            className="relative flex-1 min-w-0 overflow-hidden cursor-crosshair"
+            title="Double-click anywhere to add a mid-song key change marker"
+          >
+            <div
+              ref={keyTrackRef}
+              className="relative h-full will-change-transform"
+              style={{
+                width: timelineWidth,
+                transform: `translate3d(${-scrollLeftRef.current}px, 0, 0)`,
+              }}
+            >
+              {/* Base Key region bar at Bar 1 */}
+              <div
+                className="absolute top-[3px] bottom-[3px] left-1 px-1.5 rounded-[3px] border flex items-center text-[9.5px] font-mono font-semibold pointer-events-none"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--accent) 16%, transparent)',
+                  borderColor: 'color-mix(in srgb, var(--accent) 45%, transparent)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                {formatKeyName(project.keyRoot ?? 0, project.scaleId ?? 'major', true)}
+              </div>
+
+              {/* Colored region segments & draggable key-change markers */}
+              {sortedKeyChanges.map((kc, idx) => {
+                const nextBeat = sortedKeyChanges[idx + 1]?.beat ?? totalBeats;
+                const segW = Math.max(24, (nextBeat - kc.beat) * pxPerBeat);
+                const kColor = getKeyColor(kc.root);
+                return (
+                  <div
+                    key={kc.id}
+                    style={{
+                      left: kc.beat * pxPerBeat,
+                      width: segW,
+                      backgroundColor: `${kColor}16`,
+                      borderLeft: `1.5px solid ${kColor}`,
+                    }}
+                    className="absolute top-0 bottom-0"
+                  >
+                    <button
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        e.stopPropagation();
+                        keyDragRef.current = { id: kc.id, startX: e.clientX, originBeat: kc.beat };
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingKeyId(kc.id);
+                        setKeyMenuPos({ x: e.clientX, y: e.clientY });
+                      }}
+                      className="h-full px-1.5 flex items-center gap-1 text-[9.5px] font-mono font-semibold whitespace-nowrap cursor-grab active:cursor-grabbing hover:brightness-125"
+                      style={{ color: kColor }}
+                      title={`Bar ${Math.floor(kc.beat / beatsPerBar) + 1}: ${formatKeyName(kc.root, kc.scale)} · Click to edit or transpose, drag to move`}
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: kColor }} />
+                      <span>{formatKeyName(kc.root, kc.scale, true)}</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Row 2: Pro Tools-style Detected Chord Strip */}
+        {showChords && (
+          <div
+            className="flex shrink-0 border-t"
+            style={{
+              height: CHORD_LANE_HEIGHT,
+              borderColor: 'var(--border-subtle)',
+              backgroundColor: 'color-mix(in srgb, var(--bg-sunken) 82%, var(--bg-canvas))',
+            }}
+          >
+            {prefs.showTrackHeaders && (
+              <div
+                className="flex items-center justify-between gap-1.5 px-2.5 shrink-0 border-r text-[9.5px]"
+                style={{
+                  width: HEADER_WIDTH,
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className="font-mono font-semibold truncate"
+                    style={{
+                      color: activeChordAtPlayhead
+                        ? activeChordAtPlayhead.inKey
+                          ? getKeyColor(activeChordAtPlayhead.root)
+                          : '#e09f3e'
+                        : 'var(--text-muted)',
+                    }}
+                    title={
+                      activeChordAtPlayhead
+                        ? `Chord Identifier: ${activeChordAtPlayhead.symbol} — ${activeChordAtPlayhead.qualityLabel} (${activeChordAtPlayhead.romanNumeral})`
+                        : 'Chord Identifier: play a full chord (3+ notes) to identify'
+                    }
+                  >
+                    {activeChordAtPlayhead ? activeChordAtPlayhead.symbol : 'Chord ID'}
+                  </span>
+                  {activeChordAtPlayhead && (
+                    <span className="font-mono text-[9px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                      {activeChordAtPlayhead.romanNumeral}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <select
+                    value={chordSource}
+                    onChange={(e) => setChordSource(e.target.value)}
+                    className="rounded border px-1 py-0 text-[9px] font-mono outline-none cursor-pointer max-w-[78px]"
+                    style={{
+                      backgroundColor: 'var(--bg-sunken)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                    }}
+                    title="Chord Identifier source"
+                    aria-label="Chord Identifier source"
+                  >
+                    <option value="all" style={{ backgroundColor: 'var(--bg-surface)' }}>All</option>
+                    <option value="midi" style={{ backgroundColor: 'var(--bg-surface)' }}>MIDI</option>
+                    <option value="audio" style={{ backgroundColor: 'var(--bg-surface)' }}>Audio</option>
+                    {project.tracks
+                      .filter((t) => !isPercussionTrack(t))
+                      .map((t) => (
+                        <option key={t.id} value={t.id} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                          {t.name}
+                        </option>
+                      ))}
+                  </select>
+                  {hasAudioClips && chordSource !== 'midi' && (
+                    <button
+                      onClick={() => setAudioScanNonce((n) => n + 1)}
+                      className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                      style={{ color: 'var(--text-muted)' }}
+                      title="Re-scan audio tracks in Chord Identifier"
+                      aria-label="Re-scan audio in Chord Identifier"
+                    >
+                      <RefreshCw size={9.5} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="relative flex-1 min-w-0 overflow-hidden">
+              <div
+                ref={chordTrackRef}
+                className="relative h-full will-change-transform"
+                style={{
+                  width: timelineWidth,
+                  transform: `translate3d(${-scrollLeftRef.current}px, 0, 0)`,
+                }}
+              >
+                {detectedChords.length === 0 ? (
+                  <div
+                    className="absolute inset-y-0 left-2 flex items-center text-[9.5px] font-mono pointer-events-none"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    Chord Identifier — play or record full chords (3+ notes) to display them here
+                  </div>
+                ) : (
+                  detectedChords.map((chord) => {
+                    const left = chord.startBeat * pxPerBeat;
+                    const width = Math.max(18, (chord.endBeat - chord.startBeat) * pxPerBeat - 2);
+                    const isActive = activeChordAtPlayhead?.id === chord.id;
+                    const color = chord.inKey ? getKeyColor(chord.root) : '#e09f3e';
+                    const showRoman = width >= 68;
+                    return (
+                      <button
+                        key={chord.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setInspectChordId(chord.id);
+                          setInspectChordPos({ x: e.clientX, y: e.clientY });
+                        }}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          audioEngine.previewChord(chord.voicing);
+                        }}
+                        className="absolute top-[2px] bottom-[2px] px-1.5 rounded-[3px] border flex items-center justify-between gap-1 overflow-hidden cursor-pointer transition-all hover:brightness-125"
+                        style={{
+                          left,
+                          width,
+                          backgroundColor: isActive ? `${color}30` : `${color}16`,
+                          borderTopColor: isActive ? color : `${color}48`,
+                          borderRightColor: isActive ? color : `${color}48`,
+                          borderBottomColor: isActive ? color : `${color}48`,
+                          borderLeftColor: color,
+                          borderLeftWidth: 2,
+                          boxShadow: isActive ? `0 0 8px ${color}33` : 'none',
+                        }}
+                        title={`${chord.symbol} (${chord.qualityLabel} · ${chord.romanNumeral}) · Click to inspect, double-click to audition`}
+                      >
+                        <span className="flex items-center gap-1 min-w-0">
+                          {chord.source === 'audio' && (
+                            <span
+                              className="w-1 h-1 rounded-full shrink-0 opacity-80"
+                              style={{ backgroundColor: color }}
+                              title="Detected from audio"
+                            />
+                          )}
+                          <span
+                            className="text-[10px] font-mono font-semibold truncate"
+                            style={{ color: isActive ? 'var(--text-primary)' : color }}
+                          >
+                            {chord.symbol}
+                          </span>
+                        </span>
+                        {showRoman && (
+                          <span
+                            className="text-[8.5px] font-mono shrink-0 opacity-75"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            {chord.romanNumeral}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Unified Single Vertical Scroll Body: Track Headers + Timeline Lanes (100% locked, zero lag) */}
+      <div className="relative flex-1 min-h-0 overflow-hidden">
+        <div
+          ref={vScrollRef}
+          className="h-full overflow-y-auto overflow-x-hidden scrollbar-hidden overscroll-contain"
+          style={{ backgroundColor: 'var(--bg-canvas)' }}
+        >
+          <div
+            className="flex items-stretch min-h-full"
+            onContextMenu={(e) => openContextMenu(e, { kind: 'empty' })}
+          >
+            {/* Left Track Headers (moves in lockstep with clip lanes) */}
+            {prefs.showTrackHeaders && (
+              <div
+                onContextMenu={(e) => openContextMenu(e, { kind: 'empty' })}
+                className="flex flex-col shrink-0 border-r"
+                style={{
+                  width: HEADER_WIDTH,
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+
+            {project.tracks.map((track) => {
+              const isSelected = track.id === selectedTrackId;
+              const isExpanded = !!expandedTrackIds[track.id];
+              const isStereo =
+                (track.channelMode ?? (track.type === 'audio' ? 'mono' : 'stereo')) === 'stereo';
+              const trackSends: TrackSends = {
+                reverb: track.sends?.reverb ?? createDefaultTrackSends().reverb,
+                delay: track.sends?.delay ?? createDefaultTrackSends().delay,
+              };
+              const peak = trackLevels[track.id] || 0;
+              return (
+                <div
+                  key={track.id}
+                  onClick={() => onSelectTrack(track.id)}
+                  onContextMenu={(e) => {
+                    onSelectTrack(track.id);
+                    openContextMenu(e, { kind: 'track', trackId: track.id });
+                  }}
+                  onDragOver={(e) => {
+                    const kind = classifyDragTransfer(e.dataTransfer);
+                    if (kind === 'none') return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const preview = buildFileDropPreview(kind, track, playheadBeat);
+                    e.dataTransfer.dropEffect = preview.valid ? 'copy' : 'none';
+                    setDragOverTrackId(track.id);
+                    setFileDropPreview(preview);
+                  }}
+                  onDrop={(e) => handleFileDropOnTarget(e, track, playheadBeat)}
+                  className="group relative flex flex-col justify-between shrink-0 border-b transition-[height,background-color,box-shadow] duration-150 cursor-pointer overflow-hidden"
+                  style={{
+                    height: getTrackHeight(track.id),
+                    backgroundColor:
+                      fileDropPreview?.targetTrackId === track.id
+                        ? fileDropPreview.valid
+                          ? 'var(--accent-soft)'
+                          : 'rgba(239,75,83,0.12)'
+                        : isSelected
+                        ? 'var(--bg-elevated)'
+                        : 'var(--bg-surface)',
+                    borderColor: isExpanded || autoOpenByTrack[track.id] ? 'var(--border-strong)' : 'var(--border-subtle)',
+                    boxShadow:
+                      fileDropPreview?.targetTrackId === track.id
+                        ? fileDropPreview.valid
+                          ? 'inset 0 0 0 1.5px var(--accent)'
+                          : 'inset 0 0 0 1.5px rgba(239,75,83,0.7)'
+                        : 'none',
+                  }}
+                >
+                  {/* Main Compact Header Section */}
+                  <div className="flex flex-col justify-between px-2.5 py-1.5 shrink-0" style={{ height: rowHeight - 2 }}>
+                    {/* Top row: Expand chevron + Color dot + Track name + Actions */}
+                    <div className="flex items-center justify-between gap-1 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleTrackExpanded(track.id);
+                          }}
+                          className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition-transform"
+                          style={{
+                            color: isExpanded ? 'var(--accent)' : 'var(--text-muted)',
+                            transform: isExpanded ? 'rotate(0deg)' : 'rotate(-90deg)',
+                          }}
+                          title={isExpanded ? 'Collapse track options' : 'Expand track options'}
+                          aria-label={isExpanded ? `Collapse ${track.name}` : `Expand ${track.name}`}
+                          aria-expanded={isExpanded}
+                        >
+                          <ChevronDown size={12} />
+                        </button>
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: track.color }}
+                        />
+                      {editingTrackId === track.id ? (
+                        <input
+                          autoFocus
+                          value={trackNameDraft}
+                          onChange={(e) => setTrackNameDraft(e.target.value)}
+                          onBlur={() => {
+                            if (trackNameDraft.trim()) {
+                              onUpdateTrack(track.id, { name: trackNameDraft.trim() });
+                            }
+                            setEditingTrackId(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              if (trackNameDraft.trim()) {
+                                onUpdateTrack(track.id, { name: trackNameDraft.trim() });
+                              }
+                              setEditingTrackId(null);
+                            }
+                            if (e.key === 'Escape') setEditingTrackId(null);
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                          className="text-[12px] font-medium px-1 rounded border w-full outline-none"
+                          style={{
+                            backgroundColor: 'var(--bg-sunken)',
+                            borderColor: 'var(--accent)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                      ) : (
+                        <span
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            setTrackNameDraft(track.name);
+                            setEditingTrackId(track.id);
+                          }}
+                          className="text-[12px] font-semibold truncate"
+                          style={{ color: 'var(--text-primary)' }}
+                          title="Double-click to rename"
+                        >
+                          {track.name}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleTrackAutomation(track.id);
+                        }}
+                        className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                        title={autoOpenByTrack[track.id] ? 'Hide automation lane' : 'Show automation lane'}
+                        aria-label={`Toggle automation for ${track.name}`}
+                        style={{
+                          color: autoOpenByTrack[track.id]
+                            ? 'var(--accent)'
+                            : (track.automation?.some((l) => l.points.length > 0) ? '#e09f3e' : 'var(--text-muted)'),
+                        }}
+                      >
+                        <Activity size={11} />
+                      </button>
+                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                      {track.type === 'audio' && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            triggerAudioUpload(track.id);
+                          }}
+                          className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                          title="Import audio to this track"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          <Upload size={11} />
+                        </button>
+                      )}
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDuplicateTrack(track.id);
+                        }}
+                        className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                        title="Duplicate track"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <Copy size={11} />
+                      </button>
+                      </div>
+                      {project.tracks.length > 1 && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteTrack(track.id);
+                          }}
+                          className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                          title="Delete track"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Bottom row: Controls + Volume + Meter */}
+                  <div className="flex items-center gap-1.5 mt-1">
+                    {/* Arm button for audio/MIDI */}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateTrack(track.id, { armed: !track.armed });
+                      }}
+                      className="w-5 h-5 flex items-center justify-center rounded text-[10px] font-bold border transition-colors cursor-pointer shrink-0"
+                      title={track.type === 'audio' ? 'Arm for mic recording' : 'Arm MIDI input'}
+                      style={{
+                        backgroundColor: track.armed ? 'var(--rec-color)' : 'var(--bg-sunken)',
+                        borderColor: track.armed ? 'var(--rec-color)' : 'var(--border-subtle)',
+                        color: track.armed ? '#ffffff' : 'var(--text-muted)',
+                      }}
+                    >
+                      {track.type === 'audio' ? <Mic size={10} /> : 'R'}
+                    </button>
+
+                    {/* Input monitor toggle for audio tracks */}
+                    {track.type === 'audio' && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onUpdateTrack(track.id, { monitor: !track.monitor });
+                        }}
+                        className="w-5 h-5 flex items-center justify-center rounded border transition-colors cursor-pointer shrink-0"
+                        title="Input monitor"
+                        style={{
+                          backgroundColor: track.monitor ? 'var(--accent-soft)' : 'var(--bg-sunken)',
+                          borderColor: track.monitor ? 'var(--accent)' : 'var(--border-subtle)',
+                          color: track.monitor ? 'var(--accent)' : 'var(--text-muted)',
+                        }}
+                      >
+                        <Headphones size={10} />
+                      </button>
+                    )}
+
+                    {/* Mute */}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateTrack(track.id, { muted: !track.muted });
+                      }}
+                      className="w-5 h-5 flex items-center justify-center rounded text-[10px] font-bold border transition-colors cursor-pointer shrink-0"
+                      title="Mute track"
+                      style={{
+                        backgroundColor: track.muted ? 'var(--mute-color)' : 'var(--bg-sunken)',
+                        borderColor: track.muted ? 'var(--mute-color)' : 'var(--border-subtle)',
+                        color: track.muted ? '#ffffff' : 'var(--text-secondary)',
+                      }}
+                    >
+                      M
+                    </button>
+
+                    {/* Solo */}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateTrack(track.id, { solo: !track.solo });
+                      }}
+                      className="w-5 h-5 flex items-center justify-center rounded text-[10px] font-bold border transition-colors cursor-pointer shrink-0"
+                      title="Solo track"
+                      style={{
+                        backgroundColor: track.solo ? 'var(--solo-color)' : 'var(--bg-sunken)',
+                        borderColor: track.solo ? 'var(--solo-color)' : 'var(--border-subtle)',
+                        color: track.solo ? '#161412' : 'var(--text-secondary)',
+                      }}
+                    >
+                      S
+                    </button>
+
+                    <div className="flex items-center gap-1 flex-1 min-w-0 ml-0.5">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onUpdateTrack(track.id, { muted: !track.muted });
+                        }}
+                        className="shrink-0 cursor-pointer"
+                        style={{ color: 'var(--text-muted)' }}
+                        aria-label={track.muted ? 'Unmute' : 'Mute'}
+                      >
+                        {track.muted ? <VolumeX size={11} /> : <Volume2 size={11} />}
+                      </button>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1.2}
+                        step={0.01}
+                        value={track.volume}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) =>
+                          onUpdateTrack(track.id, { volume: parseFloat(e.target.value) })
+                        }
+                        className="daw-slider flex-1 min-w-0"
+                        aria-label={`${track.name} volume`}
+                      />
+                    </div>
+                  </div>
+
+                    {/* Subtle horizontal peak meter along bottom of compact area */}
+                    {(prefs.density !== 'compact' || isExpanded) && (
+                      <div className="flex items-center justify-between gap-2 mt-0.5">
+                        <span
+                          className="text-[10px] truncate"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {isRecording && liveTake?.trackId === track.id
+                            ? track.type === 'audio'
+                              ? 'Recording input...'
+                              : 'Recording live take...'
+                            : track.type === 'audio'
+                            ? track.armed
+                              ? 'Audio · Armed'
+                              : 'Audio Track'
+                            : track.instrument.presetName}
+                        </span>
+                        <LevelMeter
+                          source={{
+                            kind: 'track',
+                            trackId: track.id,
+                            muted: track.muted,
+                            includeInput: track.type === 'audio' && track.armed,
+                          }}
+                          mode={isStereo ? 'stereo' : 'mono'}
+                          orientation="horizontal"
+                          thickness={isStereo ? 3.5 : 6}
+                          length={68}
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Expanded Track Options Drawer */}
+                  {isExpanded && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="flex flex-col justify-between gap-1.5 mt-1.5 pt-2 pb-1 px-2 rounded border flex-1 min-h-0"
+                      style={{
+                        backgroundColor: 'var(--bg-sunken)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    >
+                      {/* Row 1: Pan slider + dB readout + ST/MO toggle */}
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[9px] w-6 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                          {Math.abs(track.pan) < 0.03
+                            ? 'C'
+                            : track.pan < 0
+                            ? `L${Math.round(-track.pan * 100)}`
+                            : `R${Math.round(track.pan * 100)}`}
+                        </span>
+                        <input
+                          type="range"
+                          min={-1}
+                          max={1}
+                          step={0.02}
+                          value={track.pan}
+                          onChange={(e) => onUpdateTrack(track.id, { pan: parseFloat(e.target.value) })}
+                          onDoubleClick={() => onUpdateTrack(track.id, { pan: 0 })}
+                          className="daw-slider flex-1 min-w-0"
+                          aria-label={`${track.name} pan`}
+                          title="Pan (double-click to center)"
+                        />
+                        <button
+                          onClick={() => onUpdateTrack(track.id, { volume: 1.0 })}
+                          className="font-mono text-[9px] tabular-nums hover:underline cursor-pointer shrink-0 w-11 text-right"
+                          style={{ color: 'var(--text-secondary)' }}
+                          title="Click to reset volume to 0 dB"
+                        >
+                          {gainToDb(track.volume)}dB
+                        </button>
+                        <button
+                          onClick={() =>
+                            onUpdateTrack(track.id, { channelMode: isStereo ? 'mono' : 'stereo' })
+                          }
+                          className="px-1 py-0.5 rounded-[2px] border font-mono text-[8px] font-semibold cursor-pointer shrink-0"
+                          style={{
+                            borderColor: 'var(--border-strong)',
+                            backgroundColor: 'var(--bg-surface)',
+                            color: isStereo ? 'var(--text-primary)' : 'var(--text-muted)',
+                          }}
+                          title="Toggle Stereo / Mono meter"
+                        >
+                          {isStereo ? 'ST' : 'MO'}
+                        </button>
+                      </div>
+
+                      {/* Row 2: Reverb & Delay Sends */}
+                      <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1 flex-1 min-w-0">
+                          <button
+                            onClick={() =>
+                              updateTrackSend(track, 'reverb', { enabled: !trackSends.reverb.enabled })
+                            }
+                            className="w-4 h-4 shrink-0 rounded-[2px] font-mono text-[9px] font-bold flex items-center justify-center border cursor-pointer"
+                            style={{
+                              backgroundColor: trackSends.reverb.enabled ? '#8b7be8' : 'transparent',
+                              borderColor: trackSends.reverb.enabled ? '#8b7be8' : 'var(--border-strong)',
+                              color: trackSends.reverb.enabled ? '#fff' : 'var(--text-muted)',
+                            }}
+                            title="Toggle Reverb send"
+                          >
+                            R
+                          </button>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.01}
+                            value={trackSends.reverb.amount}
+                            onChange={(e) =>
+                              updateTrackSend(track, 'reverb', { amount: parseFloat(e.target.value) })
+                            }
+                            className="daw-slider flex-1 min-w-0"
+                            style={{ opacity: trackSends.reverb.enabled ? 1 : 0.42 }}
+                            aria-label={`${track.name} Reverb send`}
+                          />
+                        </div>
+
+                        <div className="flex items-center gap-1 flex-1 min-w-0">
+                          <button
+                            onClick={() =>
+                              updateTrackSend(track, 'delay', { enabled: !trackSends.delay.enabled })
+                            }
+                            className="w-4 h-4 shrink-0 rounded-[2px] font-mono text-[9px] font-bold flex items-center justify-center border cursor-pointer"
+                            style={{
+                              backgroundColor: trackSends.delay.enabled ? '#32a8c2' : 'transparent',
+                              borderColor: trackSends.delay.enabled ? '#32a8c2' : 'var(--border-strong)',
+                              color: trackSends.delay.enabled ? '#fff' : 'var(--text-muted)',
+                            }}
+                            title="Toggle Delay send"
+                          >
+                            D
+                          </button>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.01}
+                            value={trackSends.delay.amount}
+                            onChange={(e) =>
+                              updateTrackSend(track, 'delay', { amount: parseFloat(e.target.value) })
+                            }
+                            className="daw-slider flex-1 min-w-0"
+                            style={{ opacity: trackSends.delay.enabled ? 1 : 0.42 }}
+                            aria-label={`${track.name} Delay send`}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Row 3: Track Color Swatches + Quick Action */}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1">
+                          {TRACK_COLORS.slice(0, 6).map((c) => (
+                            <button
+                              key={c}
+                              onClick={() => onUpdateTrack(track.id, { color: c })}
+                              className="w-3 h-3 rounded-full cursor-pointer transition-transform hover:scale-110"
+                              style={{
+                                backgroundColor: c,
+                                outline: track.color === c ? '1.5px solid var(--text-primary)' : 'none',
+                                outlineOffset: 1,
+                              }}
+                              title="Change track color"
+                              aria-label={`Set ${track.name} color`}
+                            />
+                          ))}
+                        </div>
+                        {track.type === 'audio' ? (
+                          <button
+                            onClick={() => triggerAudioUpload(track.id)}
+                            className="px-1.5 py-0.5 rounded border text-[9px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-secondary)',
+                              backgroundColor: 'var(--bg-surface)',
+                            }}
+                          >
+                            Import
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => onAddClip(track.id, Math.floor(playheadBeat / beatsPerBar) * beatsPerBar, beatsPerBar)}
+                            className="px-1.5 py-0.5 rounded border text-[9px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-secondary)',
+                              backgroundColor: 'var(--bg-surface)',
+                            }}
+                          >
+                            + Clip
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Track Automation Header Strip */}
+                  {autoOpenByTrack[track.id] && (() => {
+                    const param = autoParamByTrack[track.id] || 'volume';
+                    const lane = getOrInitAutomationLane(track, param);
+                    const defNorm = getTrackParamDefaultNorm(track, param);
+                    const liveNorm = evaluateAutomationLane(lane, playheadBeat);
+                    const activeColor = AUTOMATION_PARAMS.find((p) => p.id === param)?.color || 'var(--accent)';
+                    return (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="flex flex-col justify-center gap-1 px-2.5 border-t shrink-0"
+                        style={{
+                          height: AUTO_LANE_HEIGHT,
+                          backgroundColor: 'color-mix(in srgb, var(--bg-sunken) 85%, var(--bg-surface))',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            onClick={() =>
+                              onUpdateAutomation?.(track.id, { ...lane, enabled: !lane.enabled })
+                            }
+                            className="w-2.5 h-2.5 rounded-full border shrink-0 cursor-pointer"
+                            style={{
+                              backgroundColor: lane.enabled ? activeColor : 'transparent',
+                              borderColor: activeColor,
+                            }}
+                            title={lane.enabled ? 'Bypass automation lane' : 'Enable automation lane'}
+                          />
+                          <select
+                            value={param}
+                            onChange={(e) =>
+                              setAutoParamByTrack((prev) => ({
+                                ...prev,
+                                [track.id]: e.target.value as AutomationParamId,
+                              }))
+                            }
+                            className="flex-1 min-w-0 rounded border px-1.5 py-0.5 text-[10px] font-medium outline-none cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-primary)',
+                            }}
+                            aria-label={`${track.name} automation parameter`}
+                          >
+                            {AUTOMATION_PARAMS.map((p) => {
+                              const hasPts = (track.automation || []).some(
+                                (l) => l.param === p.id && l.points.length > 0
+                              );
+                              return (
+                                <option key={p.id} value={p.id} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                                  {p.label}{hasPts ? ' •' : ''}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </div>
+                        <div className="flex items-center justify-between text-[9.5px] font-mono">
+                          <span style={{ color: lane.enabled && liveNorm !== null ? activeColor : 'var(--text-muted)' }}>
+                            {formatAutoValue(param, liveNorm ?? defNorm)}
+                          </span>
+                          {lane.points.length > 0 && (
+                            <button
+                              onClick={() =>
+                                onUpdateAutomation?.(track.id, { ...lane, points: [] })
+                              }
+                              className="text-[9px] hover:underline cursor-pointer"
+                              style={{ color: 'var(--text-muted)' }}
+                              title="Clear all points in this lane"
+                            >
+                              Clear ({lane.points.length})
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              );
+            })}
+
+            {/* Ghost New-Track Header Preview when dragging audio/MIDI file onto empty area */}
+            {fileDropPreview && fileDropPreview.targetTrackId === null && (
+              <div
+                onDragOver={(e) => {
+                  const kind = classifyDragTransfer(e.dataTransfer);
+                  if (kind === 'none') return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = 'copy';
+                  setDragOverTrackId(null);
+                  setFileDropPreview(buildFileDropPreview(kind, null, playheadBeat));
+                }}
+                onDrop={(e) => handleFileDropOnTarget(e, null, playheadBeat)}
+                className="flex items-center gap-2 px-3 shrink-0 border-b border-dashed"
+                style={{
+                  height: rowHeight,
+                  borderColor:
+                    fileDropPreview.createTrackType === 'audio' ? '#e06a5a' : 'var(--accent)',
+                  backgroundColor:
+                    fileDropPreview.createTrackType === 'audio'
+                      ? 'rgba(224,106,90,0.14)'
+                      : 'var(--accent-soft)',
+                  color:
+                    fileDropPreview.createTrackType === 'audio' ? '#f08a7c' : 'var(--accent)',
+                }}
+              >
+                {fileDropPreview.createTrackType === 'audio' ? (
+                  <AudioWaveform size={14} className="shrink-0" />
+                ) : (
+                  <Music2 size={14} className="shrink-0" />
+                )}
+                <div className="flex flex-col min-w-0">
+                  <span className="text-[11px] font-semibold truncate">
+                    {fileDropPreview.label}
+                  </span>
+                  <span className="text-[9.5px] opacity-80 truncate" style={{ color: 'var(--text-secondary)' }}>
+                    Drop to create &amp; insert
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Add Track footer row */}
+            <button
+              onClick={() => onAddTrack('midi', 'poly-synth')}
+              className="flex items-center justify-center gap-1.5 h-10 shrink-0 text-[12px] font-medium hover:bg-[var(--bg-hover)] transition-colors cursor-pointer border-b"
+              style={{
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              <Plus size={13} />
+              <span>New Track</span>
+            </button>
+
+            {/* Empty header area below tracks: click to deselect, drop to create new track */}
+            <div
+              onClick={() => onSelectTrack(null)}
+              onDragOver={(e) => {
+                const kind = classifyDragTransfer(e.dataTransfer);
+                if (kind === 'none') return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = 'copy';
+                setDragOverTrackId(null);
+                setFileDropPreview(buildFileDropPreview(kind, null, playheadBeat));
+              }}
+              onDrop={(e) => handleFileDropOnTarget(e, null, playheadBeat)}
+              className="flex-1 min-h-[56px]"
+              title="Click empty space to deselect track, or drop an audio/MIDI file here to create a new track"
+            />
+          </div>
+        )}
+
+            {/* Right Timeline Lanes Viewport (GPU-translated horizontally, zero vertical desync) */}
+            <div
+              ref={lanesViewportRef}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                onSelectTrack(null);
+                startScrubAt(e, e.currentTarget);
+              }}
+              onDragEnter={(e) => {
+                const kind = classifyDragTransfer(e.dataTransfer);
+                if (kind === 'none') return;
+                fileDragDepthRef.current++;
+              }}
+              onDragOver={(e) => {
+                const kind = classifyDragTransfer(e.dataTransfer);
+                if (kind === 'none') return;
+                e.preventDefault();
+                const rawBeat = beatFromClientX(e.clientX);
+                const beat = Math.max(0, prefs.snapBeats > 0 ? snapValue(rawBeat, prefs.snapBeats) : rawBeat);
+                e.dataTransfer.dropEffect = 'copy';
+                setDragOverTrackId(null);
+                setFileDropPreview(buildFileDropPreview(kind, null, beat));
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  fileDragDepthRef.current = 0;
+                  setDragOverTrackId(null);
+                  setFileDropPreview(null);
+                }
+              }}
+              onDrop={(e) => {
+                const rawBeat = beatFromClientX(e.clientX);
+                const beat = Math.max(0, prefs.snapBeats > 0 ? snapValue(rawBeat, prefs.snapBeats) : rawBeat);
+                handleFileDropOnTarget(e, null, beat);
+              }}
+              className="relative flex-1 min-w-0 overflow-hidden"
+              style={{ backgroundColor: 'var(--bg-canvas)' }}
+            >
+              <div
+                ref={lanesTrackRef}
+                className="relative will-change-transform"
+                style={{
+                  width: timelineWidth,
+                  transform: `translate3d(${-scrollLeftRef.current}px, 0, 0)`,
+                }}
+              >
+                {/* Track Lanes */}
+                <div className="relative">
+              {/* Background Vertical Grid Lines (GPU repeating-linear-gradient: 1 DOM node for any project length) */}
+              {prefs.showWaveformGrid && (
+                <div
+                  className="absolute inset-0 pointer-events-none"
+                  style={{
+                    backgroundImage:
+                      pxPerBeat >= 28
+                        ? `repeating-linear-gradient(to right, var(--grid-bar) 0px, var(--grid-bar) 1px, transparent 1px, transparent ${beatsPerBar * pxPerBeat}px), repeating-linear-gradient(to right, var(--grid-beat) 0px, var(--grid-beat) 1px, transparent 1px, transparent ${pxPerBeat}px)`
+                        : `repeating-linear-gradient(to right, var(--grid-bar) 0px, var(--grid-bar) 1px, transparent 1px, transparent ${beatsPerBar * pxPerBeat}px)`,
+                  }}
+                />
+              )}
+
+              {/* Lanes & Clips */}
+              {project.tracks.map((track) => {
+                const isSelectedTrack = track.id === selectedTrackId;
+                const isDragTarget = dragOverTrackId === track.id;
+                const isClipDropHover = dragPreview?.targetTrackId === track.id;
+                const isClipCompatible = dragPreview ? track.type === dragPreview.clipType : false;
+                return (
+                  <div
+                    key={track.id}
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      e.stopPropagation();
+                      onSelectTrack(track.id);
+                      onSelectClip(track.id, null);
+                      startScrubAt(e, e.currentTarget);
+                    }}
+                    onContextMenu={(e) => {
+                      const beat = Math.max(0, snapValue(beatFromClientX(e.clientX), prefs.snapBeats || beatsPerBar));
+                      onSelectTrack(track.id);
+                      onSelectClip(track.id, null);
+                      openContextMenu(e, { kind: 'empty', trackId: track.id, beat });
+                    }}
+                    onDoubleClick={(e) => {
+                      if (track.type === 'audio') return;
+                      const beat = Math.max(0, snapValue(beatFromClientX(e.clientX), beatsPerBar));
+                      onAddClip(track.id, beat, beatsPerBar);
+                    }}
+                    onDragOver={(e) => {
+                      const kind = classifyDragTransfer(e.dataTransfer);
+                      if (kind === 'none') return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const rawBeat = beatFromClientX(e.clientX);
+                      const beat = Math.max(0, prefs.snapBeats > 0 ? snapValue(rawBeat, prefs.snapBeats) : rawBeat);
+                      const preview = buildFileDropPreview(kind, track, beat);
+                      e.dataTransfer.dropEffect = preview.valid ? 'copy' : 'none';
+                      setDragOverTrackId(track.id);
+                      setFileDropPreview(preview);
+                    }}
+                    onDrop={(e) => {
+                      const rawBeat = beatFromClientX(e.clientX);
+                      const beat = Math.max(0, prefs.snapBeats > 0 ? snapValue(rawBeat, prefs.snapBeats) : rawBeat);
+                      handleFileDropOnTarget(e, track, beat);
+                    }}
+                    className="relative flex flex-col border-b transition-[height,background-color,box-shadow] duration-150"
+                    style={{
+                      height: getTrackHeight(track.id),
+                      borderColor: expandedTrackIds[track.id] || autoOpenByTrack[track.id] ? 'var(--border-strong)' : 'var(--border-subtle)',
+                      backgroundColor:
+                        fileDropPreview?.targetTrackId === track.id
+                          ? fileDropPreview.valid
+                            ? 'var(--accent-soft)'
+                            : 'rgba(239,75,83,0.10)'
+                          : isDragTarget
+                          ? 'var(--accent-soft)'
+                          : isClipDropHover && isClipCompatible
+                          ? 'var(--accent-soft)'
+                          : isClipDropHover && !isClipCompatible
+                          ? 'rgba(239,75,83,0.08)'
+                          : dragPreview && !isClipCompatible
+                          ? 'rgba(0,0,0,0.14)'
+                          : isSelectedTrack
+                          ? 'rgba(255,255,255,0.025)'
+                          : 'transparent',
+                      boxShadow:
+                        fileDropPreview?.targetTrackId === track.id
+                          ? fileDropPreview.valid
+                            ? 'inset 0 0 0 1.5px var(--accent)'
+                            : 'inset 0 0 0 1.5px rgba(239,75,83,0.68)'
+                          : isClipDropHover
+                          ? isClipCompatible
+                            ? 'inset 0 0 0 1px var(--accent)'
+                            : 'inset 0 0 0 1px rgba(239,75,83,0.55)'
+                          : 'none',
+                    }}
+                  >
+                    {track.type === 'audio' && track.clips.length === 0 && !(isRecording && liveTake?.trackId === track.id) && (
+                      <div
+                        className="absolute left-3 flex items-center text-[11px] pointer-events-none"
+                        style={{ top: 0, height: getMainTrackHeight(track.id), color: 'var(--text-muted)' }}
+                      >
+                        Drop an audio file here or arm and press Record
+                      </div>
+                    )}
+
+                    {/* Live growing audio take preview */}
+                    {isRecording && liveTake && liveTake.trackId === track.id && liveTake.type === 'audio' && (() => {
+                      const recStart = liveTake.startBeat;
+                      const recDur = Math.max(0.25, playheadBeat - recStart);
+                      return (
+                        <div
+                          className="absolute top-1 bottom-1 rounded-[5px] overflow-hidden border pointer-events-none flex flex-col z-20"
+                          style={{
+                            left: recStart * pxPerBeat,
+                            width: Math.max(24, recDur * pxPerBeat),
+                            backgroundColor: 'rgba(239, 75, 83, 0.14)',
+                            borderColor: 'var(--rec-color)',
+                            boxShadow: '0 0 0 1px rgba(239, 75, 83, 0.45), 0 4px 14px rgba(0,0,0,0.35)',
+                          }}
+                        >
+                          <div
+                            className="flex items-center gap-1.5 px-1.5 h-[19px] shrink-0"
+                            style={{
+                              backgroundColor: 'rgba(239, 75, 83, 0.35)',
+                              borderBottom: '1px solid rgba(239, 75, 83, 0.5)',
+                            }}
+                          >
+                            <span
+                              className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
+                              style={{ backgroundColor: '#ffffff' }}
+                            />
+                            <span className="text-[10px] font-semibold text-white truncate">
+                              Recording Take
+                            </span>
+                          </div>
+                          <div className="flex-1 min-h-0 px-0.5 py-0.5">
+                            <LiveAudioTakeWaveform pxPerBeat={pxPerBeat} />
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {track.clips.map((clip) => {
+                      const isClipSelected = clip.id === selectedClipId;
+                      const isLiveTakeClip = isRecording && liveTake?.clipId === clip.id;
+                      const isBeingDragged = dragPreview?.clipId === clip.id;
+                      const clipLeft = clip.startBeat * pxPerBeat;
+                      const clipWidth = Math.max(20, clip.durationBeats * pxPerBeat);
+                      const clipColor = isLiveTakeClip ? '#ef4b53' : clip.color || track.color;
+
+                      return (
+                        <div
+                          key={clip.id}
+                          onPointerDown={(e) => {
+                            if (e.button !== 0) return;
+                            e.stopPropagation();
+                            if (justDraggedRef.current) {
+                              justDraggedRef.current = false;
+                              return;
+                            }
+                            // Clicking or dragging the clip body smoothly moves the insert marker (playhead)
+                            startScrubAt(e, e.currentTarget);
+                          }}
+                          onContextMenu={(e) => {
+                            onSelectTrack(track.id);
+                            onSelectClip(track.id, clip.id);
+                            openContextMenu(e, { kind: 'clip', trackId: track.id, clipId: clip.id });
+                          }}
+                          className="group/clip absolute top-1 rounded-[5px] overflow-hidden border flex flex-col transition-shadow"
+                          style={{
+                            left: clipLeft,
+                            width: clipWidth,
+                            height: Math.max(24, getMainTrackHeight(track.id) - 8),
+                            backgroundColor: isLiveTakeClip
+                              ? 'rgba(239, 75, 83, 0.14)'
+                              : isClipSelected
+                              ? 'var(--bg-elevated)'
+                              : 'var(--bg-surface)',
+                            borderColor: isLiveTakeClip
+                              ? 'var(--rec-color)'
+                              : isClipSelected
+                              ? 'var(--text-primary)'
+                              : clipColor,
+                            boxShadow: isLiveTakeClip
+                              ? '0 0 0 1.5px rgba(239, 75, 83, 0.65), 0 4px 12px rgba(0,0,0,0.38)'
+                              : isClipSelected
+                              ? `0 0 0 1.5px ${clipColor}, 0 4px 12px rgba(0,0,0,0.38)`
+                              : '0 1px 2px rgba(0,0,0,0.2)',
+                            opacity: isBeingDragged ? 0.32 : track.muted ? 0.45 : 1,
+                            zIndex: isLiveTakeClip ? 20 : isClipSelected ? 5 : 1,
+                          }}
+                        >
+                          {/* Clip Header bar — only the head selects, drags, or double-click opens editor */}
+                          <div
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (justDraggedRef.current) {
+                                justDraggedRef.current = false;
+                                return;
+                              }
+                              onSelectTrack(track.id);
+                              onSelectClip(track.id, clip.id);
+                            }}
+                            onPointerDown={(e) => handleClipPointerDown(e, track, clip, 'move')}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              onOpenClipEditor(track.id, clip.id);
+                            }}
+                            title="Click to select · Drag to move · Double-click to open editor"
+                            className="flex items-center justify-between gap-1 px-1.5 h-[19px] shrink-0 cursor-grab active:cursor-grabbing hover:brightness-110 transition-[filter]"
+                            style={{
+                              backgroundColor: isLiveTakeClip
+                                ? 'rgba(239, 75, 83, 0.38)'
+                                : isClipSelected
+                                ? `${clipColor}55`
+                                : `${clipColor}2a`,
+                              borderBottom: `1px solid ${clipColor}44`,
+                            }}
+                          >
+                            <div className="flex items-center gap-1 min-w-0">
+                              {isLiveTakeClip ? (
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
+                                  style={{ backgroundColor: '#ffffff' }}
+                                />
+                              ) : (
+                                isClipSelected && (
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: 'var(--text-primary)' }}
+                                  />
+                                )
+                              )}
+                              <span
+                                className="text-[10px] font-semibold truncate"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                {clip.name}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Clip Waveform / MIDI Preview — clicking places the insert marker */}
+                          <div
+                            className="flex-1 min-h-0 px-0.5 py-0.5 cursor-text"
+                            title="Click to move insert marker"
+                          >
+                            <div className="w-full h-full pointer-events-none">
+                              {renderClipPreview(clip, clipColor)}
+                            </div>
+                          </div>
+
+                          {/* Right resize handle */}
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            onPointerDown={(e) => handleClipPointerDown(e, track, clip, 'resize')}
+                            className="absolute right-0 top-0 bottom-0 w-2.5 cursor-ew-resize flex items-center justify-center opacity-0 group-hover/clip:opacity-100 hover:bg-[var(--accent-soft)] transition-opacity"
+                            title="Drag to resize clip"
+                          >
+                            <span
+                              className="w-[2px] h-4 rounded-full"
+                              style={{ backgroundColor: 'var(--text-primary)', opacity: 0.65 }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {/* Expandable Track Automation Lane (directly under clip lane) */}
+                    {autoOpenByTrack[track.id] && (() => {
+                      const param = autoParamByTrack[track.id] || 'volume';
+                      const lane = getOrInitAutomationLane(track, param);
+                      const defNorm = getTrackParamDefaultNorm(track, param);
+                      return (
+                        <div className="mt-auto shrink-0" style={{ height: AUTO_LANE_HEIGHT }}>
+                          <AutomationLaneView
+                            lane={lane}
+                            param={param}
+                            defaultNorm={defNorm}
+                            height={AUTO_LANE_HEIGHT}
+                            timelineWidth={timelineWidth}
+                            pxPerBeat={pxPerBeat}
+                            snapBeats={prefs.snapBeats}
+                            beatsPerBar={beatsPerBar}
+                            playheadBeat={playheadBeat}
+                            onChangePoints={(nextPoints) =>
+                              onUpdateAutomation?.(track.id, { ...lane, points: nextPoints })
+                            }
+                          />
+                        </div>
+                      );
+                    })()}
+                  </div>
+                );
+              })}
+
+              {/* File Drag & Drop Placement Preview (existing track or new track below) */}
+              {fileDropPreview && (() => {
+                const isNewTrack = fileDropPreview.targetTrackId === null;
+                const targetTrack = isNewTrack
+                  ? null
+                  : project.tracks.find((t) => t.id === fileDropPreview.targetTrackId) || null;
+                const totalExistingHeight = project.tracks.reduce(
+                  (sum, tr) => sum + getTrackHeight(tr.id),
+                  0
+                );
+                const top = targetTrack ? trackOffsetTop(targetTrack.id) + 4 : totalExistingHeight + 4;
+                const laneTop = targetTrack ? trackOffsetTop(targetTrack.id) : totalExistingHeight;
+                const laneHeight = targetTrack ? getMainTrackHeight(targetTrack.id) : rowHeight;
+                const clipHeight = Math.max(32, laneHeight - 8);
+                const left = fileDropPreview.beat * pxPerBeat;
+                const width = Math.max(132, beatsPerBar * pxPerBeat);
+                const barNum = Math.floor(fileDropPreview.beat / beatsPerBar) + 1;
+                const beatNum = Math.floor(fileDropPreview.beat % beatsPerBar) + 1;
+                const posLabel = `Bar ${barNum}.${beatNum}`;
+                const accentHex = !fileDropPreview.valid
+                  ? '#ef4b53'
+                  : fileDropPreview.createTrackType === 'audio' ||
+                    targetTrack?.type === 'audio' ||
+                    fileDropPreview.kind === 'audio'
+                  ? '#e06a5a'
+                  : 'var(--accent)';
+                const isAudioPreview =
+                  fileDropPreview.createTrackType === 'audio' ||
+                  fileDropPreview.kind === 'audio' ||
+                  (fileDropPreview.kind === 'unknown' && targetTrack?.type === 'audio');
+
+                return (
+                  <>
+                    {/* Ghost new-track row backdrop when dropping onto empty space */}
+                    {isNewTrack && (
+                      <div
+                        className="relative w-full border-b border-dashed pointer-events-none"
+                        style={{
+                          height: rowHeight,
+                          borderColor: accentHex,
+                          backgroundColor: isAudioPreview
+                            ? 'rgba(224,106,90,0.08)'
+                            : 'var(--accent-soft)',
+                        }}
+                      />
+                    )}
+
+                    {/* Snapped vertical placement marker line */}
+                    <div
+                      className="absolute left-0 z-40 pointer-events-none"
+                      style={{
+                        top: laneTop,
+                        height: laneHeight,
+                        width: 2,
+                        transform: `translate3d(${left}px, 0, 0)`,
+                        backgroundColor: accentHex,
+                        boxShadow: `0 0 8px ${accentHex}`,
+                      }}
+                    />
+
+                    {/* Ghost clip placement preview */}
+                    <div
+                      className="absolute z-40 rounded-[6px] border-2 border-dashed pointer-events-none flex flex-col overflow-hidden backdrop-blur-[2px]"
+                      style={{
+                        top,
+                        left,
+                        width,
+                        height: clipHeight,
+                        backgroundColor: !fileDropPreview.valid
+                          ? 'rgba(239,75,83,0.16)'
+                          : isAudioPreview
+                          ? 'rgba(224,106,90,0.18)'
+                          : 'color-mix(in srgb, var(--accent) 18%, transparent)',
+                        borderColor: accentHex,
+                        boxShadow: '0 8px 24px rgba(0,0,0,0.42)',
+                      }}
+                    >
+                      <div
+                        className="flex items-center justify-between gap-1.5 px-2 h-[20px] shrink-0 text-[10px] font-semibold"
+                        style={{
+                          backgroundColor: !fileDropPreview.valid
+                            ? 'rgba(239,75,83,0.42)'
+                            : isAudioPreview
+                            ? 'rgba(224,106,90,0.36)'
+                            : 'color-mix(in srgb, var(--accent) 36%, transparent)',
+                          color: '#ffffff',
+                        }}
+                      >
+                        <span className="flex items-center gap-1 min-w-0 truncate">
+                          {isAudioPreview ? (
+                            <AudioWaveform size={10} className="shrink-0" />
+                          ) : (
+                            <Music2 size={10} className="shrink-0" />
+                          )}
+                          <span className="truncate">{fileDropPreview.label}</span>
+                        </span>
+                        <span className="font-mono text-[9px] opacity-90 shrink-0">{posLabel}</span>
+                      </div>
+
+                      <div className="relative flex-1 min-h-0 flex items-center px-2 overflow-hidden">
+                        {fileDropPreview.reason ? (
+                          <span className="text-[9.5px] font-medium truncate" style={{ color: '#ffb8bc' }}>
+                            {fileDropPreview.reason}
+                          </span>
+                        ) : isAudioPreview ? (
+                          <div className="flex items-center gap-[2px] w-full h-[60%] opacity-55">
+                            {[24, 48, 72, 38, 86, 60, 42, 92, 64, 34, 78, 52, 68, 30, 82, 58, 44, 70, 36, 56].map((h, i) => (
+                              <span
+                                key={i}
+                                className="flex-1 rounded-full"
+                                style={{ height: `${h}%`, backgroundColor: accentHex }}
+                              />
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="relative w-full h-full opacity-55">
+                            {[
+                              { l: '4%', t: '62%', w: '22%' },
+                              { l: '28%', t: '40%', w: '18%' },
+                              { l: '28%', t: '68%', w: '18%' },
+                              { l: '50%', t: '24%', w: '26%' },
+                              { l: '50%', t: '52%', w: '26%' },
+                              { l: '80%', t: '38%', w: '16%' },
+                            ].map((n, i) => (
+                              <span
+                                key={i}
+                                className="absolute h-[5px] rounded-[2px]"
+                                style={{ left: n.l, top: n.t, width: n.w, backgroundColor: accentHex }}
+                              />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
+
+              {/* Cross-track Drag Preview Ghost */}
+              {dragPreview && (() => {
+                const targetTrack = project.tracks.find((t) => t.id === dragPreview.targetTrackId);
+                if (!targetTrack) return null;
+                const top = trackOffsetTop(targetTrack.id) + 4;
+                const height = getTrackHeight(targetTrack.id) - 8;
+                const left = dragPreview.startBeat * pxPerBeat;
+                const width = Math.max(20, dragPreview.durationBeats * pxPerBeat);
+                const ghostColor = dragPreview.valid ? targetTrack.color : '#ef4b53';
+                return (
+                  <div
+                    className="absolute z-40 rounded-[5px] border-[1.5px] pointer-events-none flex flex-col overflow-hidden"
+                    style={{
+                      top,
+                      left,
+                      width,
+                      height,
+                      backgroundColor: dragPreview.valid
+                        ? `${ghostColor}30`
+                        : 'rgba(239,75,83,0.18)',
+                      borderColor: ghostColor,
+                      borderStyle: dragPreview.valid ? 'solid' : 'dashed',
+                      boxShadow: `0 6px 18px rgba(0,0,0,0.42)`,
+                    }}
+                  >
+                    <div
+                      className="flex items-center justify-between px-1.5 h-[19px] shrink-0 text-[10px] font-semibold"
+                      style={{
+                        backgroundColor: dragPreview.valid ? `${ghostColor}55` : 'rgba(239,75,83,0.4)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <span className="truncate">{dragPreview.clipName}</span>
+                      {!dragPreview.valid && (
+                        <span className="font-mono text-[8px] uppercase tracking-wider shrink-0 ml-1">
+                          {dragPreview.clipType} only
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Symmetrical Centered Playhead Line */}
+              <div
+                ref={playheadLineRef}
+                className="absolute top-0 bottom-0 left-0 z-30 pointer-events-none will-change-transform"
+                style={{
+                  width: 1,
+                  transform: `translate3d(${playheadBeat * pxPerBeat}px, 0, 0) translateX(-50%)`,
+                  backgroundColor: isRecording ? 'var(--rec-color)' : 'var(--accent)',
+                  boxShadow: `0 0 4px color-mix(in srgb, ${isRecording ? 'var(--rec-color)' : 'var(--accent)'} 48%, transparent)`,
+                }}
+              />
+              </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Floating auto-hiding vertical scrollbar (no track bar, fades out when idle) */}
+        <FloatingScrollbar containerRef={vScrollRef} topOffset={4} bottomOffset={4} rightOffset={3} />
+
+        {/* Floating Snap & Zoom HUD — anchors to bottom-right of timeline and adapts automatically when Studio Bar resizes */}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute bottom-3 right-3.5 z-40 flex items-center gap-2 px-2.5 h-8 rounded-full border backdrop-blur-md shadow-lg select-none transition-all duration-150"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--bg-elevated) 84%, transparent)',
+            borderColor: 'var(--border-strong)',
+            boxShadow: '0 6px 20px rgba(0, 0, 0, 0.32)',
+          }}
+        >
+          {/* Snap selector */}
+          <div className="flex items-center gap-1.5 text-[10.5px]">
+            <span
+              className="uppercase tracking-wider font-medium"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Snap
+            </span>
+            <select
+              value={prefs.snapBeats}
+              onChange={(e) => onSnapChange(Number(e.target.value))}
+              className="rounded-full border px-2 py-0.5 text-[10.5px] font-mono outline-none cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-sunken)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+              aria-label="Timeline snap resolution"
+            >
+              <option value={0}>Off</option>
+              <option value={beatsPerBar}>1 Bar</option>
+              <option value={1}>1/4</option>
+              <option value={0.5}>1/8</option>
+              <option value={0.25}>1/16</option>
+            </select>
+          </div>
+
+          <span
+            aria-hidden="true"
+            className="h-3.5 w-px"
+            style={{ backgroundColor: 'var(--border-strong)' }}
+          />
+
+          {/* Zoom controls */}
+          <div className="flex items-center gap-1">
+            <button
+              onClick={() => onZoomChange(Math.max(24, prefs.zoomX - 10))}
+              className="p-1 rounded-full hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+              aria-label="Zoom out"
+              title="Zoom out"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <ZoomOut size={12.5} />
+            </button>
+            <input
+              type="range"
+              min={24}
+              max={120}
+              value={prefs.zoomX}
+              onChange={(e) => onZoomChange(Number(e.target.value))}
+              className="daw-slider w-16 hidden sm:block"
+              aria-label="Timeline horizontal zoom"
+            />
+            <button
+              onClick={() => onZoomChange(Math.min(120, prefs.zoomX + 10))}
+              className="p-1 rounded-full hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+              aria-label="Zoom in"
+              title="Zoom in"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <ZoomIn size={12.5} />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Persistent Always-Visible Custom Horizontal Timeline Scrollbar */}
+      <div
+        className="flex shrink-0 border-t select-none"
+        style={{
+          height: 12,
+          borderColor: 'var(--border-subtle)',
+          backgroundColor: 'var(--bg-sunken)',
+        }}
+      >
+        {prefs.showTrackHeaders && (
+          <div
+            className="shrink-0 border-r"
+            style={{
+              width: HEADER_WIDTH,
+              borderColor: 'var(--border-subtle)',
+              backgroundColor: 'var(--bg-surface)',
+            }}
+          />
+        )}
+        <div
+          ref={hTrackRef}
+          onPointerDown={handleHTrackPointerDown}
+          className="relative flex-1 min-w-0 h-full px-[3px] flex items-center cursor-pointer"
+          role="scrollbar"
+          aria-orientation="horizontal"
+          aria-label="Timeline horizontal scroll"
+        >
+          <div
+            ref={hThumbRef}
+            onPointerDown={handleHThumbPointerDown}
+            onPointerMove={handleHThumbPointerMove}
+            onPointerUp={handleHThumbPointerUp}
+            onPointerCancel={handleHThumbPointerUp}
+            className="h-[6px] rounded-full cursor-grab active:cursor-grabbing hover:brightness-125 transition-colors will-change-transform"
+            style={{
+              width: 120,
+              opacity: 0.92,
+              backgroundColor: 'var(--text-muted)',
+            }}
+          />
+        </div>
+      </div>
+
+      {/* Right-Click Context Menu */}
+      {contextMenu && (() => {
+        const menuW = 216;
+        const estH = contextMenu.kind === 'clip' ? 168 : contextMenu.kind === 'track' ? 310 : 265;
+        const left = Math.min(contextMenu.x, Math.max(8, window.innerWidth - menuW - 8));
+        const top = Math.min(contextMenu.y, Math.max(8, window.innerHeight - estH - 8));
+        const targetTrack = contextMenu.trackId
+          ? project.tracks.find((t) => t.id === contextMenu.trackId) || null
+          : null;
+        const close = () => setContextMenu(null);
+
+        const importAudioAction = () => {
+          const audioTarget =
+            (targetTrack?.type === 'audio' ? targetTrack : null) ||
+            project.tracks.find((t) => t.id === selectedTrackId && t.type === 'audio') ||
+            project.tracks.find((t) => t.type === 'audio');
+          close();
+          if (audioTarget) triggerAudioUpload(audioTarget.id);
+          else onAddTrack('audio');
+        };
+
+        const addTrackSection = (
+          <>
+            <div
+              className="px-2.5 pt-1 pb-0.5 text-[9.5px] font-semibold uppercase tracking-[0.12em]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Add Track
+            </div>
+            <button
+              onClick={() => {
+                onAddTrack('audio');
+                close();
+              }}
+              className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              <AudioWaveform size={13} style={{ color: '#e06a5a' }} />
+              <span>Audio / Recording Track</span>
+            </button>
+            {(['poly-synth', 'electric-piano', 'bass-synth', 'warm-pad'] as InstrumentKind[]).map(
+              (kind) => (
+                <button
+                  key={kind}
+                  onClick={() => {
+                    onAddTrack('midi', kind);
+                    close();
+                  }}
+                  className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <Music size={13} style={{ color: 'var(--accent)' }} />
+                  <span>{INSTRUMENT_LABELS[kind]}</span>
+                </button>
+              )
+            )}
+            <button
+              onClick={() => {
+                onAddTrack('drum', 'drum-kit');
+                close();
+              }}
+              className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              <Drum size={13} style={{ color: '#e09f3e' }} />
+              <span>Drum Kit</span>
+            </button>
+          </>
+        );
+
+        return (
+          <>
+            <div
+              className="fixed inset-0 z-[90]"
+              onClick={close}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                close();
+              }}
+            />
+            <div
+              role="menu"
+              onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.preventDefault()}
+              className="fixed z-[100] p-1 rounded-lg border backdrop-blur-md shadow-2xl select-none"
+              style={{
+                left,
+                top,
+                width: menuW,
+                backgroundColor: 'color-mix(in srgb, var(--bg-surface) 92%, transparent)',
+                borderColor: 'var(--border-strong)',
+                boxShadow: '0 14px 36px rgba(0, 0, 0, 0.48)',
+              }}
+            >
+              {contextMenu.kind === 'clip' && contextMenu.trackId && contextMenu.clipId ? (
+                <>
+                  <button
+                    onClick={() => {
+                      const tid = contextMenu.trackId!;
+                      const cid = contextMenu.clipId!;
+                      close();
+                      onOpenClipEditor(tid, cid);
+                    }}
+                    className="flex items-center justify-between w-full px-2.5 py-1.5 text-[11.5px] font-medium rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Music size={12.5} style={{ color: 'var(--accent)' }} />
+                      Open Editor
+                    </span>
+                    <span className="text-[9.5px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                      2× click
+                    </span>
+                  </button>
+                  <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+                  <button
+                    onClick={() => {
+                      close();
+                      onSplitClip();
+                    }}
+                    className="flex items-center justify-between w-full px-2.5 py-1.5 text-[11.5px] rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Scissors size={12.5} style={{ color: 'var(--text-secondary)' }} />
+                      Split at Playhead
+                    </span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      close();
+                      onDuplicateClip();
+                    }}
+                    className="flex items-center justify-between w-full px-2.5 py-1.5 text-[11.5px] rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Copy size={12.5} style={{ color: 'var(--text-secondary)' }} />
+                      Duplicate
+                    </span>
+                    <span className="text-[9.5px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                      ⌘D
+                    </span>
+                  </button>
+                  <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+                  <button
+                    onClick={() => {
+                      close();
+                      onDeleteClip();
+                    }}
+                    className="flex items-center justify-between w-full px-2.5 py-1.5 text-[11.5px] rounded hover:bg-[rgba(239,75,83,0.16)] cursor-pointer transition-colors"
+                    style={{ color: '#f06a71' }}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Trash2 size={12.5} />
+                      Delete
+                    </span>
+                    <span className="text-[9.5px] font-mono opacity-80">Del</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  {addTrackSection}
+                  <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+                  {targetTrack && targetTrack.type !== 'audio' && (
+                    <button
+                      onClick={() => {
+                        const beat = contextMenu.beat ?? Math.floor(playheadBeat / beatsPerBar) * beatsPerBar;
+                        close();
+                        onAddClip(targetTrack.id, beat, beatsPerBar);
+                      }}
+                      className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      <Plus size={12.5} style={{ color: 'var(--accent)' }} />
+                      <span>New Pattern on {targetTrack.name}</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={importAudioAction}
+                    className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <Upload size={12.5} style={{ color: 'var(--text-secondary)' }} />
+                    <span>Import Audio File…</span>
+                  </button>
+                  {contextMenu.kind === 'track' && targetTrack && (
+                    <>
+                      <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+                      <button
+                        onClick={() => {
+                          close();
+                          toggleTrackAutomation(targetTrack.id);
+                        }}
+                        className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        <Activity size={12.5} style={{ color: 'var(--accent)' }} />
+                        <span>{autoOpenByTrack[targetTrack.id] ? 'Hide Automation Lane' : 'Show Automation Lane'}</span>
+                      </button>
+                      <button
+                        onClick={() => {
+                          close();
+                          onDuplicateTrack(targetTrack.id);
+                        }}
+                        className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        <Copy size={12.5} style={{ color: 'var(--text-secondary)' }} />
+                        <span>Duplicate Track</span>
+                      </button>
+                      {project.tracks.length > 1 && (
+                        <button
+                          onClick={() => {
+                            close();
+                            onDeleteTrack(targetTrack.id);
+                          }}
+                          className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[rgba(239,75,83,0.16)] cursor-pointer transition-colors"
+                          style={{ color: '#f06a71' }}
+                        >
+                          <Trash2 size={12.5} />
+                          <span>Delete Track</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+          </>
+        );
+      })()}
+
+      {/* Mid-Song Key Change Marker Editor Popover */}
+      {editingKeyId && keyMenuPos && (() => {
+        const kc = sortedKeyChanges.find((m) => m.id === editingKeyId);
+        if (!kc) return null;
+        const left = Math.min(keyMenuPos.x, Math.max(8, window.innerWidth - 252));
+        const top = Math.min(keyMenuPos.y + 8, Math.max(8, window.innerHeight - 250));
+        return (
+          <>
+            <div
+              className="fixed inset-0 z-[90]"
+              onClick={() => {
+                setEditingKeyId(null);
+                setKeyMenuPos(null);
+              }}
+            />
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="fixed z-[100] w-60 p-3 rounded-lg border shadow-2xl select-none"
+              style={{
+                left,
+                top,
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-strong)',
+              }}
+            >
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[10px] font-semibold uppercase tracking-[0.12em]" style={{ color: 'var(--text-muted)' }}>
+                  Key Change · Bar {Math.floor(kc.beat / beatsPerBar) + 1}
+                </span>
+                <button
+                  onClick={() => {
+                    onDeleteKeyChange?.(kc.id);
+                    setEditingKeyId(null);
+                    setKeyMenuPos(null);
+                  }}
+                  className="p-1 rounded hover:bg-[rgba(239,75,83,0.16)] cursor-pointer"
+                  style={{ color: '#f06a71' }}
+                  title="Remove key change"
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+              <div className="grid grid-cols-6 gap-1 mb-2.5">
+                {NOTE_NAMES.map((note, idx) => {
+                  const active = kc.root === idx;
+                  return (
+                    <button
+                      key={note}
+                      onClick={() => onUpdateKeyChange?.(kc.id, { root: idx })}
+                      className="py-1 rounded text-[11px] font-mono font-semibold border cursor-pointer"
+                      style={{
+                        backgroundColor: active ? getKeyColor(idx) : 'var(--bg-sunken)',
+                        borderColor: active ? getKeyColor(idx) : 'var(--border-subtle)',
+                        color: active ? '#101216' : 'var(--text-primary)',
+                      }}
+                    >
+                      {note}
+                    </button>
+                  );
+                })}
+              </div>
+              <label className="flex items-center justify-between gap-2 text-[11px] mb-2.5" style={{ color: 'var(--text-secondary)' }}>
+                <span>Scale</span>
+                <select
+                  value={kc.scale}
+                  onChange={(e) => onUpdateKeyChange?.(kc.id, { scale: e.target.value as ScaleId })}
+                  className="flex-1 rounded border px-2 py-1 text-[11px] font-mono outline-none cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-sunken)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  {SCALE_DEFINITIONS.map((sc) => (
+                    <option key={sc.id} value={sc.id} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                      {sc.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {onTransposeSectionToKey && (
+                <button
+                  onClick={() => {
+                    onTransposeSectionToKey(kc.id);
+                    setEditingKeyId(null);
+                    setKeyMenuPos(null);
+                  }}
+                  className="w-full py-1.5 rounded-md border text-[11px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--accent)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  Smart-Transpose Notes in Section
+                </button>
+              )}
+            </div>
+          </>
+        );
+      })()}
+      {/* Detected Chord Inspector Popover */}
+      {inspectChordId && inspectChordPos && (() => {
+        const ch = detectedChords.find((c) => c.id === inspectChordId);
+        if (!ch) return null;
+        const left = Math.min(inspectChordPos.x, Math.max(8, window.innerWidth - 248));
+        const top = Math.min(inspectChordPos.y + 8, Math.max(8, window.innerHeight - 210));
+        const keyAtChord = getKeyAtBeat(project, ch.startBeat + 0.05);
+        const useFlats = prefersFlats(keyAtChord.root, keyAtChord.scale);
+        const noteList = ch.pitchClasses.map((pc) => formatPitchClass(pc, useFlats)).join(' · ');
+        const barStart = Math.floor(ch.startBeat / beatsPerBar) + 1;
+        const barEnd = Math.max(barStart, Math.ceil(ch.endBeat / beatsPerBar));
+        const accentColor = ch.inKey ? getKeyColor(ch.root) : '#e09f3e';
+
+        return (
+          <>
+            <div
+              className="fixed inset-0 z-[90]"
+              onClick={() => {
+                setInspectChordId(null);
+                setInspectChordPos(null);
+              }}
+            />
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="fixed z-[100] w-60 p-3 rounded-lg border shadow-2xl select-none"
+              style={{
+                left,
+                top,
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-strong)',
+              }}
+            >
+              <div className="flex items-start justify-between gap-2 mb-2">
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[16px] font-mono font-bold leading-none" style={{ color: accentColor }}>
+                      {ch.symbol}
+                    </span>
+                    <span
+                      className="text-[9.5px] font-mono px-1.5 py-0.5 rounded border"
+                      style={{
+                        borderColor: `${accentColor}55`,
+                        backgroundColor: `${accentColor}16`,
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      {ch.romanNumeral}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px] mt-1" style={{ color: 'var(--text-secondary)' }}>
+                    {ch.qualityLabel}
+                  </div>
+                </div>
+                <span
+                  className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded"
+                  style={{
+                    backgroundColor: 'var(--bg-sunken)',
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  {ch.source}
+                </span>
+              </div>
+
+              <div
+                className="flex flex-col gap-1 text-[10px] font-mono py-2 mb-2 border-y"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+              >
+                <div className="flex justify-between">
+                  <span style={{ color: 'var(--text-muted)' }}>Notes</span>
+                  <span style={{ color: 'var(--text-primary)' }}>{noteList}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span style={{ color: 'var(--text-muted)' }}>Bars</span>
+                  <span>{barStart === barEnd ? `Bar ${barStart}` : `Bars ${barStart}–${barEnd}`}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span style={{ color: 'var(--text-muted)' }}>Key ({formatKeyName(keyAtChord.root, keyAtChord.scale, true)})</span>
+                  <span style={{ color: ch.inKey ? '#34b37e' : '#e09f3e' }}>
+                    {ch.inKey ? 'Diatonic' : 'Non-diatonic'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => audioEngine.previewChord(ch.voicing)}
+                  className="flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-md border text-[11px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: accentColor,
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <Play size={11} />
+                  Audition
+                </button>
+                <button
+                  onClick={() => {
+                    onSeek(ch.startBeat);
+                    setInspectChordId(null);
+                    setInspectChordPos(null);
+                  }}
+                  className="px-2.5 py-1.5 rounded-md border text-[11px] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                  style={{
+                    backgroundColor: 'var(--bg-sunken)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  Jump
+                </button>
+              </div>
+            </div>
+          </>
+        );
+      })()}
+    </div>
+  );
+};

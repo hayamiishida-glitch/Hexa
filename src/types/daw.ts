@@ -1,0 +1,244 @@
+export type TrackType = 'midi' | 'drum' | 'audio';
+
+export type InstrumentKind =
+  | 'poly-synth'
+  | 'electric-piano'
+  | 'bass-synth'
+  | 'warm-pad'
+  | 'drum-kit';
+
+export type SynthWaveform = 'sawtooth' | 'square' | 'triangle' | 'sine';
+
+export interface InstrumentParams {
+  kind: InstrumentKind;
+  presetName: string;
+  waveform: SynthWaveform;
+  attack: number; // seconds 0.002..1.5
+  decay: number; // seconds 0.01..2.0
+  sustain: number; // 0..1
+  release: number; // seconds 0.02..3.0
+  cutoff: number; // Hz 120..12000
+  resonance: number; // Q 0.5..12
+  detune: number; // cents 0..35
+  drive: number; // 0..1
+  tone: number; // 0..1 (FM mod / drum pitch brightness)
+}
+
+export interface EQEffect {
+  enabled: boolean;
+  low: number; // dB -12..12
+  mid: number; // dB -12..12
+  high: number; // dB -12..12
+}
+
+export interface DriveEffect {
+  enabled: boolean;
+  amount: number; // 0..1
+}
+
+export interface CompressorEffect {
+  enabled: boolean;
+  threshold: number; // dB -48..0
+  ratio: number; // 1..12
+  makeup: number; // dB 0..12
+}
+
+export interface DelayEffect {
+  enabled: boolean;
+  time: number; // seconds 0.05..1.0
+  feedback: number; // 0..0.85
+  mix: number; // 0..1
+}
+
+export interface ReverbEffect {
+  enabled: boolean;
+  decay: number; // seconds 0.4..4.0 (UI control)
+  mix: number; // 0..1
+}
+
+export interface TrackEffects {
+  eq: EQEffect;
+  drive: DriveEffect;
+  compressor: CompressorEffect;
+  delay: DelayEffect;
+  reverb: ReverbEffect;
+}
+
+export interface MidiNote {
+  id: string;
+  pitch: number; // MIDI note number (e.g. 60 = C4)
+  startBeat: number; // relative to clip start
+  durationBeats: number;
+  velocity: number; // 0..1
+}
+
+export interface TimelineClip {
+  id: string;
+  trackId: string;
+  name: string;
+  type: 'midi' | 'drum' | 'audio';
+  startBeat: number; // absolute beat position on timeline
+  durationBeats: number; // clip length in beats
+  notes?: MidiNote[]; // for midi & drum clips
+  // For audio clips
+  audioId?: string; // key into in-memory / IndexedDB AudioBuffer store
+  audioOffsetSec?: number; // trim offset into source AudioBuffer
+  audioDurationSec?: number; // total source duration in seconds
+  peaks?: number[]; // normalized waveform peaks 0..1 for fast rendering
+  gain?: number; // clip gain multiplier
+  color?: string;
+}
+
+export interface TrackSend {
+  enabled: boolean;
+  amount: number; // 0..1
+}
+
+export interface TrackSends {
+  reverb: TrackSend;
+  delay: TrackSend;
+}
+
+export type ScaleId =
+  | 'major'
+  | 'minor'
+  | 'harmonic-minor'
+  | 'dorian'
+  | 'mixolydian'
+  | 'pentatonic-major'
+  | 'pentatonic-minor'
+  | 'chromatic';
+
+export interface KeyChangeMarker {
+  id: string;
+  beat: number;
+  root: number; // 0 = C .. 11 = B
+  scale: ScaleId;
+}
+
+export type AutomationParamId =
+  | 'volume'
+  | 'pan'
+  | 'cutoff'
+  | 'reverbSend'
+  | 'delaySend';
+
+export interface AutomationPoint {
+  id: string;
+  beat: number;
+  value: number; // normalized 0..1
+}
+
+export interface AutomationLane {
+  id: string;
+  param: AutomationParamId;
+  enabled: boolean;
+  points: AutomationPoint[];
+}
+
+export interface Track {
+  id: string;
+  name: string;
+  type: TrackType;
+  channelMode?: 'mono' | 'stereo';
+  color: string;
+  volume: number; // 0..1.25 (1.0 = 0dB)
+  pan: number; // -1..1
+  muted: boolean;
+  solo: boolean;
+  armed: boolean;
+  monitor: boolean;
+  instrument: InstrumentParams;
+  effects: TrackEffects;
+  sends?: TrackSends;
+  automation?: AutomationLane[];
+  clips: TimelineClip[];
+}
+
+export interface MasterEffects {
+  eq: EQEffect;
+  compressor: CompressorEffect;
+  reverb: ReverbEffect;
+  volume: number; // 0..1.25
+}
+
+export interface SendBuses {
+  reverb: {
+    enabled: boolean;
+    decay: number; // seconds 0.6..4.0
+    level: number; // return gain 0..1.25
+  };
+  delay: {
+    enabled: boolean;
+    time: number; // seconds 0.08..0.9
+    feedback: number; // 0..0.82
+    level: number; // return gain 0..1.25
+  };
+}
+
+export interface ProjectData {
+  id: string;
+  name: string;
+  bpm: number;
+  timeSignature: [number, number]; // [4,4] | [3,4] | [6,8]
+  keyRoot?: number; // 0..11 (0 = C, 5 = F)
+  scaleId?: ScaleId;
+  keyChanges?: KeyChangeMarker[];
+  totalBars: number;
+  loopEnabled: boolean;
+  loopStartBeat: number;
+  loopEndBeat: number;
+  tracks: Track[];
+  master: MasterEffects;
+  sends?: SendBuses;
+  updatedAt: number;
+}
+
+export type ThemeId = 'graphite' | 'light' | 'analog' | 'slate';
+export type AccentId = 'cyan' | 'amber' | 'emerald' | 'coral' | 'violet';
+export type DensityId = 'compact' | 'standard' | 'spacious';
+export type DockTab = 'editor' | 'instrument' | 'effects' | 'mixer';
+
+export interface WorkspacePreferences {
+  theme: ThemeId;
+  accent: AccentId;
+  density: DensityId;
+  showTrackHeaders: boolean;
+  showBottomDock: boolean;
+  showBrowser: boolean;
+  bottomDockHeight: number;
+  zoomX: number; // pixels per beat
+  snapBeats: number; // 0 = off, 4, 2, 1, 0.5, 0.25
+  metronomeEnabled: boolean;
+  countInBars: number;
+  showWaveformGrid: boolean;
+  followPlayhead: boolean;
+}
+
+export interface DrumLane {
+  pitch: number;
+  name: string;
+  short: string;
+}
+
+export const DRUM_LANES: DrumLane[] = [
+  { pitch: 36, name: 'Kick', short: 'KCK' },
+  { pitch: 38, name: 'Snare', short: 'SNR' },
+  { pitch: 39, name: 'Clap', short: 'CLP' },
+  { pitch: 42, name: 'Closed Hat', short: 'CHH' },
+  { pitch: 46, name: 'Open Hat', short: 'OHH' },
+  { pitch: 45, name: 'Low Tom', short: 'LTM' },
+  { pitch: 48, name: 'Mid Tom', short: 'MTM' },
+  { pitch: 51, name: 'Ride', short: 'RDE' },
+];
+
+export const TRACK_COLORS = [
+  '#32a8c2',
+  '#34b37e',
+  '#e09f3e',
+  '#e06a5a',
+  '#8b7be8',
+  '#5b8af0',
+  '#d475a2',
+  '#7aa84d',
+];

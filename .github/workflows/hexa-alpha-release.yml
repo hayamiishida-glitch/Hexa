@@ -1,0 +1,64 @@
+name: Hexa Alpha Build & Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  web-check:
+    name: Web App (TypeScript & Vite Build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  rust-windows-exe:
+    name: Windows EXE (Hexa v0.1.0-alpha.1)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-cadence
+      - name: Check formatting & run Rust unit tests
+        working-directory: rust-cadence
+        run: |
+          cargo test
+          cargo check --all-targets
+      - name: Build release executable (hexa.exe with Administrator UAC manifest)
+        working-directory: rust-cadence
+        run: cargo build --release
+      - name: Package Alpha Windows Archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-exe | Out-Null
+          Copy-Item rust-cadence/target/release/hexa.exe dist-exe/hexa.exe
+          Copy-Item rust-cadence/README.md dist-exe/README.txt
+          Compress-Archive -Path dist-exe/* -DestinationPath Hexa-v0.1.0-alpha.1-windows-x86_64.zip -Force
+      - name: Upload Windows EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hexa-v0.1.0-alpha.1-windows-x86_64
+          path: Hexa-v0.1.0-alpha.1-windows-x86_64.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Alpha Pre-Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          name: Hexa ${{ github.ref_name }} (Alpha)
+          files: Hexa-v0.1.0-alpha.1-windows-x86_64.zip

@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+dist-exe/
+coverage/
+rust-cadence/target/
+*.exe
+*.pdb
+*.zip
+.DS_Store
+*.log
+.env*
+!.env.example

@@ -1,0 +1,6 @@
+{
+  "name": "Cadence",
+  "description": "A lightweight, customizable browser-based digital audio workstation with multi-track recording, built-in virtual instruments, lightweight audio effects, piano roll, mixer, and WAV export.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

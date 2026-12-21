@@ -1,0 +1,2084 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Sliders, Piano, AudioLines, LayoutGrid, ChevronDown } from 'lucide-react';
+import {
+  AutomationLane,
+  DockTab,
+  InstrumentKind,
+  InstrumentParams,
+  KeyChangeMarker,
+  MasterEffects,
+  ProjectData,
+  ScaleId,
+  SendBuses,
+  TimelineClip,
+  TRACK_COLORS,
+  Track,
+  TrackEffects,
+  TrackType,
+  WorkspacePreferences,
+} from './types/daw';
+import {
+  createBlankProject,
+  createStarterProject,
+  DEFAULT_PREFERENCES,
+} from './data/starterProject';
+import {
+  createDefaultEffects,
+  createDefaultSendBuses,
+  createDefaultTrackSends,
+  getDefaultInstrument,
+  INSTRUMENT_LABELS,
+  INSTRUMENT_PRESETS,
+} from './data/presets';
+import { PIANO_KEY_BINDINGS, secondsToBeats, uid } from './utils/music';
+import {
+  classifyDragTransfer,
+  classifyDroppedFile,
+  DragItemKind,
+  parseMidiFile,
+} from './utils/midiImport';
+import {
+  formatKeyName,
+  getKeyAtBeat,
+  getSortedKeyChanges,
+  transposePitchBetweenKeys,
+} from './utils/theory';
+import {
+  loadPrefsFromStorage,
+  loadProjectFromStorage,
+  savePrefsToStorage,
+  saveProjectToStorage,
+} from './utils/storage';
+import { audioEngine, MeterSnapshot } from './audio/engine';
+import { TransportBar } from './components/TransportBar';
+import { BrowserPanel } from './components/BrowserPanel';
+import { ArrangementView } from './components/ArrangementView';
+import { PianoRollEditor } from './components/PianoRollEditor';
+import { InstrumentPanel } from './components/InstrumentPanel';
+import { EffectsRack } from './components/EffectsRack';
+import { MixerView } from './components/MixerView';
+import { MasterOutputBar } from './components/MasterOutputBar';
+import { CustomizeModal } from './components/CustomizeModal';
+import { ExportModal } from './components/ExportModal';
+import { ProjectModal } from './components/ProjectModal';
+
+export default function App() {
+  const [project, setProject] = useState<ProjectData>(
+    () => loadProjectFromStorage() || createStarterProject()
+  );
+  const [prefs, setPrefs] = useState<WorkspacePreferences>(() => ({
+    ...DEFAULT_PREFERENCES,
+    ...(loadPrefsFromStorage() || {}),
+  }));
+
+  const [history, setHistory] = useState<{ past: ProjectData[]; future: ProjectData[] }>({
+    past: [],
+    future: [],
+  });
+
+  const [selectedTrackId, setSelectedTrackId] = useState<string | null>(
+    () => project.tracks[0]?.id || null
+  );
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(
+    () => project.tracks[0]?.clips[0]?.id || null
+  );
+  const [dockTab, setDockTab] = useState<DockTab>('editor');
+  const [fxTarget, setFxTarget] = useState<'track' | 'master'>('track');
+
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [playheadBeat, setPlayheadBeat] = useState(0);
+  const [octave, setOctave] = useState(4);
+  const [activeNotes, setActiveNotes] = useState<Set<number>>(new Set());
+
+  const [masterMuted, setMasterMuted] = useState(false);
+
+  const [meters, setMeters] = useState<MeterSnapshot>({
+    masterPeak: 0,
+    masterPeakL: 0,
+    masterPeakR: 0,
+    peakHoldL: 0,
+    peakHoldR: 0,
+    sendReverbPeak: 0,
+    sendReverbPeakL: 0,
+    sendReverbPeakR: 0,
+    sendDelayPeak: 0,
+    masterWaveform: [],
+    tracks: {},
+    trackLevelsStereo: {},
+    inputLevel: 0,
+  });
+
+  const [showCustomize, setShowCustomize] = useState(false);
+  const [showExport, setShowExport] = useState(false);
+  const [showProject, setShowProject] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [appDragKind, setAppDragKind] = useState<Exclude<DragItemKind, 'none'> | null>(null);
+
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  const selectedTrackIdRef = useRef(selectedTrackId);
+  selectedTrackIdRef.current = selectedTrackId;
+  const playheadRef = useRef(playheadBeat);
+  playheadRef.current = playheadBeat;
+  const isRecordingRef = useRef(isRecording);
+  isRecordingRef.current = isRecording;
+  const [liveTake, setLiveTake] = useState<{
+    trackId: string;
+    type: 'audio' | 'midi' | 'drum';
+    startBeat: number;
+    clipId?: string;
+  } | null>(null);
+  const liveTakeRef = useRef(liveTake);
+  liveTakeRef.current = liveTake;
+  const isStartingRecordRef = useRef(false);
+  const recordingNoteStartRef = useRef<Map<number, { startBeat: number; trackId: string }>>(new Map());
+  const midiRecordClipRef = useRef<{ trackId: string; clipId: string; startBeat: number } | null>(null);
+  const dockResizeRef = useRef<{ startY: number; startH: number } | null>(null);
+  const [isResizingDock, setIsResizingDock] = useState(false);
+  const globalAudioFileRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const heldQwertyRef = useRef<Set<string>>(new Set());
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // Ensure the app-wide file-drag hint always clears after drop or cancelled drag
+  useEffect(() => {
+    const clear = () => setAppDragKind(null);
+    window.addEventListener('dragend', clear);
+    window.addEventListener('drop', clear);
+    return () => {
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('drop', clear);
+    };
+  }, []);
+
+  // Apply theme & accent onto root element
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-theme', prefs.theme);
+    root.setAttribute('data-accent', prefs.accent);
+    if (prefs.theme === 'light') {
+      root.classList.remove('dark');
+    } else {
+      root.classList.add('dark');
+    }
+    savePrefsToStorage(prefs);
+  }, [prefs]);
+
+  // Persist project & sync Web Audio engine
+  useEffect(() => {
+    audioEngine.syncProject(
+      masterMuted
+        ? { ...project, master: { ...project.master, volume: 0 } }
+        : project
+    );
+    const id = window.setTimeout(() => {
+      saveProjectToStorage(project);
+    }, 350);
+    return () => window.clearTimeout(id);
+  }, [project, masterMuted]);
+
+  // Sync metronome flag
+  useEffect(() => {
+    audioEngine.setMetronome(prefs.metronomeEnabled);
+  }, [prefs.metronomeEnabled]);
+
+  // Restore audio buffers from IndexedDB on initial mount
+  useEffect(() => {
+    const audioIds: string[] = [];
+    projectRef.current.tracks.forEach((tr) => {
+      tr.clips.forEach((c) => {
+        if (c.type === 'audio' && c.audioId) audioIds.push(c.audioId);
+      });
+    });
+    if (audioIds.length > 0) {
+      Promise.all(audioIds.map((id) => audioEngine.restoreAudioBuffer(id))).catch(() => {});
+    }
+  }, []);
+
+  // Register engine beat callback
+  useEffect(() => {
+    audioEngine.setBeatCallback((beat) => {
+      setPlayheadBeat(beat);
+    });
+  }, []);
+
+  // React state metering loop only needed for the Instrument panel oscilloscope waveform;
+  // all volume meters subscribe directly to audioEngine.subscribeMeters() at 60fps+.
+  useEffect(() => {
+    if (!prefs.showBottomDock || dockTab !== 'instrument') return;
+    let rafId = 0;
+    const tick = () => {
+      const snap = audioEngine.getMeterSnapshot();
+      setMeters((prev) => {
+        const hasSignal =
+          snap.masterPeak > 0.002 ||
+          snap.peakHoldL > 0.002 ||
+          snap.peakHoldR > 0.002 ||
+          snap.sendReverbPeak > 0.002 ||
+          snap.sendDelayPeak > 0.002 ||
+          snap.inputLevel > 0.002;
+        const hadSignal =
+          prev.masterPeak > 0.002 ||
+          prev.peakHoldL > 0.002 ||
+          prev.peakHoldR > 0.002 ||
+          prev.sendReverbPeak > 0.002 ||
+          prev.sendDelayPeak > 0.002 ||
+          prev.inputLevel > 0.002;
+        if (!hasSignal && !hadSignal && !isPlaying && !isRecording) {
+          return prev;
+        }
+        return snap;
+      });
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, isRecording, prefs.showBottomDock, dockTab]);
+
+  // Safe monitor sync for armed audio track
+  useEffect(() => {
+    const anyMonitor = project.tracks.some((t) => t.type === 'audio' && t.armed && t.monitor);
+    if (anyMonitor) {
+      audioEngine.ensureMicAccess().then((ok) => {
+        if (ok) audioEngine.setMonitor(true);
+      });
+    } else {
+      audioEngine.setMonitor(false);
+    }
+  }, [project.tracks]);
+
+  // Commit project mutation with undo history (keep updaters pure — never nest setState)
+  const mutateProject = useCallback((updater: (prev: ProjectData) => ProjectData, recordUndo = true) => {
+    const prev = projectRef.current;
+    const rawNext = updater(prev);
+    if (rawNext === prev) return;
+    const bpb = rawNext.timeSignature[0] || 4;
+    let furthestEnd = 0;
+    for (const tr of rawNext.tracks) {
+      for (const c of tr.clips) {
+        const end = c.startBeat + c.durationBeats;
+        if (end > furthestEnd) furthestEnd = end;
+      }
+    }
+    const loopEndBar = rawNext.loopEnabled ? Math.ceil(rawNext.loopEndBeat / bpb) : 0;
+    const neededBars = Math.max(
+      16,
+      rawNext.totalBars,
+      Math.ceil(furthestEnd / bpb) + 4,
+      loopEndBar + 2
+    );
+    const next = { ...rawNext, totalBars: neededBars, updatedAt: Date.now() };
+    projectRef.current = next;
+    setProject(next);
+    if (recordUndo) {
+      const nextHistory = {
+        past: [...historyRef.current.past.slice(-39), prev],
+        future: [],
+      };
+      historyRef.current = nextHistory;
+      setHistory(nextHistory);
+    }
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    const h = historyRef.current;
+    if (h.past.length === 0) return;
+    const previous = h.past[h.past.length - 1];
+    const nextHistory = {
+      past: h.past.slice(0, -1),
+      future: [projectRef.current, ...h.future.slice(0, 39)],
+    };
+    projectRef.current = previous;
+    historyRef.current = nextHistory;
+    setHistory(nextHistory);
+    setProject(previous);
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    const h = historyRef.current;
+    if (h.future.length === 0) return;
+    const next = h.future[0];
+    const nextHistory = {
+      past: [...h.past, projectRef.current],
+      future: h.future.slice(1),
+    };
+    projectRef.current = next;
+    historyRef.current = nextHistory;
+    setHistory(nextHistory);
+    setProject(next);
+  }, []);
+
+  // Live MIDI/Drum take clip grows dynamically with playhead while recording
+  useEffect(() => {
+    if (!isRecording || !midiRecordClipRef.current) return;
+    const rec = midiRecordClipRef.current;
+    const bpb = projectRef.current.timeSignature[0] || 4;
+    const elapsedBeats = playheadBeat - rec.startBeat;
+    const needed = Math.max(bpb, Math.ceil((elapsedBeats + 1) / bpb) * bpb);
+    const track = projectRef.current.tracks.find((t) => t.id === rec.trackId);
+    const clip = track?.clips.find((c) => c.id === rec.clipId);
+    if (!clip || needed <= clip.durationBeats) return;
+    mutateProject(
+      (p) => ({
+        ...p,
+        tracks: p.tracks.map((tr) =>
+          tr.id !== rec.trackId
+            ? tr
+            : {
+                ...tr,
+                clips: tr.clips.map((c) =>
+                  c.id !== rec.clipId ? c : { ...c, durationBeats: needed }
+                ),
+              }
+        ),
+      }),
+      false
+    );
+  }, [isRecording, playheadBeat, mutateProject]);
+
+  // Finalize an active MIDI/Drum live take: flush held notes, snap length, prune empty takes
+  const finalizeMidiLiveTake = useCallback(() => {
+    const recClip = midiRecordClipRef.current;
+    if (!recClip) return;
+    midiRecordClipRef.current = null;
+
+    const endBeat = playheadRef.current;
+    const flushedNotes: {
+      id: string;
+      pitch: number;
+      startBeat: number;
+      durationBeats: number;
+      velocity: number;
+    }[] = [];
+
+    recordingNoteStartRef.current.forEach((recStart, pitch) => {
+      if (recStart.trackId === recClip.trackId) {
+        const relStart = Math.max(0, recStart.startBeat - recClip.startBeat);
+        const dur = Math.max(0.18, endBeat - recStart.startBeat);
+        flushedNotes.push({
+          id: uid('n'),
+          pitch,
+          startBeat: relStart,
+          durationBeats: dur,
+          velocity: 0.82,
+        });
+      }
+      audioEngine.noteOff(recStart.trackId, pitch);
+    });
+    recordingNoteStartRef.current.clear();
+    setActiveNotes(new Set());
+
+    const track = projectRef.current.tracks.find((t) => t.id === recClip.trackId);
+    const existingClip = track?.clips.find((c) => c.id === recClip.clipId);
+    if (!existingClip) return;
+
+    const allNotes = [...(existingClip.notes || []), ...flushedNotes];
+    if (allNotes.length === 0) {
+      // Remove empty ghost clip so failed/cancelled takes don't clutter the timeline
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) =>
+            tr.id !== recClip.trackId
+              ? tr
+              : { ...tr, clips: tr.clips.filter((c) => c.id !== recClip.clipId) }
+          ),
+        }),
+        false
+      );
+      setSelectedClipId(null);
+      return;
+    }
+
+    const bpb = projectRef.current.timeSignature[0] || 4;
+    const lastNoteEnd = allNotes.reduce(
+      (max, n) => Math.max(max, n.startBeat + n.durationBeats),
+      0
+    );
+    const finalDur = Math.max(bpb, Math.ceil(lastNoteEnd / 2) * 2);
+
+    mutateProject((p) => ({
+      ...p,
+      tracks: p.tracks.map((tr) =>
+        tr.id !== recClip.trackId
+          ? tr
+          : {
+              ...tr,
+              clips: tr.clips.map((c) =>
+                c.id !== recClip.clipId
+                  ? c
+                  : {
+                      ...c,
+                      notes: allNotes,
+                      durationBeats: finalDur,
+                    }
+              ),
+            }
+      ),
+    }));
+    setSelectedClipId(recClip.clipId);
+    showToast(`Saved live take (${allNotes.length} note${allNotes.length === 1 ? '' : 's'})`);
+  }, [mutateProject, showToast]);
+
+  const stopRecordingSession = useCallback(() => {
+    isRecordingRef.current = false;
+    setIsRecording(false);
+    setLiveTake(null);
+
+    if (midiRecordClipRef.current) {
+      finalizeMidiLiveTake();
+    }
+
+    audioEngine.stopAudioRecording().then((res) => {
+      if (!res) return;
+      const durBeats = Math.max(0.5, secondsToBeats(res.durationSec, projectRef.current.bpm));
+      const existingCount =
+        projectRef.current.tracks.find((t) => t.id === res.trackId)?.clips.length || 0;
+      const newClip: TimelineClip = {
+        id: uid('clip'),
+        trackId: res.trackId,
+        name: `Take ${existingCount + 1}`,
+        type: 'audio',
+        startBeat: res.startBeat,
+        durationBeats: durBeats,
+        audioId: res.audioId,
+        audioOffsetSec: 0,
+        audioDurationSec: res.durationSec,
+        peaks: res.peaks,
+        gain: 1,
+      };
+      mutateProject((p) => ({
+        ...p,
+        tracks: p.tracks.map((tr) =>
+          tr.id === res.trackId ? { ...tr, clips: [...tr.clips, newClip] } : tr
+        ),
+      }));
+      setSelectedTrackId(res.trackId);
+      setSelectedClipId(newClip.id);
+      showToast('Recorded audio take added to timeline');
+    });
+  }, [finalizeMidiLiveTake, mutateProject, showToast]);
+
+  // Transport actions
+  const handleTogglePlay = useCallback(() => {
+    audioEngine.ensureContext();
+    if (isPlaying) {
+      audioEngine.pause();
+      setIsPlaying(false);
+      if (isRecordingRef.current) {
+        stopRecordingSession();
+      }
+    } else {
+      audioEngine.play(playheadRef.current);
+      setIsPlaying(true);
+    }
+  }, [isPlaying, stopRecordingSession]);
+
+  const handleStop = useCallback(() => {
+    if (isRecordingRef.current) {
+      stopRecordingSession();
+    }
+    audioEngine.stop();
+    setIsPlaying(false);
+    setPlayheadBeat(0);
+  }, [stopRecordingSession]);
+
+  const handleToggleRecord = useCallback(async () => {
+    if (isStartingRecordRef.current) return;
+    audioEngine.ensureContext();
+    if (isRecordingRef.current) {
+      audioEngine.pause();
+      setIsPlaying(false);
+      stopRecordingSession();
+      return;
+    }
+
+    const tracks = projectRef.current.tracks;
+    if (tracks.length === 0) {
+      showToast('Add a track before recording.');
+      return;
+    }
+
+    // Smart target selection:
+    // 1. Selected track if armed
+    // 2. First armed track (preferring audio if none selected)
+    // 3. Selected track (auto-arm it)
+    // 4. First audio track, else first track
+    const selected = tracks.find((t) => t.id === selectedTrackIdRef.current) || null;
+    const targetTrack =
+      (selected?.armed ? selected : null) ||
+      tracks.find((t) => t.armed) ||
+      selected ||
+      tracks.find((t) => t.type === 'audio') ||
+      tracks[0];
+
+    if (targetTrack.type === 'audio') {
+      isStartingRecordRef.current = true;
+      try {
+        const startBeat = playheadRef.current;
+        const ok = await audioEngine.startAudioRecording(targetTrack.id, startBeat);
+        if (!ok) {
+          showToast('Microphone unavailable — allow mic access to record audio.');
+          return;
+        }
+        // Re-sync exact start beat right after mic permission resolves
+        const syncedStart = playheadRef.current;
+        audioEngine.setRecordStartBeat(syncedStart);
+
+        if (!targetTrack.armed) {
+          mutateProject(
+            (p) => ({
+              ...p,
+              tracks: p.tracks.map((tr) =>
+                tr.id === targetTrack.id ? { ...tr, armed: true } : tr
+              ),
+            }),
+            false
+          );
+        }
+        selectedTrackIdRef.current = targetTrack.id;
+        setSelectedTrackId(targetTrack.id);
+        isRecordingRef.current = true;
+        setIsRecording(true);
+        setLiveTake({ trackId: targetTrack.id, type: 'audio', startBeat: syncedStart });
+        audioEngine.play(syncedStart);
+        setIsPlaying(true);
+        showToast(`Recording audio on ${targetTrack.name}`);
+      } finally {
+        isStartingRecordRef.current = false;
+      }
+      return;
+    }
+
+    // MIDI / Drum live take recording
+    const startBeat = Math.max(0, Math.floor(playheadRef.current));
+    const bpb = projectRef.current.timeSignature[0] || 4;
+    const clipId = uid('clip');
+    const takeNum = targetTrack.clips.filter((c) => c.name.startsWith('Live Take')).length + 1;
+    const newClip: TimelineClip = {
+      id: clipId,
+      trackId: targetTrack.id,
+      name: `Live Take ${takeNum}`,
+      type: targetTrack.type === 'drum' ? 'drum' : 'midi',
+      startBeat,
+      durationBeats: Math.max(bpb, Math.ceil((playheadRef.current - startBeat + 1) / bpb) * bpb),
+      notes: [],
+    };
+    midiRecordClipRef.current = { trackId: targetTrack.id, clipId, startBeat };
+    recordingNoteStartRef.current.clear();
+
+    mutateProject(
+      (p) => ({
+        ...p,
+        tracks: p.tracks.map((tr) =>
+          tr.id === targetTrack.id
+            ? { ...tr, armed: true, clips: [...tr.clips, newClip] }
+            : tr
+        ),
+      }),
+      false
+    );
+    selectedTrackIdRef.current = targetTrack.id;
+    setSelectedTrackId(targetTrack.id);
+    setSelectedClipId(clipId);
+    isRecordingRef.current = true;
+    setIsRecording(true);
+    setLiveTake({
+      trackId: targetTrack.id,
+      type: targetTrack.type === 'drum' ? 'drum' : 'midi',
+      startBeat,
+      clipId,
+    });
+    audioEngine.play(playheadRef.current);
+    setIsPlaying(true);
+    showToast(`Live take on ${targetTrack.name} — play keys A–; or MIDI controller`);
+  }, [mutateProject, showToast, stopRecordingSession]);
+
+  // Live note on/off (mouse, QWERTY, or external Web MIDI)
+  const triggerNoteOn = useCallback(
+    (pitch: number, velocity = 0.82) => {
+      const targetId =
+        isRecordingRef.current && midiRecordClipRef.current
+          ? midiRecordClipRef.current.trackId
+          : selectedTrackIdRef.current;
+      const track = projectRef.current.tracks.find((t) => t.id === targetId);
+      if (!track || track.type === 'audio') return;
+      audioEngine.noteOn(track, pitch, velocity);
+      setActiveNotes((prev) => {
+        const next = new Set(prev);
+        next.add(pitch);
+        return next;
+      });
+      if (isRecordingRef.current && midiRecordClipRef.current?.trackId === track.id) {
+        recordingNoteStartRef.current.set(pitch, {
+          startBeat: playheadRef.current,
+          trackId: track.id,
+        });
+      }
+    },
+    []
+  );
+
+  const triggerNoteOff = useCallback(
+    (pitch: number) => {
+      const recStart = recordingNoteStartRef.current.get(pitch);
+      const trackId = recStart?.trackId || selectedTrackIdRef.current;
+      if (trackId) {
+        audioEngine.noteOff(trackId, pitch);
+      }
+      setActiveNotes((prev) => {
+        if (!prev.has(pitch)) return prev;
+        const next = new Set(prev);
+        next.delete(pitch);
+        return next;
+      });
+
+      const recClip = midiRecordClipRef.current;
+      if (recStart && recClip && recStart.trackId === recClip.trackId) {
+        recordingNoteStartRef.current.delete(pitch);
+        const relStart = Math.max(0, recStart.startBeat - recClip.startBeat);
+        const dur = Math.max(0.18, playheadRef.current - recStart.startBeat);
+        const bpb = projectRef.current.timeSignature[0] || 4;
+        mutateProject(
+          (p) => ({
+            ...p,
+            tracks: p.tracks.map((tr) =>
+              tr.id !== recClip.trackId
+                ? tr
+                : {
+                    ...tr,
+                    clips: tr.clips.map((c) =>
+                      c.id !== recClip.clipId
+                        ? c
+                        : {
+                            ...c,
+                            durationBeats: Math.max(
+                              c.durationBeats,
+                              Math.ceil((relStart + dur) / bpb) * bpb
+                            ),
+                            notes: [
+                              ...(c.notes || []),
+                              {
+                                id: uid('n'),
+                                pitch,
+                                startBeat: relStart,
+                                durationBeats: dur,
+                                velocity: 0.82,
+                              },
+                            ],
+                          }
+                    ),
+                  }
+            ),
+          }),
+          false
+        );
+      }
+    },
+    [mutateProject]
+  );
+
+  // Optional Web MIDI hardware controller support
+  useEffect(() => {
+    const nav = navigator as Navigator & {
+      requestMIDIAccess?: () => Promise<{
+        inputs: Map<string, { onmidimessage: ((e: { data: Uint8Array | null }) => void) | null }>;
+      }>;
+    };
+    if (!nav.requestMIDIAccess) return;
+    let active = true;
+    nav
+      .requestMIDIAccess()
+      .then((access) => {
+        if (!active) return;
+        access.inputs.forEach((input) => {
+          input.onmidimessage = (ev) => {
+            if (!ev.data || ev.data.length < 3) return;
+            const [status, note, velocity] = ev.data;
+            const cmd = status & 0xf0;
+            if (cmd === 0x90 && velocity > 0) {
+              triggerNoteOn(note, velocity / 127);
+            } else if (cmd === 0x80 || (cmd === 0x90 && velocity === 0)) {
+              triggerNoteOff(note);
+            }
+          };
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [triggerNoteOn, triggerNoteOff]);
+
+  // Track & Clip Operations
+  const handleAddTrack = useCallback(
+    (type: TrackType, instrumentKind: InstrumentKind = 'poly-synth', presetIndex = 0) => {
+      const color = TRACK_COLORS[projectRef.current.tracks.length % TRACK_COLORS.length];
+      const trackId = uid('trk');
+      const preset =
+        type === 'audio'
+          ? getDefaultInstrument('poly-synth')
+          : { ...(INSTRUMENT_PRESETS[instrumentKind]?.[presetIndex] || getDefaultInstrument(instrumentKind)) };
+
+      const clipId = uid('clip');
+      const newTrack: Track = {
+        id: trackId,
+        name:
+          type === 'audio'
+            ? `Audio ${projectRef.current.tracks.filter((t) => t.type === 'audio').length + 1}`
+            : preset.presetName || INSTRUMENT_LABELS[instrumentKind],
+        type,
+        channelMode: type === 'audio' ? 'mono' : 'stereo',
+        color,
+        volume: 0.8,
+        pan: 0,
+        muted: false,
+        solo: false,
+        armed: type === 'audio',
+        monitor: false,
+        instrument: preset,
+        effects: createDefaultEffects(),
+        sends: createDefaultTrackSends(),
+        clips:
+          type === 'audio'
+            ? []
+            : [
+                {
+                  id: clipId,
+                  trackId,
+                  name: type === 'drum' ? 'Pattern 1' : 'Clip 1',
+                  type: type === 'drum' ? 'drum' : 'midi',
+                  startBeat: 0,
+                  durationBeats: projectRef.current.timeSignature[0],
+                  notes: [],
+                },
+              ],
+      };
+
+      mutateProject((p) => ({ ...p, tracks: [...p.tracks, newTrack] }));
+      setSelectedTrackId(trackId);
+      setSelectedClipId(type === 'audio' ? null : clipId);
+      if (type !== 'audio') {
+        setDockTab('editor');
+      }
+    },
+    [mutateProject]
+  );
+
+  const handleUpdateTrack = useCallback(
+    (trackId: string, patch: Partial<Track>) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) => (tr.id === trackId ? { ...tr, ...patch } : tr)),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleDeleteTrack = useCallback(
+    (trackId: string) => {
+      mutateProject((p) => {
+        if (p.tracks.length <= 1) return p;
+        const remaining = p.tracks.filter((tr) => tr.id !== trackId);
+        if (selectedTrackId === trackId) {
+          setSelectedTrackId(remaining[0]?.id || null);
+          setSelectedClipId(remaining[0]?.clips[0]?.id || null);
+        }
+        return { ...p, tracks: remaining };
+      });
+    },
+    [mutateProject, selectedTrackId]
+  );
+
+  const handleDuplicateTrack = useCallback(
+    (trackId: string) => {
+      mutateProject((p) => {
+        const src = p.tracks.find((tr) => tr.id === trackId);
+        if (!src) return p;
+        const newId = uid('trk');
+        const copy: Track = {
+          ...src,
+          id: newId,
+          name: `${src.name} Copy`,
+          clips: src.clips.map((c) => ({ ...c, id: uid('clip'), trackId: newId })),
+        };
+        const idx = p.tracks.findIndex((t) => t.id === trackId);
+        const tracks = [...p.tracks];
+        tracks.splice(idx + 1, 0, copy);
+        setSelectedTrackId(newId);
+        return { ...p, tracks };
+      });
+    },
+    [mutateProject]
+  );
+
+  const handleAddClip = useCallback(
+    (trackId: string, startBeat: number, durationBeats?: number) => {
+      const track = projectRef.current.tracks.find((t) => t.id === trackId);
+      if (!track || track.type === 'audio') return;
+      const newClip: TimelineClip = {
+        id: uid('clip'),
+        trackId,
+        name: track.type === 'drum' ? 'New Pattern' : 'New Clip',
+        type: track.type === 'drum' ? 'drum' : 'midi',
+        startBeat,
+        durationBeats: durationBeats || projectRef.current.timeSignature[0],
+        notes: [],
+      };
+      mutateProject((p) => ({
+        ...p,
+        tracks: p.tracks.map((tr) =>
+          tr.id === trackId ? { ...tr, clips: [...tr.clips, newClip] } : tr
+        ),
+      }));
+      setSelectedTrackId(trackId);
+      setSelectedClipId(newClip.id);
+      setDockTab('editor');
+    },
+    [mutateProject]
+  );
+
+  const handleUpdateClip = useCallback(
+    (trackId: string, clipId: string, patch: Partial<TimelineClip>) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) =>
+            tr.id !== trackId
+              ? tr
+              : {
+                  ...tr,
+                  clips: tr.clips.map((c) => (c.id === clipId ? { ...c, ...patch } : c)),
+                }
+          ),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleMoveClip = useCallback(
+    (fromTrackId: string, toTrackId: string, clipId: string, nextStartBeat: number) => {
+      const clampedBeat = Math.max(0, nextStartBeat);
+      const fromTrack = projectRef.current.tracks.find((tr) => tr.id === fromTrackId);
+      const toTrack = projectRef.current.tracks.find((tr) => tr.id === toTrackId);
+      const clip = fromTrack?.clips.find((c) => c.id === clipId);
+      if (!fromTrack || !toTrack || !clip) return;
+      // Strict compatibility: MIDI -> MIDI, Drum -> Drum, Audio -> Audio
+      if (clip.type !== toTrack.type) {
+        showToast(
+          clip.type === 'audio'
+            ? 'Audio clips can only move to audio tracks'
+            : clip.type === 'drum'
+            ? 'Drum patterns can only move to drum tracks'
+            : 'MIDI patterns can only move to MIDI tracks'
+        );
+        return;
+      }
+      if (fromTrackId === toTrackId && Math.abs(clip.startBeat - clampedBeat) < 0.001) {
+        return;
+      }
+
+      mutateProject((p) => {
+        const src = p.tracks.find((tr) => tr.id === fromTrackId);
+        const dst = p.tracks.find((tr) => tr.id === toTrackId);
+        const target = src?.clips.find((c) => c.id === clipId);
+        if (!src || !dst || !target || target.type !== dst.type) return p;
+
+        if (fromTrackId === toTrackId) {
+          return {
+            ...p,
+            tracks: p.tracks.map((tr) =>
+              tr.id !== fromTrackId
+                ? tr
+                : {
+                    ...tr,
+                    clips: tr.clips.map((c) =>
+                      c.id === clipId ? { ...c, startBeat: clampedBeat } : c
+                    ),
+                  }
+            ),
+          };
+        }
+
+        const movedClip: TimelineClip = {
+          ...target,
+          trackId: toTrackId,
+          startBeat: clampedBeat,
+          color: undefined,
+        };
+        return {
+          ...p,
+          tracks: p.tracks.map((tr) => {
+            if (tr.id === fromTrackId) {
+              return { ...tr, clips: tr.clips.filter((c) => c.id !== clipId) };
+            }
+            if (tr.id === toTrackId) {
+              return { ...tr, clips: [...tr.clips, movedClip] };
+            }
+            return tr;
+          }),
+        };
+      }, true);
+
+      setSelectedTrackId(toTrackId);
+      setSelectedClipId(clipId);
+    },
+    [mutateProject, showToast]
+  );
+
+  const handleSplitClip = useCallback(() => {
+    if (!selectedTrackId || !selectedClipId) return;
+    const cutBeat = playheadRef.current;
+    const curTrack = projectRef.current.tracks.find((t) => t.id === selectedTrackId);
+    const curClip = curTrack?.clips.find((c) => c.id === selectedClipId);
+    if (!curTrack || !curClip) return;
+    if (cutBeat <= curClip.startBeat + 0.25 || cutBeat >= curClip.startBeat + curClip.durationBeats - 0.25) {
+      showToast('Place playhead inside the selected clip to split');
+      return;
+    }
+    mutateProject((p) => {
+      const track = p.tracks.find((t) => t.id === selectedTrackId);
+      const clip = track?.clips.find((c) => c.id === selectedClipId);
+      if (!track || !clip) return p;
+      const clipEnd = clip.startBeat + clip.durationBeats;
+      if (cutBeat <= clip.startBeat + 0.25 || cutBeat >= clipEnd - 0.25) {
+        return p;
+      }
+
+      const leftDur = cutBeat - clip.startBeat;
+      const rightDur = clipEnd - cutBeat;
+
+      const leftClip: TimelineClip = {
+        ...clip,
+        durationBeats: leftDur,
+        notes: clip.notes?.filter((n) => n.startBeat < leftDur),
+      };
+
+      const rightClip: TimelineClip = {
+        ...clip,
+        id: uid('clip'),
+        name: `${clip.name} (2)`,
+        startBeat: cutBeat,
+        durationBeats: rightDur,
+        audioOffsetSec:
+          clip.type === 'audio'
+            ? (clip.audioOffsetSec || 0) + (leftDur * 60) / p.bpm
+            : undefined,
+        notes: clip.notes
+          ?.filter((n) => n.startBeat >= leftDur)
+          .map((n) => ({ ...n, id: uid('n'), startBeat: n.startBeat - leftDur })),
+      };
+
+      setSelectedClipId(rightClip.id);
+      return {
+        ...p,
+        tracks: p.tracks.map((tr) =>
+          tr.id !== selectedTrackId
+            ? tr
+            : {
+                ...tr,
+                clips: tr.clips.flatMap((c) => (c.id === clip.id ? [leftClip, rightClip] : [c])),
+              }
+        ),
+      };
+    });
+  }, [mutateProject, selectedClipId, selectedTrackId, showToast]);
+
+  const handleDuplicateClip = useCallback(() => {
+    if (!selectedTrackId || !selectedClipId) return;
+    mutateProject((p) => {
+      const track = p.tracks.find((t) => t.id === selectedTrackId);
+      const clip = track?.clips.find((c) => c.id === selectedClipId);
+      if (!track || !clip) return p;
+      const copy: TimelineClip = {
+        ...clip,
+        id: uid('clip'),
+        startBeat: clip.startBeat + clip.durationBeats,
+        notes: clip.notes?.map((n) => ({ ...n, id: uid('n') })),
+      };
+      setSelectedClipId(copy.id);
+      return {
+        ...p,
+        tracks: p.tracks.map((tr) =>
+          tr.id === selectedTrackId ? { ...tr, clips: [...tr.clips, copy] } : tr
+        ),
+      };
+    });
+  }, [mutateProject, selectedClipId, selectedTrackId]);
+
+  const handleDeleteClip = useCallback(() => {
+    if (!selectedTrackId || !selectedClipId) return;
+    mutateProject((p) => ({
+      ...p,
+      tracks: p.tracks.map((tr) =>
+        tr.id === selectedTrackId
+          ? { ...tr, clips: tr.clips.filter((c) => c.id !== selectedClipId) }
+          : tr
+      ),
+    }));
+    setSelectedClipId(null);
+  }, [mutateProject, selectedClipId, selectedTrackId]);
+
+  const handleImportAudioFile = useCallback(
+    async (trackId: string | null, file: File, startBeat?: number) => {
+      try {
+        const result = await audioEngine.loadAudioFile(file);
+        const durBeats = Math.max(1, secondsToBeats(result.durationSec, projectRef.current.bpm));
+        const clipStart = Math.max(0, startBeat ?? playheadRef.current);
+        const clipName = file.name.replace(/\.[^/.]+$/, '');
+
+        if (!trackId) {
+          const newTrackId = uid('trk');
+          const color = TRACK_COLORS[projectRef.current.tracks.length % TRACK_COLORS.length];
+          const newClip: TimelineClip = {
+            id: uid('clip'),
+            trackId: newTrackId,
+            name: clipName,
+            type: 'audio',
+            startBeat: clipStart,
+            durationBeats: durBeats,
+            audioId: result.audioId,
+            audioOffsetSec: 0,
+            audioDurationSec: result.durationSec,
+            peaks: result.peaks,
+            gain: 1,
+          };
+          const newTrack: Track = {
+            id: newTrackId,
+            name: clipName || `Audio ${projectRef.current.tracks.filter((t) => t.type === 'audio').length + 1}`,
+            type: 'audio',
+            channelMode: 'stereo',
+            color,
+            volume: 0.85,
+            pan: 0,
+            muted: false,
+            solo: false,
+            armed: false,
+            monitor: false,
+            instrument: getDefaultInstrument('poly-synth'),
+            effects: createDefaultEffects(),
+            sends: createDefaultTrackSends(),
+            clips: [newClip],
+          };
+          mutateProject((p) => ({
+            ...p,
+            totalBars: Math.max(
+              p.totalBars,
+              Math.ceil((clipStart + durBeats) / p.timeSignature[0]) + 2
+            ),
+            tracks: [...p.tracks, newTrack],
+          }));
+          setSelectedTrackId(newTrackId);
+          setSelectedClipId(newClip.id);
+          showToast(`Created audio track "${newTrack.name}"`);
+          return;
+        }
+
+        const targetTrack = projectRef.current.tracks.find((t) => t.id === trackId);
+        if (!targetTrack || targetTrack.type !== 'audio') {
+          showToast('Audio files can only be dropped on an Audio track or empty space.');
+          return;
+        }
+
+        const newClip: TimelineClip = {
+          id: uid('clip'),
+          trackId,
+          name: clipName,
+          type: 'audio',
+          startBeat: clipStart,
+          durationBeats: durBeats,
+          audioId: result.audioId,
+          audioOffsetSec: 0,
+          audioDurationSec: result.durationSec,
+          peaks: result.peaks,
+          gain: 1,
+        };
+        mutateProject((p) => ({
+          ...p,
+          totalBars: Math.max(
+            p.totalBars,
+            Math.ceil((clipStart + durBeats) / p.timeSignature[0]) + 2
+          ),
+          tracks: p.tracks.map((tr) =>
+            tr.id === trackId ? { ...tr, clips: [...tr.clips, newClip] } : tr
+          ),
+        }));
+        setSelectedTrackId(trackId);
+        setSelectedClipId(newClip.id);
+        showToast(`Imported ${file.name}`);
+      } catch {
+        showToast('Could not decode audio file. Try WAV, MP3, or OGG.');
+      }
+    },
+    [mutateProject, showToast]
+  );
+
+  const handleImportMidiFile = useCallback(
+    async (trackId: string | null, file: File, startBeat?: number) => {
+      try {
+        const parsed = await parseMidiFile(file);
+        if (parsed.notes.length === 0) {
+          showToast('No playable notes found in that MIDI file.');
+          return;
+        }
+        const bpb = projectRef.current.timeSignature[0] || 4;
+        const clipStart = Math.max(0, startBeat ?? playheadRef.current);
+        const clipDur = Math.max(bpb, Math.ceil(parsed.durationBeats / bpb) * bpb);
+
+        if (!trackId) {
+          const newTrackId = uid('trk');
+          const color = TRACK_COLORS[projectRef.current.tracks.length % TRACK_COLORS.length];
+          const clipId = uid('clip');
+          const newClip: TimelineClip = {
+            id: clipId,
+            trackId: newTrackId,
+            name: parsed.name,
+            type: 'midi',
+            startBeat: clipStart,
+            durationBeats: clipDur,
+            notes: parsed.notes,
+          };
+          const newTrack: Track = {
+            id: newTrackId,
+            name: parsed.name || `MIDI ${projectRef.current.tracks.filter((t) => t.type === 'midi').length + 1}`,
+            type: 'midi',
+            channelMode: 'stereo',
+            color,
+            volume: 0.8,
+            pan: 0,
+            muted: false,
+            solo: false,
+            armed: false,
+            monitor: false,
+            instrument: getDefaultInstrument('poly-synth'),
+            effects: createDefaultEffects(),
+            sends: createDefaultTrackSends(),
+            clips: [newClip],
+          };
+          mutateProject((p) => ({
+            ...p,
+            totalBars: Math.max(p.totalBars, Math.ceil((clipStart + clipDur) / bpb) + 2),
+            tracks: [...p.tracks, newTrack],
+          }));
+          setSelectedTrackId(newTrackId);
+          setSelectedClipId(clipId);
+          setDockTab('editor');
+          showToast(`Created MIDI track "${newTrack.name}" (${parsed.notes.length} notes)`);
+          return;
+        }
+
+        const targetTrack = projectRef.current.tracks.find((t) => t.id === trackId);
+        if (!targetTrack || targetTrack.type !== 'midi' || targetTrack.id !== selectedTrackIdRef.current) {
+          showToast('MIDI files can only be dropped on the selected MIDI track or empty space.');
+          return;
+        }
+
+        const clipId = uid('clip');
+        const newClip: TimelineClip = {
+          id: clipId,
+          trackId,
+          name: parsed.name,
+          type: 'midi',
+          startBeat: clipStart,
+          durationBeats: clipDur,
+          notes: parsed.notes,
+        };
+        mutateProject((p) => ({
+          ...p,
+          totalBars: Math.max(p.totalBars, Math.ceil((clipStart + clipDur) / bpb) + 2),
+          tracks: p.tracks.map((tr) =>
+            tr.id === trackId ? { ...tr, clips: [...tr.clips, newClip] } : tr
+          ),
+        }));
+        setSelectedTrackId(trackId);
+        setSelectedClipId(clipId);
+        setDockTab('editor');
+        showToast(`Imported MIDI "${parsed.name}" (${parsed.notes.length} notes)`);
+      } catch {
+        showToast('Could not read MIDI file. Make sure it is a valid .mid / .midi file.');
+      }
+    },
+    [mutateProject, showToast]
+  );
+
+  // Instrument & Effects updates
+  const handleUpdateInstrument = useCallback(
+    (trackId: string, patch: Partial<InstrumentParams>) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) =>
+            tr.id === trackId
+              ? { ...tr, instrument: { ...tr.instrument, ...patch } }
+              : tr
+          ),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleSelectInstrumentKind = useCallback(
+    (trackId: string, kind: InstrumentKind) => {
+      const preset = getDefaultInstrument(kind);
+      mutateProject((p) => ({
+        ...p,
+        tracks: p.tracks.map((tr) =>
+          tr.id === trackId
+            ? {
+                ...tr,
+                type: kind === 'drum-kit' ? 'drum' : 'midi',
+                instrument: preset,
+                clips: tr.clips.map((c) =>
+                  c.type === 'audio' ? c : { ...c, type: kind === 'drum-kit' ? 'drum' : 'midi' }
+                ),
+              }
+            : tr
+        ),
+      }));
+    },
+    [mutateProject]
+  );
+
+  const handleUpdateTrackEffects = useCallback(
+    (trackId: string, effects: TrackEffects) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) => (tr.id === trackId ? { ...tr, effects } : tr)),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleUpdateMasterEffects = useCallback(
+    (patch: Partial<MasterEffects>) => {
+      mutateProject((p) => ({ ...p, master: { ...p.master, ...patch } }), false);
+    },
+    [mutateProject]
+  );
+
+  const handleUpdateSendBuses = useCallback(
+    (patch: Partial<SendBuses>) => {
+      mutateProject((p) => {
+        const current = p.sends ?? createDefaultSendBuses();
+        return {
+          ...p,
+          sends: {
+            reverb: patch.reverb ?? current.reverb,
+            delay: patch.delay ?? current.delay,
+          },
+        };
+      }, false);
+    },
+    [mutateProject]
+  );
+
+  // Key / Scale & mid-song key-change automation handlers
+  const handleKeyChange = useCallback(
+    (keyRoot: number, scaleId: ScaleId) => {
+      mutateProject((p) => ({ ...p, keyRoot, scaleId }));
+      showToast(`Project key set to ${formatKeyName(keyRoot, scaleId)}`);
+    },
+    [mutateProject, showToast]
+  );
+
+  const handleAddKeyChange = useCallback(
+    (beat: number, root: number, scale: ScaleId) => {
+      const cleanBeat = Math.max(0.25, beat);
+      mutateProject((p) => {
+        const nextMarkers = [
+          ...(p.keyChanges || []).filter((m) => Math.abs(m.beat - cleanBeat) > 0.2),
+          { id: uid('kc'), beat: cleanBeat, root, scale },
+        ].sort((a, b) => a.beat - b.beat);
+        return { ...p, keyChanges: nextMarkers };
+      });
+      const bpb = projectRef.current.timeSignature[0] || 4;
+      showToast(`Added key change (${formatKeyName(root, scale, true)}) at Bar ${Math.floor(cleanBeat / bpb) + 1}`);
+    },
+    [mutateProject, showToast]
+  );
+
+  const handleUpdateKeyChange = useCallback(
+    (id: string, patch: Partial<KeyChangeMarker>) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          keyChanges: (p.keyChanges || [])
+            .map((m) => (m.id === id ? { ...m, ...patch } : m))
+            .sort((a, b) => a.beat - b.beat),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleDeleteKeyChange = useCallback(
+    (id: string) => {
+      mutateProject((p) => ({
+        ...p,
+        keyChanges: (p.keyChanges || []).filter((m) => m.id !== id),
+      }));
+      showToast('Removed key change marker');
+    },
+    [mutateProject, showToast]
+  );
+
+  const handleTransposeSectionToKey = useCallback(
+    (markerId: string) => {
+      mutateProject((p) => {
+        const markers = getSortedKeyChanges(p);
+        const idx = markers.findIndex((m) => m.id === markerId);
+        if (idx < 0) return p;
+        const target = markers[idx];
+        const prevKey = getKeyAtBeat(p, Math.max(0, target.beat - 0.01));
+        const endBeat = markers[idx + 1]?.beat ?? Number.POSITIVE_INFINITY;
+        let transposedCount = 0;
+
+        const tracks = p.tracks.map((tr) => {
+          if (tr.type !== 'midi') return tr;
+          return {
+            ...tr,
+            clips: tr.clips.map((c) => {
+              if (!c.notes || c.notes.length === 0) return c;
+              const notes = c.notes.map((n) => {
+                const absBeat = c.startBeat + n.startBeat;
+                if (absBeat < target.beat - 0.001 || absBeat >= endBeat - 0.001) return n;
+                const nextPitch = transposePitchBetweenKeys(
+                  n.pitch,
+                  prevKey.root,
+                  prevKey.scale,
+                  target.root,
+                  target.scale
+                );
+                if (nextPitch !== n.pitch) transposedCount++;
+                return { ...n, pitch: nextPitch };
+              });
+              return { ...c, notes };
+            }),
+          };
+        });
+        showToast(
+          transposedCount > 0
+            ? `Transposed ${transposedCount} note${transposedCount === 1 ? '' : 's'} into ${formatKeyName(target.root, target.scale, true)}`
+            : `All notes in this section already fit ${formatKeyName(target.root, target.scale, true)}`
+        );
+        return { ...p, tracks };
+      });
+    },
+    [mutateProject, showToast]
+  );
+
+  const handleUpdateAutomation = useCallback(
+    (trackId: string, lane: AutomationLane) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) => {
+            if (tr.id !== trackId) return tr;
+            const existing = tr.automation || [];
+            const idx = existing.findIndex((l) => l.param === lane.param);
+            const nextAuto =
+              idx >= 0
+                ? existing.map((l, i) => (i === idx ? lane : l))
+                : [...existing, lane];
+            return { ...tr, automation: nextAuto };
+          }),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  // Global keyboard shortcuts + playable QWERTY synth keyboard
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      const key = e.key.toLowerCase();
+      if ((e.metaKey || e.ctrlKey) && key === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && key === 'd') {
+        e.preventDefault();
+        handleDuplicateClip();
+        return;
+      }
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handleTogglePlay();
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        handleStop();
+        return;
+      }
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        if (selectedClipId) {
+          e.preventDefault();
+          handleDeleteClip();
+        }
+        return;
+      }
+
+      // Playable virtual instrument keys (Ableton-style A–;)
+      if (!e.repeat && !e.metaKey && !e.ctrlKey && key in PIANO_KEY_BINDINGS) {
+        const offset = PIANO_KEY_BINDINGS[key];
+        const baseMidi = (octave + 1) * 12;
+        const pitch = baseMidi + offset;
+        if (!heldQwertyRef.current.has(key)) {
+          heldQwertyRef.current.add(key);
+          triggerNoteOn(pitch, 0.8);
+          return;
+        }
+      }
+
+      if (key === 'r' && !e.metaKey && !e.ctrlKey) {
+        handleToggleRecord();
+      } else if (key === 'm' && !e.metaKey && !e.ctrlKey) {
+        setPrefs((p) => ({ ...p, metronomeEnabled: !p.metronomeEnabled }));
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      if (key in PIANO_KEY_BINDINGS && heldQwertyRef.current.has(key)) {
+        heldQwertyRef.current.delete(key);
+        const baseMidi = (octave + 1) * 12;
+        triggerNoteOff(baseMidi + PIANO_KEY_BINDINGS[key]);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [
+    handleDeleteClip,
+    handleDuplicateClip,
+    handleRedo,
+    handleSplitClip,
+    handleStop,
+    handleTogglePlay,
+    handleToggleRecord,
+    handleUndo,
+    mutateProject,
+    octave,
+    selectedClipId,
+    triggerNoteOff,
+    triggerNoteOn,
+  ]);
+
+  // Dock vertical resize handler
+  const handleDockResizeDown = (e: React.PointerEvent) => {
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dockResizeRef.current = { startY: e.clientY, startH: prefs.bottomDockHeight };
+    setIsResizingDock(true);
+  };
+  const handleDockResizeMove = (e: React.PointerEvent) => {
+    if (!dockResizeRef.current) return;
+    const dy = dockResizeRef.current.startY - e.clientY;
+    const nextH = Math.max(180, Math.min(480, dockResizeRef.current.startH + dy));
+    setPrefs((p) => ({ ...p, bottomDockHeight: nextH }));
+  };
+  const handleDockResizeUp = () => {
+    if (dockResizeRef.current) {
+      dockResizeRef.current = null;
+      setIsResizingDock(false);
+    }
+  };
+
+  const selectedTrack = project.tracks.find((t) => t.id === selectedTrackId) || null;
+  const selectedClip = selectedTrack?.clips.find((c) => c.id === selectedClipId) || null;
+
+  return (
+    <div
+      className="flex flex-col h-screen w-screen overflow-hidden"
+      style={{
+        backgroundColor: 'var(--bg-canvas)',
+        color: 'var(--text-primary)',
+      }}
+      onPointerMove={handleDockResizeMove}
+      onPointerUp={handleDockResizeUp}
+      onDragOver={(e) => {
+        const kind = classifyDragTransfer(e.dataTransfer);
+        if (kind === 'none') return;
+        e.preventDefault();
+        setAppDragKind(kind);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setAppDragKind(null);
+        }
+      }}
+      onDrop={(e) => {
+        const kind = classifyDragTransfer(e.dataTransfer);
+        if (kind === 'none') return;
+        e.preventDefault();
+        setAppDragKind(null);
+        const file = e.dataTransfer.files?.[0];
+        if (!file) return;
+        const realKind = classifyDroppedFile(file);
+        if (realKind === 'unsupported') {
+          showToast('Unsupported file. Drop an audio (.wav, .mp3, .ogg, .flac, .m4a) or MIDI (.mid, .midi) file.');
+          return;
+        }
+        const sel = projectRef.current.tracks.find((t) => t.id === selectedTrackIdRef.current) || null;
+        if (!sel) {
+          // No track selected: automatically create the matching track type at the playhead
+          if (realKind === 'audio') handleImportAudioFile(null, file, playheadRef.current);
+          else handleImportMidiFile(null, file, playheadRef.current);
+          return;
+        }
+        if (realKind === 'audio') {
+          if (sel.type === 'audio') handleImportAudioFile(sel.id, file, playheadRef.current);
+          else showToast('Drop audio on an Audio track, or on empty space below tracks to create a new Audio track.');
+          return;
+        }
+        if (sel.type === 'midi') {
+          handleImportMidiFile(sel.id, file, playheadRef.current);
+        } else {
+          showToast('MIDI files can only be dropped on a selected MIDI track or empty space below tracks.');
+        }
+      }}
+    >
+      {/* Hidden global audio import input */}
+      <input
+        ref={globalAudioFileRef}
+        type="file"
+        accept="audio/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (!f) return;
+          const targetAudio =
+            project.tracks.find((t) => t.id === selectedTrackId && t.type === 'audio') ||
+            project.tracks.find((t) => t.type === 'audio');
+          handleImportAudioFile(targetAudio ? targetAudio.id : null, f);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Top Transport & Workspace Bar */}
+      <TransportBar
+        project={project}
+        prefs={prefs}
+        isPlaying={isPlaying}
+        isRecording={isRecording}
+        playheadBeat={playheadBeat}
+        canUndo={history.past.length > 0}
+        canRedo={history.future.length > 0}
+        onTogglePlay={handleTogglePlay}
+        onStop={handleStop}
+        onToggleRecord={handleToggleRecord}
+        onToggleLoop={() =>
+          mutateProject((p) => ({ ...p, loopEnabled: !p.loopEnabled }), false)
+        }
+        onToggleMetronome={() =>
+          setPrefs((p) => ({ ...p, metronomeEnabled: !p.metronomeEnabled }))
+        }
+        onBpmChange={(bpm) => mutateProject((p) => ({ ...p, bpm }), false)}
+        onTimeSigChange={(timeSignature) =>
+          mutateProject((p) => ({ ...p, timeSignature }), false)
+        }
+        onKeyChange={handleKeyChange}
+        onAddKeyChangeAtPlayhead={(root, scale) => {
+          const bpb = project.timeSignature[0] || 4;
+          const barBeat = Math.max(bpb, Math.round(playheadBeat / bpb) * bpb);
+          handleAddKeyChange(barBeat, root, scale);
+        }}
+        onProjectNameChange={(name) => mutateProject((p) => ({ ...p, name }), false)}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onToggleBottomDock={() =>
+          setPrefs((p) => ({ ...p, showBottomDock: !p.showBottomDock }))
+        }
+        onToggleBrowser={() => setPrefs((p) => ({ ...p, showBrowser: !p.showBrowser }))}
+        onOpenCustomize={() => setShowCustomize(true)}
+        onOpenExport={() => setShowExport(true)}
+        onOpenProjectMenu={() => setShowProject(true)}
+        onImportAudio={() => globalAudioFileRef.current?.click()}
+      />
+
+      {/* Main Studio Body */}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {/* Animated Left Side Panel (Browser) */}
+        <div
+          aria-hidden={!prefs.showBrowser}
+          className="shrink-0 overflow-hidden will-change-[width,opacity]"
+          style={{
+            width: prefs.showBrowser ? 224 : 0,
+            opacity: prefs.showBrowser ? 1 : 0,
+            pointerEvents: prefs.showBrowser ? 'auto' : 'none',
+            transition:
+              'width 260ms cubic-bezier(0.22, 1, 0.36, 1), opacity 190ms ease',
+          }}
+        >
+          <div
+            className="w-56 h-full flex flex-col will-change-transform"
+            style={{
+              transform: prefs.showBrowser ? 'translate3d(0, 0, 0)' : 'translate3d(-18px, 0, 0)',
+              transition: 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
+            }}
+          >
+            <BrowserPanel
+              selectedTrackType={selectedTrack?.type || null}
+              onAddTrackWithPreset={(type, kind, presetIdx) =>
+                handleAddTrack(type, kind, presetIdx)
+              }
+              onApplyPresetToSelected={(kind, presetIdx) => {
+                if (!selectedTrack) return;
+                const preset = INSTRUMENT_PRESETS[kind]?.[presetIdx];
+                if (preset) {
+                  handleUpdateInstrument(selectedTrack.id, preset);
+                  setDockTab('instrument');
+                  setPrefs((p) => ({ ...p, showBottomDock: true }));
+                }
+              }}
+              onOpenEffect={(fxId) => {
+                if (selectedTrack) {
+                  handleUpdateTrackEffects(selectedTrack.id, {
+                    ...selectedTrack.effects,
+                    [fxId]: {
+                      ...selectedTrack.effects[fxId],
+                      enabled: true,
+                    },
+                  });
+                  setFxTarget('track');
+                } else {
+                  setFxTarget('master');
+                }
+                setDockTab('effects');
+                setPrefs((p) => ({ ...p, showBottomDock: true }));
+              }}
+            />
+          </div>
+        </div>
+
+        {/* Right Primary Column: Arrangement + Resizable Dock */}
+        <div className="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
+          <ArrangementView
+            project={project}
+            prefs={prefs}
+            selectedTrackId={selectedTrackId}
+            selectedClipId={selectedClipId}
+            playheadBeat={playheadBeat}
+            isRecording={isRecording}
+            liveTake={liveTake}
+            trackLevels={meters.tracks}
+            trackLevelsStereo={meters.trackLevelsStereo}
+            inputLevel={meters.inputLevel}
+            onSelectTrack={(id) => {
+              setSelectedTrackId(id);
+              if (!id) {
+                setSelectedClipId(null);
+                return;
+              }
+              const tr = project.tracks.find((t) => t.id === id);
+              if (tr && !tr.clips.some((c) => c.id === selectedClipId)) {
+                setSelectedClipId(tr.clips[0]?.id || null);
+              }
+            }}
+            onSelectClip={(tid, cid) => {
+              setSelectedTrackId(tid);
+              setSelectedClipId(cid);
+            }}
+            onOpenClipEditor={(tid, cid) => {
+              setSelectedTrackId(tid);
+              setSelectedClipId(cid);
+              setPrefs((p) => ({ ...p, showBottomDock: true }));
+              setDockTab('editor');
+            }}
+            onSeek={(beat) => {
+              audioEngine.setPlayheadBeat(beat);
+              setPlayheadBeat(beat);
+            }}
+            onUpdateLoop={(loopStartBeat, loopEndBeat) =>
+              mutateProject((p) => ({ ...p, loopStartBeat, loopEndBeat }), false)
+            }
+            onAddTrack={(type, kind) => handleAddTrack(type, kind)}
+            onUpdateTrack={handleUpdateTrack}
+            onDeleteTrack={handleDeleteTrack}
+            onDuplicateTrack={handleDuplicateTrack}
+            onAddClip={handleAddClip}
+            onUpdateClip={handleUpdateClip}
+            onMoveClip={handleMoveClip}
+            onSplitClip={handleSplitClip}
+            onDuplicateClip={handleDuplicateClip}
+            onDeleteClip={handleDeleteClip}
+            onImportAudioFile={handleImportAudioFile}
+            onImportMidiFile={handleImportMidiFile}
+            onNotify={showToast}
+            onSnapChange={(snapBeats) => setPrefs((p) => ({ ...p, snapBeats }))}
+            onZoomChange={(zoomX) => setPrefs((p) => ({ ...p, zoomX }))}
+            onAddBars={() =>
+              mutateProject((p) => ({ ...p, totalBars: p.totalBars + 8 }), false)
+            }
+            onAddKeyChange={handleAddKeyChange}
+            onUpdateKeyChange={handleUpdateKeyChange}
+            onDeleteKeyChange={handleDeleteKeyChange}
+            onTransposeSectionToKey={handleTransposeSectionToKey}
+            onUpdateAutomation={handleUpdateAutomation}
+          />
+
+          {/* Animated Bottom Studio Area: Resizable Dock + Compact Stereo Master Output Bar */}
+          <div
+            className="relative shrink-0 overflow-hidden will-change-[height]"
+            style={{
+              height: prefs.showBottomDock ? prefs.bottomDockHeight : 32,
+              transition: isResizingDock
+                ? 'none'
+                : 'height 280ms cubic-bezier(0.22, 1, 0.36, 1)',
+            }}
+          >
+            {/* Full Studio Dock Layer */}
+            <div
+              aria-hidden={!prefs.showBottomDock}
+              className="absolute inset-x-0 top-0 flex flex-col border-t overflow-hidden will-change-[transform,opacity]"
+              style={{
+                height: prefs.bottomDockHeight,
+                backgroundColor: 'var(--bg-canvas)',
+                borderColor: 'var(--border-strong)',
+                opacity: prefs.showBottomDock ? 1 : 0,
+                transform: prefs.showBottomDock
+                  ? 'translate3d(0, 0, 0)'
+                  : 'translate3d(0, 14px, 0)',
+                pointerEvents: prefs.showBottomDock ? 'auto' : 'none',
+                transition: isResizingDock
+                  ? 'none'
+                  : 'opacity 200ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1)',
+              }}
+            >
+              {/* Drag resize bar */}
+              <div
+                onPointerDown={handleDockResizeDown}
+                className="h-1 w-full cursor-ns-resize hover:bg-[var(--accent)] opacity-30 hover:opacity-100 transition-opacity shrink-0"
+                title="Drag to resize studio dock"
+              />
+
+              <div className="flex flex-1 min-h-0 overflow-hidden gap-px" style={{ backgroundColor: 'var(--border-subtle)' }}>
+                {/* Main Studio Dock */}
+                <div
+                  className="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden"
+                  style={{ backgroundColor: 'var(--bg-surface)' }}
+                >
+                  {/* Dock Tab Strip */}
+                  <div
+                    className="flex items-center justify-between px-2.5 h-9 shrink-0 border-b"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="flex items-center gap-0.5 h-full">
+                      {[
+                        {
+                          id: 'editor' as DockTab,
+                          label:
+                            selectedTrack?.type === 'drum'
+                              ? 'Sequencer'
+                              : selectedTrack?.type === 'audio'
+                              ? 'Clip Editor'
+                              : 'Piano Roll',
+                          icon: LayoutGrid,
+                        },
+                        { id: 'instrument' as DockTab, label: 'Instrument', icon: Piano },
+                        { id: 'effects' as DockTab, label: 'Effects', icon: AudioLines },
+                        { id: 'mixer' as DockTab, label: 'Mixer', icon: Sliders },
+                      ].map((tab) => {
+                        const Icon = tab.icon;
+                        const active = dockTab === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            onClick={() => setDockTab(tab.id)}
+                            className="relative flex items-center gap-1.5 px-3 h-full text-[11px] font-medium tracking-wide transition-colors cursor-pointer whitespace-nowrap hover:text-[var(--text-primary)]"
+                            style={{
+                              backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
+                              color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                            }}
+                          >
+                            <Icon size={12} style={{ color: active ? 'var(--accent)' : undefined }} />
+                            <span>{tab.label}</span>
+                            {active && (
+                              <span
+                                className="absolute bottom-0 left-0 right-0 h-[1.5px]"
+                                style={{ backgroundColor: 'var(--accent)' }}
+                              />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      {selectedTrack && (
+                        <div className="hidden sm:flex items-center gap-2 text-[11px]">
+                          <span className="flex items-center gap-1.5" style={{ color: 'var(--text-secondary)' }}>
+                            <span
+                              className="w-1.5 h-1.5 rounded-full"
+                              style={{ backgroundColor: selectedTrack.color }}
+                            />
+                            <span className="font-medium">{selectedTrack.name}</span>
+                          </span>
+                          <span
+                            className="font-mono text-[9px] uppercase tracking-wider"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            {selectedTrack.type}
+                          </span>
+                        </div>
+                      )}
+                      <button
+                        onClick={() => setPrefs((p) => ({ ...p, showBottomDock: false }))}
+                        className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                        style={{ color: 'var(--text-muted)' }}
+                        aria-label="Hide studio dock"
+                        title="Hide studio dock"
+                      >
+                        <ChevronDown size={14} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Active Dock Content */}
+                  <div className="flex-1 min-h-0 overflow-hidden">
+                    {dockTab === 'editor' && (
+                      <PianoRollEditor
+                        project={project}
+                        track={selectedTrack}
+                        clip={selectedClip}
+                        playheadBeat={playheadBeat}
+                        bpm={project.bpm}
+                        onUpdateClip={handleUpdateClip}
+                        onCreateClip={(tid) => handleAddClip(tid, Math.floor(playheadBeat / 4) * 4, 4)}
+                      />
+                    )}
+                    {dockTab === 'instrument' && (
+                      <InstrumentPanel
+                        track={selectedTrack}
+                        masterWaveform={meters.masterWaveform}
+                        octave={octave}
+                        activeNotes={activeNotes}
+                        onOctaveChange={setOctave}
+                        onUpdateInstrument={handleUpdateInstrument}
+                        onSelectInstrumentKind={handleSelectInstrumentKind}
+                        onApplyPreset={(tid, preset) => handleUpdateInstrument(tid, preset)}
+                        onNoteOn={(pitch) => triggerNoteOn(pitch, 0.82)}
+                        onNoteOff={(pitch) => triggerNoteOff(pitch)}
+                      />
+                    )}
+                    {dockTab === 'effects' && (
+                      <EffectsRack
+                        target={fxTarget}
+                        track={selectedTrack}
+                        master={project.master}
+                        onSelectTarget={setFxTarget}
+                        onUpdateTrackEffects={handleUpdateTrackEffects}
+                        onUpdateMasterEffects={handleUpdateMasterEffects}
+                      />
+                    )}
+                    {dockTab === 'mixer' && (
+                      <MixerView
+                        project={project}
+                        selectedTrackId={selectedTrackId}
+                        trackLevels={meters.tracks}
+                        trackLevelsStereo={meters.trackLevelsStereo}
+                        sendReverbPeak={meters.sendReverbPeak}
+                        sendReverbPeakL={meters.sendReverbPeakL}
+                        sendReverbPeakR={meters.sendReverbPeakR}
+                        sendDelayPeak={meters.sendDelayPeak}
+                        masterPeakL={meters.masterPeakL}
+                        masterPeakR={meters.masterPeakR}
+                        masterMuted={masterMuted}
+                        onSelectTrack={setSelectedTrackId}
+                        onUpdateTrack={handleUpdateTrack}
+                        onUpdateSends={handleUpdateSendBuses}
+                        onUpdateMaster={handleUpdateMasterEffects}
+                        onToggleMasterMute={() => setMasterMuted((m) => !m)}
+                        onOpenFx={(target, tid) => {
+                          if (tid) setSelectedTrackId(tid);
+                          setFxTarget(target);
+                          setDockTab('effects');
+                        }}
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {/* Dedicated Persistent Separate Master Stereo Output Bar */}
+                <MasterOutputBar
+                  volume={project.master.volume}
+                  peakL={meters.masterPeakL}
+                  peakR={meters.masterPeakR}
+                  peakHoldL={meters.peakHoldL}
+                  peakHoldR={meters.peakHoldR}
+                  muted={masterMuted}
+                  onVolumeChange={(volume) => {
+                    if (masterMuted && volume > 0) setMasterMuted(false);
+                    handleUpdateMasterEffects({ volume });
+                  }}
+                  onToggleMute={() => setMasterMuted((m) => !m)}
+                  onOpenMasterFx={() => {
+                    setFxTarget('master');
+                    setDockTab('effects');
+                  }}
+                  onResetPeaks={() => audioEngine.resetPeakHold()}
+                />
+              </div>
+            </div>
+
+            {/* Compact Master Bar Layer (fades in smoothly when Studio Bar is minimized) */}
+            <div
+              aria-hidden={prefs.showBottomDock}
+              className="absolute inset-x-0 bottom-0 h-8 will-change-opacity"
+              style={{
+                opacity: prefs.showBottomDock ? 0 : 1,
+                pointerEvents: prefs.showBottomDock ? 'none' : 'auto',
+                transition: 'opacity 180ms ease',
+              }}
+            >
+              <MasterOutputBar
+                compact
+                volume={project.master.volume}
+                peakL={meters.masterPeakL}
+                peakR={meters.masterPeakR}
+                peakHoldL={meters.peakHoldL}
+                peakHoldR={meters.peakHoldR}
+                muted={masterMuted}
+                onVolumeChange={(volume) => {
+                  if (masterMuted && volume > 0) setMasterMuted(false);
+                  handleUpdateMasterEffects({ volume });
+                }}
+                onToggleMute={() => setMasterMuted((m) => !m)}
+                onOpenMasterFx={() => {
+                  setPrefs((p) => ({ ...p, showBottomDock: true }));
+                  setFxTarget('master');
+                  setDockTab('effects');
+                }}
+                onResetPeaks={() => audioEngine.resetPeakHold()}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Floating hint when dragging a file anywhere over the app window */}
+      {appDragKind && (
+        <div
+          className="fixed top-14 left-1/2 -translate-x-1/2 z-[95] px-3.5 py-1.5 rounded-full border backdrop-blur-md shadow-xl text-[11.5px] font-medium pointer-events-none flex items-center gap-2"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--bg-elevated) 92%, transparent)',
+            borderColor: appDragKind === 'audio' ? '#e06a5a' : 'var(--accent)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <span
+            className="w-2 h-2 rounded-full"
+            style={{ backgroundColor: appDragKind === 'audio' ? '#e06a5a' : 'var(--accent)' }}
+          />
+          <span>
+            {appDragKind === 'audio'
+              ? 'Drop audio on an Audio track, or empty space to create a new Audio track'
+              : appDragKind === 'midi'
+              ? 'Drop MIDI on the selected MIDI track, or empty space to create a new MIDI track'
+              : 'Drop audio or MIDI file on a matching track or empty space below tracks'}
+          </span>
+        </div>
+      )}
+
+      {/* Transient Feedback Toast */}
+      {toast && (
+        <div
+          className="fixed bottom-16 right-36 z-50 px-3.5 py-2 rounded-md border text-[12px] font-medium shadow-lg pointer-events-none"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Modals */}
+      {showCustomize && (
+        <CustomizeModal
+          prefs={prefs}
+          onChange={(patch) => setPrefs((p) => ({ ...p, ...patch }))}
+          onClose={() => setShowCustomize(false)}
+        />
+      )}
+      {showExport && <ExportModal project={project} onClose={() => setShowExport(false)} />}
+      {showProject && (
+        <ProjectModal
+          project={project}
+          onNewBlank={() => {
+            handleStop();
+            const fresh = createBlankProject();
+            projectRef.current = fresh;
+            historyRef.current = { past: [], future: [] };
+            setProject(fresh);
+            setSelectedTrackId(fresh.tracks[0]?.id || null);
+            setSelectedClipId(fresh.tracks[0]?.clips[0]?.id || null);
+            setHistory({ past: [], future: [] });
+            showToast('Created new blank project');
+          }}
+          onLoadStarter={() => {
+            handleStop();
+            const demo = createStarterProject();
+            projectRef.current = demo;
+            historyRef.current = { past: [], future: [] };
+            setProject(demo);
+            setSelectedTrackId(demo.tracks[0]?.id || null);
+            setSelectedClipId(demo.tracks[0]?.clips[0]?.id || null);
+            setHistory({ past: [], future: [] });
+            showToast('Loaded starter demo session');
+          }}
+          onImportJson={(loaded) => {
+            handleStop();
+            projectRef.current = loaded;
+            historyRef.current = { past: [], future: [] };
+            setProject(loaded);
+            setSelectedTrackId(loaded.tracks[0]?.id || null);
+            setSelectedClipId(loaded.tracks[0]?.clips[0]?.id || null);
+            setHistory({ past: [], future: [] });
+            showToast(`Opened ${loaded.name}`);
+          }}
+          onClose={() => setShowProject(false)}
+        />
+      )}
+    </div>
+  );
+}
