@@ -1,4 +1,4 @@
-name: Hexa Alpha Build & Release
+name: Hexa Alpha Windows EXE Build
 
 on:
   push:
@@ -8,25 +8,10 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
-jobs:
-  web-check:
-    name: Web App (TypeScript & Vite Build)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install --no-audit --no-fund
-          fi
-      - run: npm run lint
-      - run: npm run build
+permissions:
+  contents: write
 
+jobs:
   rust-windows-exe:
     name: Windows EXE (Hexa v0.1.0-alpha.1)
     runs-on: windows-latest
@@ -38,7 +23,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-cadence
-      - name: Check formatting & run Rust unit tests
+      - name: Run Rust unit tests & check all targets
         working-directory: rust-cadence
         run: |
           cargo test

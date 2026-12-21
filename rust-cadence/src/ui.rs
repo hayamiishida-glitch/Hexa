@@ -743,8 +743,9 @@ impl HexaApp {
         painter.add(egui::Shape::convex_polygon(tri, ptr_col, Stroke::new(1.0, Color32::from_rgb(12, 14, 18))));
 
         // Bottom editable dB readout pill (click to type exact dB)
-        let edit_id = ui.id().with(id_salt).with("db_edit");
-        let text_id = ui.id().with(id_salt).with("db_text");
+        let base_id = ui.id().with(id_salt);
+        let edit_id = base_id.with("db_edit");
+        let text_id = base_id.with("db_text");
         let mut editing = ui.data(|d| d.get_temp::<bool>(edit_id).unwrap_or(false));
         let mut buf = ui.data(|d| d.get_temp::<String>(text_id).unwrap_or_default());
 
