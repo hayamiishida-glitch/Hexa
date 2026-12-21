@@ -15,13 +15,9 @@ fn main() {
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
     if target_env == "msvc" {
-        // Guarantee requireAdministrator UAC elevation via MSVC linker flags
-        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:level='requireAdministrator' uiAccess='false'");
-
-        // Optionally compile VERSIONINFO from hexa.rc if rc.exe is available on PATH
         let res_path = out_dir.join("hexa.res");
-        if let Ok(status) = Command::new("rc")
+        let rc_bin = find_msvc_rc().unwrap_or_else(|| PathBuf::from("rc"));
+        let res_compiled = Command::new(&rc_bin)
             .args([
                 "/nologo",
                 "/fo",
@@ -29,10 +25,18 @@ fn main() {
                 "hexa.rc",
             ])
             .status()
-        {
-            if status.success() {
-                println!("cargo:rustc-link-arg-bins={}", res_path.display());
-            }
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        if res_compiled {
+            // hexa.rc already embeds 1 24 "hexa.exe.manifest" and VERSIONINFO;
+            // disable MSVC auto-manifest generation to prevent CVT1100 duplicate manifest errors.
+            println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
+            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        } else {
+            // Guarantee requireAdministrator UAC elevation even without rc.exe on PATH
+            println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:level='requireAdministrator'");
         }
         return;
     }
@@ -80,4 +84,28 @@ fn main() {
             panic!("Could not find windres ({windres_bin}) to embed hexa.rc: {err}");
         }
     }
+}
+
+fn find_msvc_rc() -> Option<PathBuf> {
+    if let Ok(status) = Command::new("rc").arg("/?").output() {
+        if status.status.success() || !status.stdout.is_empty() || !status.stderr.is_empty() {
+            return Some(PathBuf::from("rc"));
+        }
+    }
+
+    let arch_dir = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86") => "x86",
+        Ok("aarch64") => "arm64",
+        _ => "x64",
+    };
+
+    let kits_bin = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let entries = std::fs::read_dir(kits_bin).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path().join(arch_dir).join("rc.exe"))
+        .filter(|p| p.is_file())
+        .collect();
+    candidates.sort();
+    candidates.pop()
 }

@@ -2,8 +2,8 @@ use std::f32::consts::PI;
 use std::path::Path;
 
 use crate::model::{
-    midi_to_freq, InstrumentKind, InstrumentParams, MasterEffects, Project, Track, TrackEffects,
-    TrackType, Waveform,
+    midi_to_freq, InstrumentKind, InstrumentParams, MasterEffects, MidiNote, Project, Track,
+    TrackEffects, TrackType, Waveform,
 };
 
 /// Fast deterministic PRNG (xorshift32) for noise bursts without extra crates.

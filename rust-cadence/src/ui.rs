@@ -695,7 +695,7 @@ impl HexaApp {
         for db in [0.0_f32, -12.0, -24.0, -36.0, -48.0, -60.0] {
             let n = db_to_norm(db);
             let ty = bar_bot - n * usable_h;
-            let tick_col = if db == 0.0 { pal.text_primary } else { pal.text_muted };
+            let tick_col = if db == 0.0 { pal.text } else { pal.text_muted };
             painter.line_segment([Pos2::new(tick_x, ty), Pos2::new(tick_x + 3.5, ty)], Stroke::new(1.0, tick_col));
             painter.text(
                 Pos2::new(tick_x + 6.5, ty),
@@ -738,7 +738,7 @@ impl HexaApp {
         } else if resp.hovered() {
             Color32::WHITE
         } else {
-            pal.text_primary
+            pal.text
         };
         painter.add(egui::Shape::convex_polygon(tri, ptr_col, Stroke::new(1.0, Color32::from_rgb(12, 14, 18))));
 
@@ -771,7 +771,7 @@ impl HexaApp {
             let label = if *value <= 0.0008 { "-Inf".to_string() } else { gain_to_db(*value) };
             let btn = ui.add_sized(
                 Vec2::new(52.0, 17.0),
-                egui::Button::new(RichText::new(label).monospace().size(9.5).color(pal.text_primary))
+                egui::Button::new(RichText::new(label).monospace().size(9.5).color(pal.text))
                     .rounding(Rounding::same(9.0))
                     .fill(pal.sunken),
             );
