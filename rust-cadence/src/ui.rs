@@ -365,15 +365,17 @@ impl HexaApp {
         let dur_beats = (dur_sec * self.project.bpm / 60.0).max(0.5);
         let peaks = compute_peaks(&samples, 220);
         let cid = self.uid();
-        let track_opt = target_tid
-            .and_then(|id| self.project.tracks.iter_mut().find(|t| t.id == id))
+        let track_idx = target_tid
+            .and_then(|id| self.project.tracks.iter().position(|t| t.id == id))
             .or_else(|| {
                 self.project
                     .tracks
-                    .iter_mut()
-                    .find(|t| t.track_type == TrackType::Audio && t.armed)
+                    .iter()
+                    .position(|t| t.track_type == TrackType::Audio && t.armed)
             });
-        if let Some(tr) = track_opt {
+        if let Some(idx) = track_idx {
+            let tid = self.project.tracks[idx].id;
+            let tr = &mut self.project.tracks[idx];
             let take_num = tr.clips.len() + 1;
             tr.clips.push(TimelineClip {
                 id: cid,
@@ -387,7 +389,7 @@ impl HexaApp {
                 peaks,
                 gain: 1.0,
             });
-            self.selected_track_id = Some(tr.id);
+            self.selected_track_id = Some(tid);
             self.selected_clip_id = Some(cid);
             self.toast(ctx, "Recorded audio take added to timeline.");
         }
@@ -819,8 +821,8 @@ impl HexaApp {
             let bar_rect = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + clip_h + 2.0), rect.max);
             painter.rect_filled(bar_rect, Rounding::same(1.5), pal.sunken);
 
-            let seg_step = 3.5;
-            let seg_h = 2.4;
+            let seg_step = 3.5_f32;
+            let seg_h = 2.4_f32;
             let usable_h = bar_rect.height().max(1.0);
             let mut y = bar_rect.bottom() - seg_h;
             while y >= bar_rect.top() {
@@ -854,8 +856,8 @@ impl HexaApp {
             painter.rect_filled(clip_rect, Rounding::same(1.0), if is_clip { pal.meter_high } else { pal.sunken });
             painter.rect_filled(bar_rect, Rounding::same(1.2), pal.sunken);
 
-            let seg_step = 3.2;
-            let seg_w = 2.2;
+            let seg_step = 3.2_f32;
+            let seg_w = 2.2_f32;
             let usable_w = bar_rect.width().max(1.0);
             let mut x = bar_rect.left();
             while x <= bar_rect.right() - 0.8 {
@@ -2228,7 +2230,8 @@ impl HexaApp {
                             ui.vertical_centered(|ui| {
                                 let rev = &mut self.project.sends.reverb;
                                 ui.label(RichText::new("REVERB").strong().size(9.5).color(Color32::from_rgb(139, 123, 232)));
-                                ui.toggle_value(&mut rev.enabled, if rev.enabled { "ON" } else { "OFF" });
+                                let rev_label = if rev.enabled { "ON" } else { "OFF" };
+                                ui.toggle_value(&mut rev.enabled, rev_label);
                                 ui.add(egui::Slider::new(&mut rev.decay, 0.6..=4.0).text("Dec").show_value(false));
                                 let rv = if rev.enabled { send_rev_peak } else { 0.0 };
                                 Self::draw_meter_fader(
@@ -2256,7 +2259,8 @@ impl HexaApp {
                             ui.vertical_centered(|ui| {
                                 let dly = &mut self.project.sends.delay;
                                 ui.label(RichText::new("DELAY").strong().size(9.5).color(Color32::from_rgb(50, 168, 194)));
-                                ui.toggle_value(&mut dly.enabled, if dly.enabled { "ON" } else { "OFF" });
+                                let dly_label = if dly.enabled { "ON" } else { "OFF" };
+                                ui.toggle_value(&mut dly.enabled, dly_label);
                                 ui.add(egui::Slider::new(&mut dly.time_sec, 0.08..=0.9).text("T").show_value(false));
                                 ui.add(egui::Slider::new(&mut dly.feedback, 0.0..=0.82).text("F").show_value(false));
                                 let dv = if dly.enabled { send_dly_peak } else { 0.0 };
@@ -2331,8 +2335,9 @@ impl HexaApp {
 
     fn render_modals(&mut self, ctx: &egui::Context) {
         if self.show_customize {
+            let mut open = self.show_customize;
             egui::Window::new("Customize Interface")
-                .open(&mut self.show_customize)
+                .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label("Theme");
@@ -2359,11 +2364,13 @@ impl HexaApp {
                         ui.selectable_value(&mut self.prefs.density, DensityId::Spacious, "Spacious");
                     });
                 });
+            self.show_customize = open;
         }
 
         if self.show_export {
+            let mut open = self.show_export;
             egui::Window::new("Export Stereo WAV")
-                .open(&mut self.show_export)
+                .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.checkbox(&mut self.export_loop_only, "Export loop region only");
@@ -2394,11 +2401,13 @@ impl HexaApp {
                         }
                     }
                 });
+            self.show_export = open;
         }
 
         if self.show_project {
+            let mut open = self.show_project;
             egui::Window::new("Project Session")
-                .open(&mut self.show_project)
+                .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -2443,12 +2452,15 @@ impl HexaApp {
                                     let dur_beats = (dur_sec * self.project.bpm / 60.0).max(1.0);
                                     let peaks = compute_peaks(&samples, 220);
                                     let cid = self.uid();
+                                    let import_name = self.wav_import_path.clone();
+                                    let start_beat = self.audio.meter_snapshot().playhead_beat;
+                                    let mut imported = false;
                                     if let Some(tr) = self.project.tracks.iter_mut().find(|t| t.track_type == TrackType::Audio) {
                                         tr.clips.push(TimelineClip {
                                             id: cid,
-                                            name: self.wav_import_path.clone(),
+                                            name: import_name,
                                             clip_type: TrackType::Audio,
-                                            start_beat: self.audio.meter_snapshot().playhead_beat,
+                                            start_beat,
                                             duration_beats: dur_beats,
                                             notes: Vec::new(),
                                             audio_samples: samples,
@@ -2456,6 +2468,9 @@ impl HexaApp {
                                             peaks,
                                             gain: 1.0,
                                         });
+                                        imported = true;
+                                    }
+                                    if imported {
                                         self.selected_clip_id = Some(cid);
                                         self.toast(ctx, "Imported WAV clip.");
                                     } else {
@@ -2482,6 +2497,7 @@ impl HexaApp {
                         }
                     });
                 });
+            self.show_project = open;
         }
     }
 }

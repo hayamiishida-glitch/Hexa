@@ -157,7 +157,7 @@ pub fn apply_theme(ctx: &egui::Context, theme: ThemeId, accent: AccentId) -> Pal
         style.spacing.scroll.floating_allocated_width = 0.0;
         style.spacing.scroll.dormant_background_opacity = 0.0;
         style.spacing.scroll.dormant_handle_opacity = 0.0;
-        style.spacing.scroll.hover_background_opacity = 0.0;
+        style.spacing.scroll.interact_background_opacity = 0.0;
         style.spacing.scroll.active_background_opacity = 0.0;
         style.spacing.scroll.handle_min_length = 24.0;
     });
