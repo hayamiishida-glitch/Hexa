@@ -132,7 +132,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
 
   return (
     <header
-      className="flex items-center justify-between gap-4 px-3 h-12 shrink-0 select-none border-b"
+      className="app-drag-region flex items-center justify-between gap-4 px-3 h-12 shrink-0 select-none border-b"
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border-subtle)',
@@ -294,12 +294,12 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           {showHexaMenu && (
             <>
               <div
-                className="fixed inset-0 z-[80]"
+                className="app-no-drag fixed inset-0 z-[80]"
                 onClick={() => setShowHexaMenu(false)}
               />
               <div
                 role="menu"
-                className="absolute left-0 top-full mt-2 z-[90] w-56 p-1.5 rounded-lg border backdrop-blur-md shadow-2xl select-none"
+                className="app-no-drag absolute left-0 top-full mt-2 z-[90] w-56 p-1.5 rounded-lg border backdrop-blur-md shadow-2xl select-none"
                 style={{
                   backgroundColor: 'color-mix(in srgb, var(--bg-surface) 94%, transparent)',
                   borderColor: 'var(--border-strong)',
@@ -530,11 +530,11 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             {showKeyMenu && (
               <>
                 <div
-                  className="fixed inset-0 z-[80]"
+                  className="app-no-drag fixed inset-0 z-[80]"
                   onClick={() => setShowKeyMenu(false)}
                 />
                 <div
-                  className="absolute left-0 top-full mt-2 z-[90] w-60 p-3 rounded-lg border shadow-2xl select-none"
+                  className="app-no-drag absolute left-0 top-full mt-2 z-[90] w-60 p-3 rounded-lg border shadow-2xl select-none"
                   style={{
                     backgroundColor: 'var(--bg-surface)',
                     borderColor: 'var(--border-strong)',

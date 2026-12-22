@@ -12,104 +12,49 @@ permissions:
   contents: write
 
 jobs:
-  windows-release:
-    name: Windows EXE & Installer
+  windows-installer:
+    name: Windows Standalone Installer
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Read version from Cargo.toml
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Read app version
         id: meta
         shell: pwsh
         run: |
-          $cargo = Get-Content hexa-desktop/Cargo.toml -Raw
-          if ($cargo -match 'version\s*=\s*"([^"]+)"') {
-            $ver = $matches[1]
-          } else {
-            throw "Could not read version from hexa-desktop/Cargo.toml"
-          }
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
-          echo "Version: $ver"
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          echo "version=$($pkg.version)" >> $env:GITHUB_OUTPUT
+          echo "Version: $($pkg.version)"
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install dependencies
+        shell: pwsh
+        run: npm install --legacy-peer-deps
 
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: hexa-desktop
-
-      - name: Run tests & check targets
-        working-directory: hexa-desktop
-        run: |
-          cargo test
-          cargo check --all-targets
-
-      - name: Build release executable (hexa.exe)
-        working-directory: hexa-desktop
-        run: cargo build --release
-
-      - name: Package portable ZIP
+      - name: Type-check and build offline Hexa bundle
         shell: pwsh
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path dist-exe | Out-Null
-          Copy-Item hexa-desktop/target/release/hexa.exe dist-exe/hexa.exe
-          Copy-Item hexa-desktop/README.md dist-exe/README.txt
-          Copy-Item LICENSE dist-exe/LICENSE.txt
-          $zipName = "Hexa-v$ver-windows-x86_64-portable.zip"
-          Compress-Archive -Path dist-exe/* -DestinationPath $zipName -Force
-          echo "zip_file=$zipName" >> $env:GITHUB_OUTPUT
-        id: portable
+          npx tsc --noEmit
+          npm run build
 
-      - name: Ensure Inno Setup is installed
+      - name: Install desktop packager
         shell: pwsh
-        run: |
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
-          if (-not $iscc) {
-            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-            if (Test-Path $defaultPath) {
-              $iscc = $defaultPath
-            } else {
-              choco install innosetup -y --no-progress
-              if (Test-Path $defaultPath) {
-                $iscc = $defaultPath
-              } else {
-                $iscc = (Get-Command iscc -ErrorAction Stop).Source
-              }
-            }
-          }
-          echo "ISCC=$iscc" >> $env:GITHUB_ENV
-          Write-Host "Using Inno Setup compiler: $iscc"
+        run: npm install --no-save electron electron-builder
 
-      - name: Build Windows Setup Installer (.exe)
+      - name: Build standalone Windows installer (.exe)
         shell: pwsh
-        run: |
-          $ver = "${{ steps.meta.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path dist-installer | Out-Null
-          & "$env:ISCC" "/DMyAppVersion=$ver" "hexa-desktop\installer\hexa.iss"
-          $setupName = "Hexa-v$ver-windows-x86_64-setup.exe"
-          $setupPath = "dist-installer/$setupName"
-          if (-not (Test-Path $setupPath)) {
-            throw "Expected installer not found at $setupPath"
-          }
-          echo "setup_file=$setupPath" >> $env:GITHUB_OUTPUT
-          echo "setup_name=$setupName" >> $env:GITHUB_OUTPUT
-        id: installer
+        run: npx electron-builder --win nsis --x64 --publish never
 
-      - name: Upload Portable ZIP artifact
+      - name: Upload standalone Windows installer
         uses: actions/upload-artifact@v4
         with:
-          name: Hexa-v${{ steps.meta.outputs.version }}-windows-x86_64-portable
-          path: ${{ steps.portable.outputs.zip_file }}
-          if-no-files-found: error
-
-      - name: Upload Full Setup Installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Hexa-v${{ steps.meta.outputs.version }}-windows-x86_64-setup
-          path: ${{ steps.installer.outputs.setup_file }}
+          name: Hexa-v${{ steps.meta.outputs.version }}-windows-x64-setup
+          path: release/Hexa-v${{ steps.meta.outputs.version }}-windows-x64-setup.exe
           if-no-files-found: error
 
       - name: Publish GitHub Release
@@ -119,6 +64,4 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           name: Hexa ${{ github.ref_name }}
-          files: |
-            ${{ steps.installer.outputs.setup_file }}
-            ${{ steps.portable.outputs.zip_file }}
+          files: release/Hexa-v${{ steps.meta.outputs.version }}-windows-x64-setup.exe

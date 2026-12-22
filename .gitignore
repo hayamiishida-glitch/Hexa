@@ -3,8 +3,8 @@ build/
 dist/
 dist-exe/
 dist-installer/
+release/
 coverage/
-hexa-desktop/target/
 *.exe
 *.pdb
 *.zip

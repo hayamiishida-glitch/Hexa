@@ -173,8 +173,12 @@ export default function App() {
     };
   }, []);
 
-  // Keep macOS maximize control synced with browser fullscreen state
+  // Keep macOS maximize control synced with native desktop window or browser fullscreen state
   useEffect(() => {
+    if (window.hexaWindow?.isDesktop) {
+      window.hexaWindow.isMaximized().then((m) => setIsWindowMaximized(Boolean(m))).catch(() => {});
+      return window.hexaWindow.onMaximizeChange((m) => setIsWindowMaximized(Boolean(m)));
+    }
     const onFsChange = () => {
       setIsWindowMaximized(Boolean(document.fullscreenElement));
     };
@@ -1733,8 +1737,18 @@ export default function App() {
         playheadBeat={playheadBeat}
         isMaximized={isWindowMaximized}
         onWindowClose={() => setShowCloseConfirm(true)}
-        onWindowMinimize={() => setIsWindowMinimized(true)}
+        onWindowMinimize={() => {
+          if (window.hexaWindow?.isDesktop) {
+            window.hexaWindow.minimize().catch(() => {});
+          } else {
+            setIsWindowMinimized(true);
+          }
+        }}
         onWindowMaximize={() => {
+          if (window.hexaWindow?.isDesktop) {
+            window.hexaWindow.toggleMaximize().then((m) => setIsWindowMaximized(Boolean(m))).catch(() => {});
+            return;
+          }
           if (!document.fullscreenElement) {
             document.documentElement.requestFullscreen?.().catch(() => {
               setIsWindowMaximized((v) => !v);
@@ -2352,6 +2366,10 @@ export default function App() {
                   handleStop();
                   saveProjectToStorage(projectRef.current);
                   setShowCloseConfirm(false);
+                  if (window.hexaWindow?.isDesktop) {
+                    window.hexaWindow.close().catch(() => {});
+                    return;
+                  }
                   try {
                     window.close();
                   } catch {

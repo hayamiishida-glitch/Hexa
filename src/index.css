@@ -204,6 +204,20 @@
     outline-offset: 1px;
   }
 
+  .app-drag-region {
+    -webkit-app-region: drag;
+  }
+
+  .app-drag-region button,
+  .app-drag-region input,
+  .app-drag-region select,
+  .app-drag-region a,
+  .app-drag-region [role="menu"],
+  .app-drag-region [role="menuitem"],
+  .app-no-drag {
+    -webkit-app-region: no-drag;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     * {
       animation-duration: 0.01ms !important;

@@ -1,0 +1,46 @@
+appId: com.hexastudio.hexa
+productName: Hexa
+copyright: Copyright © 2026 Hexa Studio
+compression: maximum
+npmRebuild: false
+asar: true
+
+directories:
+  buildResources: build
+  output: release
+
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+  - "!dist/assets/aistudio/**"
+  - "!node_modules/**"
+
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: true
+  allowToChangeInstallationDirectory: true
+  allowElevation: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  menuCategory: Hexa Studio
+  shortcutName: Hexa
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico
+  deleteAppDataOnUninstall: false
+  license: LICENSE
+  artifactName: Hexa-v${version}-windows-x64-setup.${ext}
+
+fileAssociations:
+  - ext: dawproject
+    name: Hexa DAWProject Session
+    role: Editor
+    icon: build/icon.ico
