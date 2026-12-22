@@ -97,20 +97,9 @@ function makeLeadMelody(): MidiNote[] {
 
 export function createStarterProject(): ProjectData {
   const drumEffects = createDefaultEffects();
-  drumEffects.compressor = { enabled: true, threshold: -16, ratio: 3.5, makeup: 2 };
-  drumEffects.eq = { enabled: true, low: 1.5, mid: -1, high: 1.5 };
-
   const bassEffects = createDefaultEffects();
-  bassEffects.eq = { enabled: true, low: 2.5, mid: -0.5, high: -3 };
-  bassEffects.drive = { enabled: true, amount: 0.14 };
-
   const epEffects = createDefaultEffects();
-  epEffects.reverb = { enabled: true, decay: 2.1, mix: 0.24 };
-  epEffects.delay = { enabled: true, time: 0.375, feedback: 0.28, mix: 0.14 };
-
   const leadEffects = createDefaultEffects();
-  leadEffects.delay = { enabled: true, time: 0.375, feedback: 0.42, mix: 0.28 };
-  leadEffects.reverb = { enabled: true, decay: 2.4, mix: 0.3 };
 
   const drumsTrackId = 'trk_drums';
   const bassTrackId = 'trk_bass';
@@ -371,5 +360,11 @@ export const DEFAULT_PREFERENCES: WorkspacePreferences = {
   metronomeEnabled: false,
   countInBars: 0,
   showWaveformGrid: true,
+  gridLineOpacity: 1,
+  highlightTrackToArm: false,
+  audioInputDeviceId: 'default',
+  audioOutputDeviceId: 'default',
+  audioInputBus: 'in-1',
+  audioOutputBus: 'out-1-2',
   followPlayhead: true,
 };

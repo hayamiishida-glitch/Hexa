@@ -1,5 +1,6 @@
-// Windows resource script for Hexa Alpha (version info + requireAdministrator manifest)
+// Windows resource script for Hexa Alpha (icon, version info, and requireAdministrator manifest)
 1 24 "hexa.exe.manifest"
+1 ICON "assets/hexa.ico"
 
 1 VERSIONINFO
 FILEVERSION 0,1,0,1

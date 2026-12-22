@@ -35,7 +35,7 @@ import {
   WorkspacePreferences,
 } from '../types/daw';
 import { createDefaultTrackSends, INSTRUMENT_LABELS } from '../data/presets';
-import { gainToDb, NOTE_NAMES, snapValue, uid } from '../utils/music';
+import { gainToDb, snapValue, uid } from '../utils/music';
 import { classifyDragTransfer, classifyDroppedFile, DragItemKind } from '../utils/midiImport';
 import {
   AUTOMATION_PARAMS,
@@ -44,9 +44,7 @@ import {
   formatKeyName,
   getKeyAtBeat,
   getKeyColor,
-  getSortedKeyChanges,
   getTrackParamDefaultNorm,
-  SCALE_DEFINITIONS,
 } from '../utils/theory';
 import {
   ChordSourceMode,
@@ -155,7 +153,6 @@ interface ArrangementViewProps {
 }
 
 const RULER_HEIGHT = 28;
-const KEY_LANE_HEIGHT = 22;
 const CHORD_LANE_HEIGHT = 22;
 const AUTO_LANE_HEIGHT = 60;
 const HEADER_WIDTH = 228;
@@ -191,10 +188,6 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   onNotify,
   onSnapChange,
   onZoomChange,
-  onAddKeyChange,
-  onUpdateKeyChange,
-  onDeleteKeyChange,
-  onTransposeSectionToKey,
   onUpdateAutomation,
 }) => {
   const vScrollRef = useRef<HTMLDivElement | null>(null);
@@ -203,7 +196,6 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   const hDragRef = useRef<{ startX: number; startScrollLeft: number; maxScroll: number; maxThumbX: number } | null>(null);
   const rulerViewportRef = useRef<HTMLDivElement | null>(null);
   const rulerTrackRef = useRef<HTMLDivElement | null>(null);
-  const keyTrackRef = useRef<HTMLDivElement | null>(null);
   const chordTrackRef = useRef<HTMLDivElement | null>(null);
   const lanesViewportRef = useRef<HTMLDivElement | null>(null);
   const lanesTrackRef = useRef<HTMLDivElement | null>(null);
@@ -218,6 +210,26 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   const timelineWidthRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const importTargetTrackRef = useRef<string | null>(null);
+
+  // Smooth middle-mouse-button drift panning state
+  const middlePanRef = useRef<{
+    active: boolean;
+    anchorX: number;
+    anchorY: number;
+    curX: number;
+    curY: number;
+    rafId: number | null;
+    lastTime: number;
+  }>({
+    active: false,
+    anchorX: 0,
+    anchorY: 0,
+    curX: 0,
+    curY: 0,
+    rafId: null,
+    lastTime: 0,
+  });
+  const [middlePanAnchor, setMiddlePanAnchor] = useState<{ x: number; y: number } | null>(null);
 
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -243,9 +255,6 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   const [expandedTrackIds, setExpandedTrackIds] = useState<Record<string, boolean>>({});
   const [autoOpenByTrack, setAutoOpenByTrack] = useState<Record<string, boolean>>({});
   const [autoParamByTrack, setAutoParamByTrack] = useState<Record<string, AutomationParamId>>({});
-  const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
-  const [keyMenuPos, setKeyMenuPos] = useState<{ x: number; y: number } | null>(null);
-  const keyDragRef = useRef<{ id: string; startX: number; originBeat: number } | null>(null);
   const [showChords, setShowChords] = useState(true);
   const [chordSource, setChordSource] = useState<ChordSourceMode>('all');
   const [audioChords, setAudioChords] = useState<DetectedChord[]>([]);
@@ -510,7 +519,6 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     scrollLeftRef.current = clamped;
     const t = `translate3d(${-clamped}px, 0, 0)`;
     if (rulerTrackRef.current) rulerTrackRef.current.style.transform = t;
-    if (keyTrackRef.current) keyTrackRef.current.style.transform = t;
     if (chordTrackRef.current) chordTrackRef.current.style.transform = t;
     if (lanesTrackRef.current) lanesTrackRef.current.style.transform = t;
     if (hThumbRef.current) {
@@ -592,6 +600,84 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
       ro.disconnect();
     };
   }, []);
+
+  // Stop middle-mouse drift pan cleanly on unmount or window blur
+  const stopMiddlePan = () => {
+    const pan = middlePanRef.current;
+    if (!pan.active) return;
+    pan.active = false;
+    if (pan.rafId !== null) {
+      cancelAnimationFrame(pan.rafId);
+      pan.rafId = null;
+    }
+    setMiddlePanAnchor(null);
+  };
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!middlePanRef.current.active) return;
+      middlePanRef.current.curX = e.clientX;
+      middlePanRef.current.curY = e.clientY;
+    };
+    const onUp = (e: MouseEvent) => {
+      if (e.button === 1 || middlePanRef.current.active) {
+        stopMiddlePan();
+      }
+    };
+    const onBlur = () => stopMiddlePan();
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onBlur);
+      stopMiddlePan();
+    };
+  }, []);
+
+  const startMiddlePan = (e: React.MouseEvent) => {
+    if (e.button !== 1) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const pan = middlePanRef.current;
+    pan.active = true;
+    pan.anchorX = e.clientX;
+    pan.anchorY = e.clientY;
+    pan.curX = e.clientX;
+    pan.curY = e.clientY;
+    pan.lastTime = performance.now();
+    setMiddlePanAnchor({ x: e.clientX, y: e.clientY });
+
+    const tick = (now: number) => {
+      if (!pan.active) return;
+      const dt = Math.min(0.05, Math.max(0.001, (now - pan.lastTime) / 1000));
+      pan.lastTime = now;
+
+      const deadzone = 6;
+      const rawDx = pan.curX - pan.anchorX;
+      const rawDy = pan.curY - pan.anchorY;
+
+      const effDx = Math.abs(rawDx) > deadzone ? rawDx - Math.sign(rawDx) * deadzone : 0;
+      const effDy = Math.abs(rawDy) > deadzone ? rawDy - Math.sign(rawDy) * deadzone : 0;
+
+      // Smooth nonlinear drift speed proportional to cursor distance from anchor
+      const speedX = Math.sign(effDx) * (Math.abs(effDx) * 4.5 + Math.pow(Math.abs(effDx) / 36, 1.55) * 140);
+      const speedY = Math.sign(effDy) * (Math.abs(effDy) * 3.8 + Math.pow(Math.abs(effDy) / 40, 1.5) * 120);
+
+      if (speedX !== 0) {
+        applyHorizontalScroll(scrollLeftRef.current + speedX * dt);
+      }
+      if (speedY !== 0 && vScrollRef.current) {
+        vScrollRef.current.scrollTop += speedY * dt;
+      }
+
+      pan.rafId = requestAnimationFrame(tick);
+    };
+
+    if (pan.rafId !== null) cancelAnimationFrame(pan.rafId);
+    pan.rafId = requestAnimationFrame(tick);
+  };
 
   const [dragPreview, setDragPreview] = useState<{
     clipId: string;
@@ -702,7 +788,6 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     expandedTrackIds[trackId] ? rowHeight + expandedExtraHeight : rowHeight;
   const getTrackHeight = (trackId: string) =>
     getMainTrackHeight(trackId) + (autoOpenByTrack[trackId] ? AUTO_LANE_HEIGHT : 0);
-  const sortedKeyChanges = getSortedKeyChanges(project);
 
   // Instantaneous MIDI chord detection (re-runs smoothly as notes are recorded or edited)
   const midiChords = React.useMemo(() => {
@@ -905,13 +990,6 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   };
 
   const handleGlobalPointerMove = (e: React.PointerEvent) => {
-    if (keyDragRef.current) {
-      const kd = keyDragRef.current;
-      const dBeats = (e.clientX - kd.startX) / pxPerBeat;
-      const snapped = Math.max(beatsPerBar * 0.25, snapValue(kd.originBeat + dBeats, prefs.snapBeats || beatsPerBar));
-      onUpdateKeyChange?.(kd.id, { beat: snapped });
-      return;
-    }
     const d = dragStateRef.current;
     if (!d) return;
     const dx = e.clientX - d.startX;
@@ -974,7 +1052,6 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   };
 
   const handleGlobalPointerUp = () => {
-    keyDragRef.current = null;
     const d = dragStateRef.current;
     if (d && d.mode === 'scrub' && scrubBeatRef.current !== null) {
       const finalBeat = scrubBeatRef.current;
@@ -1126,7 +1203,18 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
             }}
           >
             <span>Tracks ({project.tracks.length})</span>
-            <span className="font-mono text-[10px]">Vol / M / S</span>
+            <button
+              onClick={() => setShowChords((v) => !v)}
+              className="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase tracking-wider cursor-pointer transition-colors border"
+              style={{
+                backgroundColor: showChords ? 'var(--accent-soft)' : 'transparent',
+                borderColor: showChords ? 'color-mix(in srgb, var(--accent) 55%, transparent)' : 'var(--border-subtle)',
+                color: showChords ? 'var(--text-primary)' : 'var(--text-muted)',
+              }}
+              title={showChords ? 'Hide Chord Identifier' : 'Show Chord Identifier'}
+            >
+              Chord ID
+            </button>
           </div>
         )}
 
@@ -1230,149 +1318,16 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
         </div>
       </div>
 
-      {/* Synced Key Signature & Pro Tools-style Detected Chord Track */}
-      <div
-        className="flex flex-col shrink-0 border-b"
-        style={{
-          borderColor: 'var(--border-subtle)',
-          backgroundColor: 'var(--bg-sunken)',
-        }}
-      >
-        {/* Row 1: Key Signature & Mid-Song Key Changes */}
-        <div className="flex shrink-0" style={{ height: KEY_LANE_HEIGHT }}>
-          {prefs.showTrackHeaders && (
-            <div
-              className="flex items-center justify-between gap-1 px-2.5 shrink-0 border-r text-[9.5px] font-medium"
-              style={{
-                width: HEADER_WIDTH,
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--text-muted)',
-              }}
-            >
-              <span className="flex items-center gap-1 uppercase tracking-wider shrink-0">
-                <Music2 size={10} style={{ color: 'var(--accent)' }} />
-                Key Track
-              </span>
-              <div className="flex items-center gap-1">
-                <button
-                  onClick={() => setShowChords((v) => !v)}
-                  className="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase tracking-wider cursor-pointer transition-colors border"
-                  style={{
-                    backgroundColor: showChords ? 'var(--accent-soft)' : 'transparent',
-                    borderColor: showChords ? 'color-mix(in srgb, var(--accent) 55%, transparent)' : 'transparent',
-                    color: showChords ? 'var(--text-primary)' : 'var(--text-muted)',
-                  }}
-                  title={showChords ? 'Hide Chord Identifier' : 'Show Chord Identifier'}
-                >
-                  Chord ID
-                </button>
-                {onAddKeyChange && (
-                  <button
-                    onClick={() => {
-                      const barBeat = Math.max(
-                        beatsPerBar,
-                        Math.round(playheadBeat / beatsPerBar) * beatsPerBar
-                      );
-                      const nextRoot = ((project.keyRoot ?? 0) + 2) % 12;
-                      onAddKeyChange(barBeat, nextRoot, project.scaleId ?? 'major');
-                    }}
-                    className="flex items-center gap-0.5 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] text-[9.5px] font-mono cursor-pointer transition-colors"
-                    style={{ color: 'var(--text-secondary)' }}
-                    title="Insert a mid-song key change marker at the playhead bar"
-                  >
-                    <Plus size={9} />
-                    Key
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-
-          <div
-            onDoubleClick={(e) => {
-              if (!onAddKeyChange) return;
-              const beat = Math.max(
-                beatsPerBar * 0.25,
-                snapValue(beatFromClientX(e.clientX), prefs.snapBeats || beatsPerBar)
-              );
-              const nextRoot = ((project.keyRoot ?? 0) + 2) % 12;
-              onAddKeyChange(beat, nextRoot, project.scaleId ?? 'major');
-            }}
-            className="relative flex-1 min-w-0 overflow-hidden cursor-crosshair"
-            title="Double-click anywhere to add a mid-song key change marker"
-          >
-            <div
-              ref={keyTrackRef}
-              className="relative h-full will-change-transform"
-              style={{
-                width: timelineWidth,
-                transform: `translate3d(${-scrollLeftRef.current}px, 0, 0)`,
-              }}
-            >
-              {/* Base Key region bar at Bar 1 */}
-              <div
-                className="absolute top-[3px] bottom-[3px] left-1 px-1.5 rounded-[3px] border flex items-center text-[9.5px] font-mono font-semibold pointer-events-none"
-                style={{
-                  backgroundColor: 'color-mix(in srgb, var(--accent) 16%, transparent)',
-                  borderColor: 'color-mix(in srgb, var(--accent) 45%, transparent)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                {formatKeyName(project.keyRoot ?? 0, project.scaleId ?? 'major', true)}
-              </div>
-
-              {/* Colored region segments & draggable key-change markers */}
-              {sortedKeyChanges.map((kc, idx) => {
-                const nextBeat = sortedKeyChanges[idx + 1]?.beat ?? totalBeats;
-                const segW = Math.max(24, (nextBeat - kc.beat) * pxPerBeat);
-                const kColor = getKeyColor(kc.root);
-                return (
-                  <div
-                    key={kc.id}
-                    style={{
-                      left: kc.beat * pxPerBeat,
-                      width: segW,
-                      backgroundColor: `${kColor}16`,
-                      borderLeft: `1.5px solid ${kColor}`,
-                    }}
-                    className="absolute top-0 bottom-0"
-                  >
-                    <button
-                      onPointerDown={(e) => {
-                        if (e.button !== 0) return;
-                        e.stopPropagation();
-                        keyDragRef.current = { id: kc.id, startX: e.clientX, originBeat: kc.beat };
-                      }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setEditingKeyId(kc.id);
-                        setKeyMenuPos({ x: e.clientX, y: e.clientY });
-                      }}
-                      className="h-full px-1.5 flex items-center gap-1 text-[9.5px] font-mono font-semibold whitespace-nowrap cursor-grab active:cursor-grabbing hover:brightness-125"
-                      style={{ color: kColor }}
-                      title={`Bar ${Math.floor(kc.beat / beatsPerBar) + 1}: ${formatKeyName(kc.root, kc.scale)} · Click to edit or transpose, drag to move`}
-                    >
-                      <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: kColor }} />
-                      <span>{formatKeyName(kc.root, kc.scale, true)}</span>
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-
-        {/* Row 2: Pro Tools-style Detected Chord Strip */}
-        {showChords && (
-          <div
-            className="flex shrink-0 border-t"
-            style={{
-              height: CHORD_LANE_HEIGHT,
-              borderColor: 'var(--border-subtle)',
-              backgroundColor: 'color-mix(in srgb, var(--bg-sunken) 82%, var(--bg-canvas))',
-            }}
-          >
+      {/* Pro Tools-style Detected Chord Track */}
+      {showChords && (
+        <div
+          className="flex shrink-0 border-b"
+          style={{
+            height: CHORD_LANE_HEIGHT,
+            borderColor: 'var(--border-subtle)',
+            backgroundColor: 'color-mix(in srgb, var(--bg-sunken) 82%, var(--bg-canvas))',
+          }}
+        >
             {prefs.showTrackHeaders && (
               <div
                 className="flex items-center justify-between gap-1.5 px-2.5 shrink-0 border-r text-[9.5px]"
@@ -1525,8 +1480,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               </div>
             </div>
           </div>
-        )}
-      </div>
+      )}
 
       {/* Unified Single Vertical Scroll Body: Track Headers + Timeline Lanes (100% locked, zero lag) */}
       <div className="relative flex-1 min-h-0 overflow-hidden">
@@ -1597,6 +1551,10 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                         ? fileDropPreview.valid
                           ? 'inset 0 0 0 1.5px var(--accent)'
                           : 'inset 0 0 0 1.5px rgba(239,75,83,0.7)'
+                        : track.armed
+                        ? 'inset 3px 0 0 var(--rec-color)'
+                        : isSelected
+                        ? 'inset 2px 0 0 var(--accent)'
                         : 'none',
                   }}
                 >
@@ -2184,6 +2142,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
             {/* Right Timeline Lanes Viewport (GPU-translated horizontally, zero vertical desync) */}
             <div
               ref={lanesViewportRef}
+              onMouseDown={startMiddlePan}
               onPointerDown={(e) => {
                 if (e.button !== 0) return;
                 onSelectTrack(null);
@@ -2229,18 +2188,44 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               >
                 {/* Track Lanes */}
                 <div className="relative">
-              {/* Background Vertical Grid Lines (GPU repeating-linear-gradient: 1 DOM node for any project length) */}
-              {prefs.showWaveformGrid && (
-                <div
-                  className="absolute inset-0 pointer-events-none"
-                  style={{
-                    backgroundImage:
-                      pxPerBeat >= 28
-                        ? `repeating-linear-gradient(to right, var(--grid-bar) 0px, var(--grid-bar) 1px, transparent 1px, transparent ${beatsPerBar * pxPerBeat}px), repeating-linear-gradient(to right, var(--grid-beat) 0px, var(--grid-beat) 1px, transparent 1px, transparent ${pxPerBeat}px)`
-                        : `repeating-linear-gradient(to right, var(--grid-bar) 0px, var(--grid-bar) 1px, transparent 1px, transparent ${beatsPerBar * pxPerBeat}px)`,
-                  }}
-                />
-              )}
+              {/* Background Vertical Grid Lines (follows active snap mode & visibility preference) */}
+              {prefs.showWaveformGrid && (prefs.gridLineOpacity ?? 1) > 0 && (() => {
+                const barPx = beatsPerBar * pxPerBeat;
+                const snapVal = prefs.snapBeats;
+                const layers: string[] = [];
+
+                // Always draw bar lines
+                layers.push(
+                  `repeating-linear-gradient(to right, var(--grid-bar) 0px, var(--grid-bar) 1px, transparent 1px, transparent ${barPx}px)`
+                );
+
+                // Draw beat lines when snap is Beat or finer (or Off), and spacing is readable
+                if ((snapVal === 0 || snapVal < beatsPerBar) && pxPerBeat >= 18) {
+                  layers.push(
+                    `repeating-linear-gradient(to right, var(--grid-beat) 0px, var(--grid-beat) 1px, transparent 1px, transparent ${pxPerBeat}px)`
+                  );
+                }
+
+                // Draw active snap subdivision lines (1/8, 1/16, 1/32, 1/64, 1/128)
+                if (snapVal > 0 && snapVal < 1) {
+                  const subPx = snapVal * pxPerBeat;
+                  if (subPx >= 3) {
+                    layers.push(
+                      `repeating-linear-gradient(to right, var(--grid-sub) 0px, var(--grid-sub) 1px, transparent 1px, transparent ${subPx}px)`
+                    );
+                  }
+                }
+
+                return (
+                  <div
+                    className="absolute inset-0 pointer-events-none"
+                    style={{
+                      backgroundImage: layers.join(', '),
+                      opacity: Math.max(0, Math.min(1, prefs.gridLineOpacity ?? 1)),
+                    }}
+                  />
+                );
+              })()}
 
               {/* Lanes & Clips */}
               {project.tracks.map((track) => {
@@ -2754,6 +2739,9 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               <option value={1}>1/4</option>
               <option value={0.5}>1/8</option>
               <option value={0.25}>1/16</option>
+              <option value={0.125}>1/32</option>
+              <option value={0.0625}>1/64</option>
+              <option value={0.03125}>1/128</option>
             </select>
           </div>
 
@@ -2766,7 +2754,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
           {/* Zoom controls */}
           <div className="flex items-center gap-1">
             <button
-              onClick={() => onZoomChange(Math.max(24, prefs.zoomX - 10))}
+              onClick={() => onZoomChange(Math.max(24, prefs.zoomX - (prefs.zoomX > 160 ? 40 : 10)))}
               className="p-1 rounded-full hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
               aria-label="Zoom out"
               title="Zoom out"
@@ -2777,14 +2765,14 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
             <input
               type="range"
               min={24}
-              max={120}
+              max={480}
               value={prefs.zoomX}
               onChange={(e) => onZoomChange(Number(e.target.value))}
               className="daw-slider w-16 hidden sm:block"
               aria-label="Timeline horizontal zoom"
             />
             <button
-              onClick={() => onZoomChange(Math.min(120, prefs.zoomX + 10))}
+              onClick={() => onZoomChange(Math.min(480, prefs.zoomX + (prefs.zoomX >= 160 ? 40 : 10)))}
               className="p-1 rounded-full hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
               aria-label="Zoom in"
               title="Zoom in"
@@ -2794,6 +2782,21 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Middle-mouse-button smooth drift scroll anchor indicator */}
+        {middlePanAnchor && (
+          <div
+            className="fixed z-[120] pointer-events-none -translate-x-1/2 -translate-y-1/2 w-7 h-7 rounded-full border flex items-center justify-center shadow-lg"
+            style={{
+              left: middlePanAnchor.x,
+              top: middlePanAnchor.y,
+              backgroundColor: 'color-mix(in srgb, var(--bg-elevated) 85%, transparent)',
+              borderColor: 'var(--accent)',
+            }}
+          >
+            <div className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: 'var(--accent)' }} />
+          </div>
+        )}
       </div>
 
       {/* Persistent Always-Visible Custom Horizontal Timeline Scrollbar */}
@@ -3072,107 +3075,6 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
         );
       })()}
 
-      {/* Mid-Song Key Change Marker Editor Popover */}
-      {editingKeyId && keyMenuPos && (() => {
-        const kc = sortedKeyChanges.find((m) => m.id === editingKeyId);
-        if (!kc) return null;
-        const left = Math.min(keyMenuPos.x, Math.max(8, window.innerWidth - 252));
-        const top = Math.min(keyMenuPos.y + 8, Math.max(8, window.innerHeight - 250));
-        return (
-          <>
-            <div
-              className="fixed inset-0 z-[90]"
-              onClick={() => {
-                setEditingKeyId(null);
-                setKeyMenuPos(null);
-              }}
-            />
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="fixed z-[100] w-60 p-3 rounded-lg border shadow-2xl select-none"
-              style={{
-                left,
-                top,
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: 'var(--border-strong)',
-              }}
-            >
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-[10px] font-semibold uppercase tracking-[0.12em]" style={{ color: 'var(--text-muted)' }}>
-                  Key Change · Bar {Math.floor(kc.beat / beatsPerBar) + 1}
-                </span>
-                <button
-                  onClick={() => {
-                    onDeleteKeyChange?.(kc.id);
-                    setEditingKeyId(null);
-                    setKeyMenuPos(null);
-                  }}
-                  className="p-1 rounded hover:bg-[rgba(239,75,83,0.16)] cursor-pointer"
-                  style={{ color: '#f06a71' }}
-                  title="Remove key change"
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
-              <div className="grid grid-cols-6 gap-1 mb-2.5">
-                {NOTE_NAMES.map((note, idx) => {
-                  const active = kc.root === idx;
-                  return (
-                    <button
-                      key={note}
-                      onClick={() => onUpdateKeyChange?.(kc.id, { root: idx })}
-                      className="py-1 rounded text-[11px] font-mono font-semibold border cursor-pointer"
-                      style={{
-                        backgroundColor: active ? getKeyColor(idx) : 'var(--bg-sunken)',
-                        borderColor: active ? getKeyColor(idx) : 'var(--border-subtle)',
-                        color: active ? '#101216' : 'var(--text-primary)',
-                      }}
-                    >
-                      {note}
-                    </button>
-                  );
-                })}
-              </div>
-              <label className="flex items-center justify-between gap-2 text-[11px] mb-2.5" style={{ color: 'var(--text-secondary)' }}>
-                <span>Scale</span>
-                <select
-                  value={kc.scale}
-                  onChange={(e) => onUpdateKeyChange?.(kc.id, { scale: e.target.value as ScaleId })}
-                  className="flex-1 rounded border px-2 py-1 text-[11px] font-mono outline-none cursor-pointer"
-                  style={{
-                    backgroundColor: 'var(--bg-sunken)',
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  {SCALE_DEFINITIONS.map((sc) => (
-                    <option key={sc.id} value={sc.id} style={{ backgroundColor: 'var(--bg-surface)' }}>
-                      {sc.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {onTransposeSectionToKey && (
-                <button
-                  onClick={() => {
-                    onTransposeSectionToKey(kc.id);
-                    setEditingKeyId(null);
-                    setKeyMenuPos(null);
-                  }}
-                  className="w-full py-1.5 rounded-md border text-[11px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    borderColor: 'var(--accent)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  Smart-Transpose Notes in Section
-                </button>
-              )}
-            </div>
-          </>
-        );
-      })()}
       {/* Detected Chord Inspector Popover */}
       {inspectChordId && inspectChordPos && (() => {
         const ch = detectedChords.find((c) => c.id === inspectChordId);

@@ -1,8 +1,8 @@
 import { ProjectData, WorkspacePreferences } from '../types/daw';
 
-const PROJECT_KEY = 'cadence_daw_project_v1';
-const PREFS_KEY = 'cadence_daw_prefs_v1';
-const DB_NAME = 'cadence_daw_audio_db';
+const PROJECT_KEY = 'hexa_daw_project_v1';
+const PREFS_KEY = 'hexa_daw_prefs_v1';
+const DB_NAME = 'hexa_daw_audio_db';
 const STORE_NAME = 'audio_blobs';
 
 function openDB(): Promise<IDBDatabase | null> {

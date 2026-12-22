@@ -117,6 +117,9 @@ export default function App() {
   const [showCustomize, setShowCustomize] = useState(false);
   const [showExport, setShowExport] = useState(false);
   const [showProject, setShowProject] = useState(false);
+  const [isWindowMinimized, setIsWindowMinimized] = useState(false);
+  const [isWindowMaximized, setIsWindowMaximized] = useState(false);
+  const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [appDragKind, setAppDragKind] = useState<Exclude<DragItemKind, 'none'> | null>(null);
 
@@ -146,6 +149,12 @@ export default function App() {
   const globalAudioFileRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const heldQwertyRef = useRef<Set<string>>(new Set());
+  const [clipboardClip, setClipboardClip] = useState<TimelineClip | null>(null);
+  const clipboardClipRef = useRef<TimelineClip | null>(null);
+  clipboardClipRef.current = clipboardClip;
+  const savedFileHandleRef = useRef<{
+    createWritable: () => Promise<{ write: (data: Blob | string) => Promise<void>; close: () => Promise<void> }>;
+  } | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -162,6 +171,15 @@ export default function App() {
       window.removeEventListener('dragend', clear);
       window.removeEventListener('drop', clear);
     };
+  }, []);
+
+  // Keep macOS maximize control synced with browser fullscreen state
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsWindowMaximized(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
   // Apply theme & accent onto root element
@@ -194,6 +212,21 @@ export default function App() {
   useEffect(() => {
     audioEngine.setMetronome(prefs.metronomeEnabled);
   }, [prefs.metronomeEnabled]);
+
+  // Sync audio hardware preferences
+  useEffect(() => {
+    audioEngine.setAudioPreferences({
+      inputDeviceId: prefs.audioInputDeviceId,
+      outputDeviceId: prefs.audioOutputDeviceId,
+      inputBus: prefs.audioInputBus,
+      outputBus: prefs.audioOutputBus,
+    });
+  }, [
+    prefs.audioInputDeviceId,
+    prefs.audioOutputDeviceId,
+    prefs.audioInputBus,
+    prefs.audioOutputBus,
+  ]);
 
   // Restore audio buffers from IndexedDB on initial mount
   useEffect(() => {
@@ -1037,6 +1070,84 @@ export default function App() {
     setSelectedClipId(null);
   }, [mutateProject, selectedClipId, selectedTrackId]);
 
+  const handleCopyClip = useCallback(() => {
+    if (!selectedTrackId || !selectedClipId) {
+      showToast('Select a clip to copy');
+      return;
+    }
+    const track = projectRef.current.tracks.find((t) => t.id === selectedTrackId);
+    const clip = track?.clips.find((c) => c.id === selectedClipId);
+    if (!clip) return;
+    const cloned: TimelineClip = {
+      ...clip,
+      notes: clip.notes?.map((n) => ({ ...n })),
+      peaks: clip.peaks ? [...clip.peaks] : undefined,
+    };
+    setClipboardClip(cloned);
+    clipboardClipRef.current = cloned;
+    showToast(`Copied "${clip.name}"`);
+  }, [selectedClipId, selectedTrackId, showToast]);
+
+  const handlePasteClip = useCallback(() => {
+    const src = clipboardClipRef.current;
+    if (!src) {
+      showToast('Clipboard is empty — copy a clip with Ctrl+C first');
+      return;
+    }
+    const proj = projectRef.current;
+    const targetTrack =
+      proj.tracks.find((t) => t.id === selectedTrackIdRef.current && t.type === src.type) ||
+      proj.tracks.find((t) => t.id === src.trackId) ||
+      proj.tracks.find((t) => t.type === src.type);
+    if (!targetTrack) {
+      showToast(`No compatible ${src.type} track found to paste into`);
+      return;
+    }
+    const pasteBeat = Math.max(
+      0,
+      prefs.snapBeats > 0
+        ? Math.round(playheadRef.current / prefs.snapBeats) * prefs.snapBeats
+        : playheadRef.current
+    );
+    const pasted: TimelineClip = {
+      ...src,
+      id: uid('clip'),
+      trackId: targetTrack.id,
+      startBeat: pasteBeat,
+      notes: src.notes?.map((n) => ({ ...n, id: uid('n') })),
+      peaks: src.peaks ? [...src.peaks] : undefined,
+    };
+    mutateProject((p) => ({
+      ...p,
+      totalBars: Math.max(
+        p.totalBars,
+        Math.ceil((pasteBeat + pasted.durationBeats) / (p.timeSignature[0] || 4)) + 2
+      ),
+      tracks: p.tracks.map((tr) =>
+        tr.id === targetTrack.id ? { ...tr, clips: [...tr.clips, pasted] } : tr
+      ),
+    }));
+    setSelectedTrackId(targetTrack.id);
+    setSelectedClipId(pasted.id);
+    showToast(`Pasted "${pasted.name}"`);
+  }, [mutateProject, prefs.snapBeats, showToast]);
+
+  const handleQuickSave = useCallback(async () => {
+    saveProjectToStorage(projectRef.current);
+    if (savedFileHandleRef.current) {
+      try {
+        const writable = await savedFileHandleRef.current.createWritable();
+        await writable.write(JSON.stringify({ ...projectRef.current, updatedAt: Date.now() }, null, 2));
+        await writable.close();
+        showToast('Saved changes to file');
+        return;
+      } catch {
+        // Fallback to localStorage confirmation if handle permissions lapsed
+      }
+    }
+    showToast('Project saved');
+  }, [showToast]);
+
   const handleImportAudioFile = useCallback(
     async (trackId: string | null, file: File, startBeat?: number) => {
       try {
@@ -1426,6 +1537,26 @@ export default function App() {
         else handleUndo();
         return;
       }
+      if ((e.metaKey || e.ctrlKey) && key === 'c') {
+        e.preventDefault();
+        handleCopyClip();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && key === 'p') {
+        e.preventDefault();
+        handlePasteClip();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && key === 'e') {
+        e.preventDefault();
+        handleSplitClip();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && key === 's') {
+        e.preventDefault();
+        void handleQuickSave();
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && key === 'd') {
         e.preventDefault();
         handleDuplicateClip();
@@ -1484,8 +1615,11 @@ export default function App() {
       window.removeEventListener('keyup', onKeyUp);
     };
   }, [
+    handleCopyClip,
     handleDeleteClip,
     handleDuplicateClip,
+    handlePasteClip,
+    handleQuickSave,
     handleRedo,
     handleSplitClip,
     handleStop,
@@ -1597,8 +1731,20 @@ export default function App() {
         isPlaying={isPlaying}
         isRecording={isRecording}
         playheadBeat={playheadBeat}
-        canUndo={history.past.length > 0}
-        canRedo={history.future.length > 0}
+        isMaximized={isWindowMaximized}
+        onWindowClose={() => setShowCloseConfirm(true)}
+        onWindowMinimize={() => setIsWindowMinimized(true)}
+        onWindowMaximize={() => {
+          if (!document.fullscreenElement) {
+            document.documentElement.requestFullscreen?.().catch(() => {
+              setIsWindowMaximized((v) => !v);
+            });
+          } else {
+            document.exitFullscreen?.().catch(() => {
+              setIsWindowMaximized(false);
+            });
+          }
+        }}
         onTogglePlay={handleTogglePlay}
         onStop={handleStop}
         onToggleRecord={handleToggleRecord}
@@ -1619,8 +1765,6 @@ export default function App() {
           handleAddKeyChange(barBeat, root, scale);
         }}
         onProjectNameChange={(name) => mutateProject((p) => ({ ...p, name }), false)}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
         onToggleBottomDock={() =>
           setPrefs((p) => ({ ...p, showBottomDock: !p.showBottomDock }))
         }
@@ -1668,8 +1812,11 @@ export default function App() {
               }}
               onOpenEffect={(fxId) => {
                 if (selectedTrack) {
+                  const existingChain = selectedTrack.effects.chain ?? [];
+                  const nextChain = existingChain.includes(fxId) ? existingChain : [...existingChain, fxId];
                   handleUpdateTrackEffects(selectedTrack.id, {
                     ...selectedTrack.effects,
+                    chain: nextChain,
                     [fxId]: {
                       ...selectedTrack.effects[fxId],
                       enabled: true,
@@ -1704,6 +1851,18 @@ export default function App() {
               if (!id) {
                 setSelectedClipId(null);
                 return;
+              }
+              if (prefs.highlightTrackToArm) {
+                mutateProject(
+                  (p) => ({
+                    ...p,
+                    tracks: p.tracks.map((t) => ({
+                      ...t,
+                      armed: t.id === id,
+                    })),
+                  }),
+                  false
+                );
               }
               const tr = project.tracks.find((t) => t.id === id);
               if (tr && !tr.clips.some((c) => c.id === selectedClipId)) {
@@ -2078,6 +2237,136 @@ export default function App() {
           }}
           onClose={() => setShowProject(false)}
         />
+      )}
+
+      {/* macOS-style Minimized Window Dock Overlay */}
+      {isWindowMinimized && (
+        <div
+          className="fixed inset-0 z-[140] flex items-end justify-center pb-6 backdrop-blur-md"
+          style={{ backgroundColor: 'rgba(6, 8, 11, 0.72)' }}
+          onClick={() => setIsWindowMinimized(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex items-center gap-3 px-4 py-2.5 rounded-2xl border shadow-2xl select-none"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 92%, transparent)',
+              borderColor: 'var(--border-strong)',
+              boxShadow: '0 20px 50px rgba(0, 0, 0, 0.55)',
+            }}
+          >
+            <div className="flex items-center gap-2 pr-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsWindowMinimized(false);
+                  setShowCloseConfirm(true);
+                }}
+                aria-label="Close window"
+                className="w-3 h-3 rounded-full cursor-pointer"
+                style={{ backgroundColor: '#ff5f57' }}
+              />
+              <button
+                type="button"
+                onClick={() => setIsWindowMinimized(false)}
+                aria-label="Restore window"
+                className="w-3 h-3 rounded-full cursor-pointer"
+                style={{ backgroundColor: '#febc2e' }}
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setIsWindowMinimized(false);
+                  document.documentElement.requestFullscreen?.().catch(() => {});
+                }}
+                aria-label="Maximize window"
+                className="w-3 h-3 rounded-full cursor-pointer"
+                style={{ backgroundColor: '#28c840' }}
+              />
+            </div>
+            <span className="h-4 w-px" style={{ backgroundColor: 'var(--border-strong)' }} />
+            <div className="flex items-center gap-2">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M12 2L20.66 7V17L12 22L3.34 17V7L12 2Z"
+                  fill="color-mix(in srgb, var(--accent) 22%, transparent)"
+                  stroke="var(--accent)"
+                  strokeWidth="2"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                Hexa — {project.name}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsWindowMinimized(false)}
+              className="ml-2 px-3 py-1 rounded-md text-[11.5px] font-semibold cursor-pointer"
+              style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}
+            >
+              Restore
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* macOS-style Close Window Confirmation Sheet */}
+      {showCloseConfirm && (
+        <div
+          className="fixed inset-0 z-[150] flex items-center justify-center p-4 backdrop-blur-sm"
+          style={{ backgroundColor: 'rgba(0, 0, 0, 0.55)' }}
+          onClick={() => setShowCloseConfirm(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xs rounded-2xl border p-5 text-center shadow-2xl select-none"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 94%, transparent)',
+              borderColor: 'var(--border-strong)',
+              boxShadow: '0 24px 60px rgba(0, 0, 0, 0.6)',
+            }}
+          >
+            <div className="text-[14px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Close “{project.name}”?
+            </div>
+            <p className="text-[12px] mt-1.5" style={{ color: 'var(--text-muted)' }}>
+              Your latest changes will be saved automatically before closing.
+            </p>
+            <div className="flex items-center gap-2 mt-4">
+              <button
+                type="button"
+                onClick={() => setShowCloseConfirm(false)}
+                className="flex-1 py-1.5 rounded-lg border text-[12px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleStop();
+                  saveProjectToStorage(projectRef.current);
+                  setShowCloseConfirm(false);
+                  try {
+                    window.close();
+                  } catch {
+                    // ignore
+                  }
+                  showToast('Project saved — you can safely close this tab');
+                }}
+                className="flex-1 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer"
+                style={{ backgroundColor: '#ff5f57', color: '#ffffff' }}
+              >
+                Save & Close
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -1,7 +1,9 @@
 import { ProjectData, Track } from '../types/daw';
 import {
+  applyExtraEqPool,
   applyTrackEffects,
   buildTrackChannel,
+  createExtraEqPool,
   createImpulseResponse,
   disconnectTrackChannel,
   TrackChannelNodes,
@@ -39,6 +41,26 @@ export interface LiveChannelMetric {
   rmsR: number;
 }
 
+export interface AudioDeviceInfo {
+  deviceId: string;
+  label: string;
+  kind: 'audioinput' | 'audiooutput';
+  channels: number;
+}
+
+export interface AudioHardwareInfo {
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
+  maxInputChannels: number;
+  maxOutputChannels: number;
+  supportsSinkId: boolean;
+  hasLabels: boolean;
+  activeInputDeviceId: string;
+  activeOutputDeviceId: string;
+  activeInputBus: string;
+  activeOutputBus: string;
+}
+
 export interface LiveMeterFrame {
   master: LiveChannelMetric;
   sendReverb: LiveChannelMetric;
@@ -54,8 +76,16 @@ class DawAudioEngine {
   private masterEqLow: BiquadFilterNode | null = null;
   private masterEqMid: BiquadFilterNode | null = null;
   private masterEqHigh: BiquadFilterNode | null = null;
+  private masterEqExtras: BiquadFilterNode[] = [];
+  private masterEqAnalyser: AnalyserNode | null = null;
+  private masterReverbPreDelay: DelayNode | null = null;
   private masterReverb: ConvolverNode | null = null;
+  private masterReverbLowCut: BiquadFilterNode | null = null;
+  private masterReverbDamp: BiquadFilterNode | null = null;
   private masterReverbWet: GainNode | null = null;
+  private masterReverbWetAnalyser: AnalyserNode | null = null;
+  private lastMasterReverbSig = '';
+  private masterReverbMeterBuf = new Float32Array(new ArrayBuffer(512 * 4));
   private masterAnalyser: AnalyserNode | null = null;
   private masterSplitter: ChannelSplitterNode | null = null;
   private masterAnalyserL: AnalyserNode | null = null;
@@ -114,10 +144,15 @@ class DawAudioEngine {
   private metronomeEnabled = false;
   private onBeatUpdate: ((beat: number) => void) | null = null;
 
-  // Live Microphone recording state
+  // Live Microphone recording & audio hardware state
   private micStream: MediaStream | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micAnalyser: AnalyserNode | null = null;
+  private selectedInputDeviceId = 'default';
+  private selectedOutputDeviceId = 'default';
+  private selectedInputBus = 'in-1';
+  private selectedOutputBus = 'out-1-2';
+  private detectedInputChannels = 2;
   private micMonitorGain: GainNode | null = null;
   private micBuf = new Float32Array(new ArrayBuffer(1024 * 4));
   private mediaRecorder: MediaRecorder | null = null;
@@ -147,10 +182,34 @@ class DawAudioEngine {
       this.masterEqHigh.type = 'highshelf';
       this.masterEqHigh.frequency.value = 6500;
 
+      this.masterEqExtras = createExtraEqPool(this.ctx);
+
+      this.masterEqAnalyser = this.ctx.createAnalyser();
+      this.masterEqAnalyser.fftSize = 1024;
+      this.masterEqAnalyser.smoothingTimeConstant = 0.78;
+      this.masterEqAnalyser.minDecibels = -86;
+      this.masterEqAnalyser.maxDecibels = -10;
+
+      this.masterReverbPreDelay = this.ctx.createDelay(0.25);
+      this.masterReverbPreDelay.delayTime.value = 0.014;
       this.masterReverb = this.ctx.createConvolver();
-      this.masterReverb.buffer = createImpulseResponse(this.ctx, 1.6);
+      this.masterReverb.buffer = createImpulseResponse(this.ctx, 1.6, 2.6, {
+        size: 0.5,
+        earlyLevel: 0.35,
+        width: 0.9,
+      });
+      this.lastMasterReverbSig = '1.6_0.5_0.4_0.9';
+      this.masterReverbLowCut = this.ctx.createBiquadFilter();
+      this.masterReverbLowCut.type = 'highpass';
+      this.masterReverbLowCut.frequency.value = 200;
+      this.masterReverbDamp = this.ctx.createBiquadFilter();
+      this.masterReverbDamp.type = 'lowpass';
+      this.masterReverbDamp.frequency.value = 7200;
       this.masterReverbWet = this.ctx.createGain();
       this.masterReverbWet.gain.value = 0;
+      this.masterReverbWetAnalyser = this.ctx.createAnalyser();
+      this.masterReverbWetAnalyser.fftSize = 512;
+      this.masterReverbWetAnalyser.smoothingTimeConstant = 0.4;
 
       this.masterLimiter = this.ctx.createDynamicsCompressor();
       this.masterLimiter.threshold.value = -6;
@@ -175,9 +234,19 @@ class DawAudioEngine {
 
       this.masterEqLow.connect(this.masterEqMid);
       this.masterEqMid.connect(this.masterEqHigh);
-      this.masterEqHigh.connect(this.masterLimiter);
-      this.masterEqHigh.connect(this.masterReverb);
-      this.masterReverb.connect(this.masterReverbWet);
+      let lastMasterEq: AudioNode = this.masterEqHigh;
+      for (const extra of this.masterEqExtras) {
+        lastMasterEq.connect(extra);
+        lastMasterEq = extra;
+      }
+      lastMasterEq.connect(this.masterEqAnalyser);
+      lastMasterEq.connect(this.masterLimiter);
+      lastMasterEq.connect(this.masterReverbPreDelay);
+      this.masterReverbPreDelay.connect(this.masterReverb);
+      this.masterReverb.connect(this.masterReverbLowCut);
+      this.masterReverbLowCut.connect(this.masterReverbDamp);
+      this.masterReverbDamp.connect(this.masterReverbWet);
+      this.masterReverbWet.connect(this.masterReverbWetAnalyser);
       this.masterReverbWet.connect(this.masterLimiter);
       this.masterLimiter.connect(this.masterGain);
       this.masterGain.connect(this.masterAnalyser);
@@ -249,11 +318,23 @@ class DawAudioEngine {
     if (!this.ctx || !this.masterEqLow) return;
 
     const t = this.ctx.currentTime;
-    // Update Master Bus
+    // Update Master Bus Parametric EQ
     if (this.masterEqLow && this.masterEqMid && this.masterEqHigh) {
-      this.masterEqLow.gain.setTargetAtTime(project.master.eq.enabled ? project.master.eq.low : 0, t, 0.03);
-      this.masterEqMid.gain.setTargetAtTime(project.master.eq.enabled ? project.master.eq.mid : 0, t, 0.03);
-      this.masterEqHigh.gain.setTargetAtTime(project.master.eq.enabled ? project.master.eq.high : 0, t, 0.03);
+      const mEq = project.master.eq;
+      const lowType = mEq.enabled ? (mEq.lowType ?? 'lowshelf') : 'lowshelf';
+      const highType = mEq.enabled ? (mEq.highType ?? 'highshelf') : 'highshelf';
+      if (this.masterEqLow.type !== lowType) this.masterEqLow.type = lowType;
+      if (this.masterEqHigh.type !== highType) this.masterEqHigh.type = highType;
+      this.masterEqLow.frequency.setTargetAtTime(Math.max(30, Math.min(450, mEq.lowFreq ?? 110)), t, 0.03);
+      this.masterEqLow.Q.setTargetAtTime(lowType === 'highpass' ? 0.707 : 0.7, t, 0.03);
+      this.masterEqLow.gain.setTargetAtTime(mEq.enabled && lowType === 'lowshelf' ? mEq.low : 0, t, 0.03);
+      this.masterEqMid.frequency.setTargetAtTime(Math.max(180, Math.min(7500, mEq.midFreq ?? 1000)), t, 0.03);
+      this.masterEqMid.Q.setTargetAtTime(Math.max(0.3, Math.min(8, mEq.midQ ?? 0.85)), t, 0.03);
+      this.masterEqMid.gain.setTargetAtTime(mEq.enabled ? mEq.mid : 0, t, 0.03);
+      this.masterEqHigh.frequency.setTargetAtTime(Math.max(1800, Math.min(16000, mEq.highFreq ?? 6500)), t, 0.03);
+      this.masterEqHigh.Q.setTargetAtTime(highType === 'lowpass' ? 0.707 : 0.7, t, 0.03);
+      this.masterEqHigh.gain.setTargetAtTime(mEq.enabled && highType === 'highshelf' ? mEq.high : 0, t, 0.03);
+      applyExtraEqPool(this.ctx, this.masterEqExtras, mEq, 0.03);
     }
     if (this.masterLimiter) {
       this.masterLimiter.threshold.setTargetAtTime(
@@ -267,9 +348,38 @@ class DawAudioEngine {
         0.03
       );
     }
-    if (this.masterReverbWet) {
+    if (this.masterReverb && this.masterReverbPreDelay && this.masterReverbLowCut && this.masterReverbDamp && this.masterReverbWet) {
+      const mRev = project.master.reverb;
+      const desiredDecay = Math.max(0.3, Math.min(6.0, mRev.decay || 1.6));
+      const desiredSize = Math.max(0.2, Math.min(1.0, mRev.size ?? 0.5));
+      const desiredEarly = Math.max(0, Math.min(1.0, mRev.earlyLevel ?? 0.35));
+      const desiredWidth = Math.max(0, Math.min(1.0, mRev.width ?? 0.9));
+      const sig = `${desiredDecay.toFixed(1)}_${desiredSize.toFixed(1)}_${desiredEarly.toFixed(1)}_${desiredWidth.toFixed(1)}`;
+      if (sig !== this.lastMasterReverbSig) {
+        this.masterReverb.buffer = createImpulseResponse(this.ctx, desiredDecay, 2.6, {
+          size: desiredSize,
+          earlyLevel: desiredEarly,
+          width: desiredWidth,
+        });
+        this.lastMasterReverbSig = sig;
+      }
+      this.masterReverbPreDelay.delayTime.setTargetAtTime(
+        Math.max(0, Math.min(0.18, (mRev.preDelay ?? 14) / 1000)),
+        t,
+        0.03
+      );
+      this.masterReverbLowCut.frequency.setTargetAtTime(
+        Math.max(20, Math.min(600, mRev.lowCut ?? 200)),
+        t,
+        0.03
+      );
+      this.masterReverbDamp.frequency.setTargetAtTime(
+        Math.max(1200, Math.min(18000, mRev.damping ?? 7200)),
+        t,
+        0.03
+      );
       this.masterReverbWet.gain.setTargetAtTime(
-        project.master.reverb.enabled ? project.master.reverb.mix : 0,
+        mRev.enabled ? mRev.mix : 0,
         t,
         0.03
       );
@@ -834,29 +944,175 @@ class DawAudioEngine {
     }
   }
 
+  // Audio hardware device enumeration & routing
+  public supportsOutputSelection(): boolean {
+    const ctx = this.ctx;
+    if (ctx && typeof (ctx as AudioContext & { setSinkId?: unknown }).setSinkId === 'function') {
+      return true;
+    }
+    return typeof AudioContext !== 'undefined' && 'setSinkId' in AudioContext.prototype;
+  }
+
+  public async listAudioDevices(requestPermission = false): Promise<AudioHardwareInfo> {
+    if (requestPermission && typeof navigator.mediaDevices?.getUserMedia === 'function') {
+      await this.ensureMicAccess();
+    }
+    let inputs: AudioDeviceInfo[] = [];
+    let outputs: AudioDeviceInfo[] = [];
+    let hasLabels = false;
+    let maxInputChannels = this.detectedInputChannels || 2;
+    let maxOutputChannels = 2;
+
+    if (this.ctx?.destination) {
+      maxOutputChannels = Math.max(2, this.ctx.destination.maxChannelCount || 2);
+    }
+
+    if (this.micStream) {
+      const track = this.micStream.getAudioTracks()[0];
+      const settings = track?.getSettings?.();
+      const caps = (track as MediaStreamTrack & { getCapabilities?: () => { channelCount?: { max?: number } } })?.getCapabilities?.();
+      if (caps?.channelCount?.max && caps.channelCount.max > 0) {
+        maxInputChannels = caps.channelCount.max;
+      } else if (settings?.channelCount && settings.channelCount > 0) {
+        maxInputChannels = Math.max(maxInputChannels, settings.channelCount);
+      }
+      this.detectedInputChannels = maxInputChannels;
+    }
+
+    if (navigator.mediaDevices?.enumerateDevices) {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const rawInputs = devices.filter((d) => d.kind === 'audioinput');
+        const rawOutputs = devices.filter((d) => d.kind === 'audiooutput');
+        hasLabels = devices.some((d) => d.label && d.label.trim().length > 0);
+
+        inputs = rawInputs.map((d, i) => ({
+          deviceId: d.deviceId || `input-${i}`,
+          label: d.label || (i === 0 ? 'System Default Input' : `Audio Input ${i + 1}`),
+          kind: 'audioinput',
+          channels: d.deviceId === this.selectedInputDeviceId ? maxInputChannels : 2,
+        }));
+        outputs = rawOutputs.map((d, i) => ({
+          deviceId: d.deviceId || `output-${i}`,
+          label: d.label || (i === 0 ? 'System Default Output' : `Audio Output ${i + 1}`),
+          kind: 'audiooutput',
+          channels: d.deviceId === this.selectedOutputDeviceId ? maxOutputChannels : 2,
+        }));
+      } catch {
+        // Ignore enumerateDevices permission errors
+      }
+    }
+
+    return {
+      inputs,
+      outputs,
+      maxInputChannels,
+      maxOutputChannels,
+      supportsSinkId: this.supportsOutputSelection(),
+      hasLabels,
+      activeInputDeviceId: this.selectedInputDeviceId,
+      activeOutputDeviceId: this.selectedOutputDeviceId,
+      activeInputBus: this.selectedInputBus,
+      activeOutputBus: this.selectedOutputBus,
+    };
+  }
+
+  public setAudioPreferences(opts: {
+    inputDeviceId?: string;
+    outputDeviceId?: string;
+    inputBus?: string;
+    outputBus?: string;
+  }): void {
+    const prevInput = this.selectedInputDeviceId;
+    const prevOutput = this.selectedOutputDeviceId;
+    if (opts.inputDeviceId !== undefined) this.selectedInputDeviceId = opts.inputDeviceId || 'default';
+    if (opts.outputDeviceId !== undefined) this.selectedOutputDeviceId = opts.outputDeviceId || 'default';
+    if (opts.inputBus !== undefined) this.selectedInputBus = opts.inputBus || 'in-1';
+    if (opts.outputBus !== undefined) this.selectedOutputBus = opts.outputBus || 'out-1-2';
+
+    if (prevInput !== this.selectedInputDeviceId && this.micStream) {
+      this.releaseMicStream();
+      void this.ensureMicAccess();
+    }
+    if (prevOutput !== this.selectedOutputDeviceId && this.ctx) {
+      void this.applyOutputDevice(this.selectedOutputDeviceId);
+    }
+    if (this.ctx?.destination && opts.outputBus) {
+      const targetCh = opts.outputBus.startsWith('mono') ? 1 : 2;
+      try {
+        const clamped = Math.min(this.ctx.destination.maxChannelCount || 2, Math.max(1, targetCh));
+        this.ctx.destination.channelCount = clamped;
+      } catch {
+        // ignore if hardware rejects channel count change
+      }
+    }
+  }
+
+  public async applyOutputDevice(deviceId: string): Promise<{ ok: boolean; reason?: string }> {
+    this.selectedOutputDeviceId = deviceId || 'default';
+    if (!this.ctx) return { ok: true };
+    const sinkCtx = this.ctx as AudioContext & { setSinkId?: (id: string) => Promise<void> };
+    if (typeof sinkCtx.setSinkId !== 'function') {
+      return { ok: false, reason: 'This browser does not support switching audio output devices.' };
+    }
+    try {
+      await sinkCtx.setSinkId(this.selectedOutputDeviceId === 'default' ? '' : this.selectedOutputDeviceId);
+      return { ok: true };
+    } catch {
+      return { ok: false, reason: 'Could not switch to that output device.' };
+    }
+  }
+
+  private releaseMicStream(): void {
+    if (this.micStream) {
+      try {
+        this.micStream.getTracks().forEach((t) => t.stop());
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      this.micSource?.disconnect();
+    } catch {
+      // ignore
+    }
+    this.micSource = null;
+    this.micStream = null;
+  }
+
   // Microphone input + multi-track recording
   public async ensureMicAccess(): Promise<boolean> {
     if (this.micStream) {
       const hasLiveTrack = this.micStream.getAudioTracks().some((t) => t.readyState === 'live');
       if (hasLiveTrack) return true;
-      try {
-        this.micSource?.disconnect();
-      } catch {
-        // ignore
-      }
-      this.micSource = null;
-      this.micStream = null;
+      this.releaseMicStream();
     }
     if (!navigator.mediaDevices?.getUserMedia) return false;
     try {
       const ctx = this.ensureContext();
-      this.micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        },
-      });
+      const baseAudio: MediaTrackConstraints = {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      };
+      const constraints: MediaTrackConstraints =
+        this.selectedInputDeviceId && this.selectedInputDeviceId !== 'default'
+          ? { ...baseAudio, deviceId: { exact: this.selectedInputDeviceId } }
+          : baseAudio;
+
+      try {
+        this.micStream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+      } catch {
+        // Fallback to system default input if previously saved device is unplugged
+        this.micStream = await navigator.mediaDevices.getUserMedia({ audio: baseAudio });
+      }
+
+      const track = this.micStream.getAudioTracks()[0];
+      const settings = track?.getSettings?.();
+      if (settings?.channelCount && settings.channelCount > 0) {
+        this.detectedInputChannels = settings.channelCount;
+      }
+
       this.micSource = ctx.createMediaStreamSource(this.micStream);
       this.micAnalyser = ctx.createAnalyser();
       this.micAnalyser.fftSize = 1024;
@@ -1172,6 +1428,45 @@ class DawAudioEngine {
     };
   }
 
+  public getSpectrumData(
+    target: 'track' | 'master',
+    trackId: string | null,
+    outBuf: Uint8Array<ArrayBuffer>
+  ): { active: boolean; sampleRate: number } {
+    const sr = this.ctx?.sampleRate ?? 48000;
+    const analyser =
+      target === 'master'
+        ? this.masterEqAnalyser
+        : trackId
+        ? this.channels.get(trackId)?.spectrumAnalyser ?? null
+        : null;
+    if (!analyser) return { active: false, sampleRate: sr };
+    analyser.getByteFrequencyData(outBuf);
+    return { active: true, sampleRate: sr };
+  }
+
+  public getCompressorReduction(target: 'track' | 'master', trackId: string | null): number {
+    if (target === 'master') {
+      return this.masterLimiter ? this.masterLimiter.reduction : 0;
+    }
+    if (!trackId) return 0;
+    const ch = this.channels.get(trackId);
+    return ch ? ch.comp.reduction : 0;
+  }
+
+  public getReverbWetLevel(target: 'track' | 'master', trackId: string | null): number {
+    if (target === 'master') {
+      if (!this.masterReverbWetAnalyser) return 0;
+      const m = this.measurePeakRms(this.masterReverbWetAnalyser, this.masterReverbMeterBuf, 1.8);
+      return Math.min(1, m.rms * 1.4 + m.peak * 0.4);
+    }
+    if (!trackId) return 0;
+    const ch = this.channels.get(trackId);
+    if (!ch?.reverbWetAnalyser) return 0;
+    const m = this.measurePeakRms(ch.reverbWetAnalyser, ch.reverbMeterBuf, 1.8);
+    return Math.min(1, m.rms * 1.4 + m.peak * 0.4);
+  }
+
   // Real offline mixdown export to stereo WAV
   public async exportProjectToWav(
     project: ProjectData,
@@ -1184,21 +1479,38 @@ class DawAudioEngine {
     const totalSec = beatsToSeconds(durationBeats, project.bpm) + tailSec;
     const offline = new OfflineAudioContext(2, Math.ceil(totalSec * sampleRate), sampleRate);
 
+    const mEqOff = project.master.eq;
     const masterEqLow = offline.createBiquadFilter();
-    masterEqLow.type = 'lowshelf';
-    masterEqLow.frequency.value = 110;
-    masterEqLow.gain.value = project.master.eq.enabled ? project.master.eq.low : 0;
+    masterEqLow.type = mEqOff.enabled ? (mEqOff.lowType ?? 'lowshelf') : 'lowshelf';
+    masterEqLow.frequency.value = Math.max(30, Math.min(450, mEqOff.lowFreq ?? 110));
+    masterEqLow.Q.value = masterEqLow.type === 'highpass' ? 0.707 : 0.7;
+    masterEqLow.gain.value = mEqOff.enabled && masterEqLow.type === 'lowshelf' ? mEqOff.low : 0;
 
     const masterEqMid = offline.createBiquadFilter();
     masterEqMid.type = 'peaking';
-    masterEqMid.frequency.value = 1000;
-    masterEqMid.Q.value = 0.85;
-    masterEqMid.gain.value = project.master.eq.enabled ? project.master.eq.mid : 0;
+    masterEqMid.frequency.value = Math.max(180, Math.min(7500, mEqOff.midFreq ?? 1000));
+    masterEqMid.Q.value = Math.max(0.3, Math.min(8, mEqOff.midQ ?? 0.85));
+    masterEqMid.gain.value = mEqOff.enabled ? mEqOff.mid : 0;
 
     const masterEqHigh = offline.createBiquadFilter();
-    masterEqHigh.type = 'highshelf';
-    masterEqHigh.frequency.value = 6500;
-    masterEqHigh.gain.value = project.master.eq.enabled ? project.master.eq.high : 0;
+    masterEqHigh.type = mEqOff.enabled ? (mEqOff.highType ?? 'highshelf') : 'highshelf';
+    masterEqHigh.frequency.value = Math.max(1800, Math.min(16000, mEqOff.highFreq ?? 6500));
+    masterEqHigh.Q.value = masterEqHigh.type === 'lowpass' ? 0.707 : 0.7;
+    masterEqHigh.gain.value = mEqOff.enabled && masterEqHigh.type === 'highshelf' ? mEqOff.high : 0;
+
+    const offlineExtras = createExtraEqPool(offline);
+    const extraCfg = mEqOff.extraBands ?? [];
+    for (let i = 0; i < offlineExtras.length; i++) {
+      const node = offlineExtras[i];
+      const band = extraCfg[i];
+      if (mEqOff.enabled && band && band.enabled) {
+        node.type = band.type;
+        node.frequency.value = Math.max(25, Math.min(18000, band.freq));
+        node.Q.value = Math.max(0.3, Math.min(10, band.q));
+        const usesGain = band.type === 'peaking' || band.type === 'lowshelf' || band.type === 'highshelf';
+        node.gain.value = usesGain ? Math.max(-12, Math.min(12, band.gain)) : 0;
+      }
+    }
 
     const masterLim = offline.createDynamicsCompressor();
     masterLim.threshold.value = project.master.compressor.enabled
@@ -1211,14 +1523,35 @@ class DawAudioEngine {
 
     masterEqLow.connect(masterEqMid);
     masterEqMid.connect(masterEqHigh);
-    masterEqHigh.connect(masterLim);
+    let lastOfflineEq: AudioNode = masterEqHigh;
+    for (const extra of offlineExtras) {
+      lastOfflineEq.connect(extra);
+      lastOfflineEq = extra;
+    }
+    lastOfflineEq.connect(masterLim);
     if (project.master.reverb.enabled && project.master.reverb.mix > 0.01) {
+      const mRevCfg = project.master.reverb;
+      const mPre = offline.createDelay(0.25);
+      mPre.delayTime.value = Math.max(0, Math.min(0.18, (mRevCfg.preDelay ?? 14) / 1000));
       const mRev = offline.createConvolver();
-      mRev.buffer = createImpulseResponse(offline, project.master.reverb.decay || 1.6);
+      mRev.buffer = createImpulseResponse(offline, Math.max(0.3, Math.min(6.0, mRevCfg.decay || 1.6)), 2.6, {
+        size: mRevCfg.size ?? 0.5,
+        earlyLevel: mRevCfg.earlyLevel ?? 0.35,
+        width: mRevCfg.width ?? 0.9,
+      });
+      const mLowCut = offline.createBiquadFilter();
+      mLowCut.type = 'highpass';
+      mLowCut.frequency.value = Math.max(20, Math.min(600, mRevCfg.lowCut ?? 200));
+      const mDamp = offline.createBiquadFilter();
+      mDamp.type = 'lowpass';
+      mDamp.frequency.value = Math.max(1200, Math.min(18000, mRevCfg.damping ?? 7200));
       const mRevWet = offline.createGain();
-      mRevWet.gain.value = project.master.reverb.mix;
-      masterEqHigh.connect(mRev);
-      mRev.connect(mRevWet);
+      mRevWet.gain.value = mRevCfg.mix;
+      lastOfflineEq.connect(mPre);
+      mPre.connect(mRev);
+      mRev.connect(mLowCut);
+      mLowCut.connect(mDamp);
+      mDamp.connect(mRevWet);
       mRevWet.connect(masterLim);
     }
     masterLim.connect(masterGain);

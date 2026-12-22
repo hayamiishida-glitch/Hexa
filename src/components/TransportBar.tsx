@@ -6,8 +6,6 @@ import {
   SkipBack,
   Repeat,
   Upload,
-  Undo2,
-  Redo2,
   SlidersHorizontal,
   Download,
   FolderOpen,
@@ -55,8 +53,10 @@ interface TransportBarProps {
   isPlaying: boolean;
   isRecording: boolean;
   playheadBeat: number;
-  canUndo: boolean;
-  canRedo: boolean;
+  isMaximized?: boolean;
+  onWindowClose?: () => void;
+  onWindowMinimize?: () => void;
+  onWindowMaximize?: () => void;
   onTogglePlay: () => void;
   onStop: () => void;
   onToggleRecord: () => void;
@@ -67,8 +67,6 @@ interface TransportBarProps {
   onKeyChange?: (root: number, scale: ScaleId) => void;
   onAddKeyChangeAtPlayhead?: (root: number, scale: ScaleId) => void;
   onProjectNameChange: (name: string) => void;
-  onUndo: () => void;
-  onRedo: () => void;
   onToggleBottomDock: () => void;
   onToggleBrowser: () => void;
   onOpenCustomize: () => void;
@@ -83,8 +81,10 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   isPlaying,
   isRecording,
   playheadBeat,
-  canUndo,
-  canRedo,
+  isMaximized = false,
+  onWindowClose,
+  onWindowMinimize,
+  onWindowMaximize,
   onTogglePlay,
   onStop,
   onToggleRecord,
@@ -95,8 +95,6 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onKeyChange,
   onAddKeyChangeAtPlayhead,
   onProjectNameChange,
-  onUndo,
-  onRedo,
   onToggleBottomDock,
   onToggleBrowser,
   onOpenCustomize,
@@ -140,8 +138,110 @@ export const TransportBar: React.FC<TransportBarProps> = ({
         borderColor: 'var(--border-subtle)',
       }}
     >
-      {/* Left Zone: Hexa Brand Logo Menu + Project Name */}
+      {/* Left Zone: macOS Window Controls + Hexa Brand Logo Menu + Project Name */}
       <div className="flex items-center gap-3 min-w-0 shrink-0">
+        {/* macOS Traffic-Light Window Controls (Close / Minimize / Maximize) */}
+        <div
+          className="group/win flex items-center gap-2 pl-0.5 pr-1 shrink-0"
+          role="group"
+          aria-label="Window controls"
+        >
+          <button
+            type="button"
+            onClick={onWindowClose}
+            aria-label="Close window"
+            title="Close"
+            className="w-3 h-3 rounded-full flex items-center justify-center cursor-pointer transition-all active:brightness-90 focus:outline-none"
+            style={{
+              backgroundColor: '#ff5f57',
+              boxShadow: 'inset 0 0 0 0.5px rgba(0, 0, 0, 0.24)',
+            }}
+          >
+            <svg
+              width="6"
+              height="6"
+              viewBox="0 0 8 8"
+              className="opacity-0 group-hover/win:opacity-100 transition-opacity duration-100"
+              aria-hidden="true"
+            >
+              <path
+                d="M1.4 1.4L6.6 6.6M6.6 1.4L1.4 6.6"
+                stroke="#4d0000"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            onClick={onWindowMinimize}
+            aria-label="Minimize window"
+            title="Minimize"
+            className="w-3 h-3 rounded-full flex items-center justify-center cursor-pointer transition-all active:brightness-90 focus:outline-none"
+            style={{
+              backgroundColor: '#febc2e',
+              boxShadow: 'inset 0 0 0 0.5px rgba(0, 0, 0, 0.24)',
+            }}
+          >
+            <svg
+              width="6"
+              height="6"
+              viewBox="0 0 8 8"
+              className="opacity-0 group-hover/win:opacity-100 transition-opacity duration-100"
+              aria-hidden="true"
+            >
+              <path
+                d="M1.2 4H6.8"
+                stroke="#7a4e00"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            onClick={onWindowMaximize}
+            aria-label={isMaximized ? 'Exit fullscreen' : 'Maximize window'}
+            title={isMaximized ? 'Restore' : 'Maximize'}
+            className="w-3 h-3 rounded-full flex items-center justify-center cursor-pointer transition-all active:brightness-90 focus:outline-none"
+            style={{
+              backgroundColor: '#28c840',
+              boxShadow: 'inset 0 0 0 0.5px rgba(0, 0, 0, 0.24)',
+            }}
+          >
+            <svg
+              width="6"
+              height="6"
+              viewBox="0 0 8 8"
+              className="opacity-0 group-hover/win:opacity-100 transition-opacity duration-100"
+              aria-hidden="true"
+            >
+              {isMaximized ? (
+                <path
+                  d="M1.4 3.4H3.4V1.4M6.6 4.6H4.6V6.6"
+                  fill="none"
+                  stroke="#004a0b"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              ) : (
+                <path
+                  d="M1.5 2.5L5.5 6.5M5.5 2.5H6.5V6.5H2.5V5.5"
+                  fill="#004a0b"
+                  stroke="none"
+                />
+              )}
+            </svg>
+          </button>
+        </div>
+
+        <span
+          aria-hidden="true"
+          className="h-4 w-px shrink-0"
+          style={{ backgroundColor: 'var(--border-strong)' }}
+        />
+
         <div className="relative shrink-0">
           <button
             onClick={() => setShowHexaMenu((v) => !v)}
@@ -277,7 +377,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   <SlidersHorizontal size={13} />
-                  <span>Customize Interface…</span>
+                  <span>Preferences…</span>
                 </button>
               </div>
             </>
@@ -324,28 +424,6 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           </button>
         )}
 
-        <div className="hidden xl:flex items-center gap-0.5 ml-1">
-          <button
-            onClick={onUndo}
-            disabled={!canUndo}
-            className="p-1.5 rounded hover:bg-[var(--bg-hover)] disabled:opacity-30 transition-colors cursor-pointer disabled:cursor-default"
-            title="Undo (Ctrl/Cmd + Z)"
-            aria-label="Undo"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            <Undo2 size={14} />
-          </button>
-          <button
-            onClick={onRedo}
-            disabled={!canRedo}
-            className="p-1.5 rounded hover:bg-[var(--bg-hover)] disabled:opacity-30 transition-colors cursor-pointer disabled:cursor-default"
-            title="Redo (Ctrl/Cmd + Shift + Z)"
-            aria-label="Redo"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            <Redo2 size={14} />
-          </button>
-        </div>
       </div>
 
       {/* Center Zone: Primary Transport + Clock + BPM */}
@@ -606,9 +684,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
         </div>
       </div>
 
-      {/* Right Zone: Layout + Actions */}
-      <div className="flex items-center gap-2 shrink-0">
-
+      {/* Right Zone: Layout toggles */}
+      <div className="flex items-center gap-1.5 shrink-0">
         <button
           onClick={onToggleBrowser}
           className="p-1.5 rounded border transition-colors cursor-pointer"
@@ -634,15 +711,6 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           }}
         >
           <PanelBottom size={15} />
-        </button>
-        <button
-          onClick={onOpenCustomize}
-          className="p-1.5 rounded hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-          title="Customize theme & layout"
-          aria-label="Customize interface"
-          style={{ color: 'var(--text-secondary)' }}
-        >
-          <SlidersHorizontal size={15} />
         </button>
       </div>
     </header>

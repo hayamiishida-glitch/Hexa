@@ -1248,7 +1248,7 @@ impl HexaApp {
                                 .collect();
                             let total_h = 26.0 + row_heights.iter().sum::<f32>();
                             let (canvas_rect, canvas_resp) = ui.allocate_exact_size(Vec2::new(timeline_w, total_h), Sense::click_and_drag());
-                            let painter = ui.painter();
+                            let painter = ui.painter().clone();
 
                             // Ruler background
                             let ruler_rect = Rect::from_min_size(canvas_rect.min, Vec2::new(timeline_w, 26.0));
@@ -1717,12 +1717,19 @@ impl HexaApp {
                                     ui.label(RichText::new("SNAP").size(9.5).color(pal.text_muted));
                                     egui::ComboBox::from_id_salt("snap_cb")
                                         .width(58.0)
-                                        .selected_text(match self.prefs.snap_beats {
-                                            0.0 => "Off",
-                                            1.0 => "1/4",
-                                            0.5 => "1/8",
-                                            0.25 => "1/16",
-                                            _ => "1 Bar",
+                                        .selected_text({
+                                            let sb = self.prefs.snap_beats;
+                                            if sb <= 0.001 {
+                                                "Off"
+                                            } else if (sb - 1.0).abs() < 0.01 {
+                                                "1/4"
+                                            } else if (sb - 0.5).abs() < 0.01 {
+                                                "1/8"
+                                            } else if (sb - 0.25).abs() < 0.01 {
+                                                "1/16"
+                                            } else {
+                                                "1 Bar"
+                                            }
                                         })
                                         .show_ui(ui, |ui| {
                                             ui.selectable_value(&mut self.prefs.snap_beats, 0.0, "Off");
@@ -2619,14 +2626,18 @@ impl eframe::App for HexaApp {
                         };
                         match self.selected_track_id {
                             Some(tid) => {
+                                let mut imported_ok = false;
                                 if let Some(tr) = self.project.tracks.iter_mut().find(|t| t.id == tid) {
                                     if tr.track_type == TrackType::Audio {
                                         tr.clips.push(new_clip);
-                                        self.selected_clip_id = Some(cid);
-                                        self.toast(ctx, format!("Imported {clip_name}"));
-                                    } else {
-                                        self.toast(ctx, "Audio files can only be dropped on an Audio track.");
+                                        imported_ok = true;
                                     }
+                                }
+                                if imported_ok {
+                                    self.selected_clip_id = Some(cid);
+                                    self.toast(ctx, format!("Imported {clip_name}"));
+                                } else {
+                                    self.toast(ctx, "Audio files can only be dropped on an Audio track.");
                                 }
                             }
                             None => {
@@ -2681,15 +2692,19 @@ impl eframe::App for HexaApp {
                         };
                         match self.selected_track_id {
                             Some(tid) => {
+                                let mut imported_ok = false;
                                 if let Some(tr) = self.project.tracks.iter_mut().find(|t| t.id == tid) {
                                     if tr.track_type == TrackType::Midi {
                                         tr.clips.push(new_clip);
-                                        self.selected_clip_id = Some(cid);
-                                        self.dock_tab = DockTab::Editor;
-                                        self.toast(ctx, format!("Imported MIDI \"{}\" ({note_count} notes)", parsed.name));
-                                    } else {
-                                        self.toast(ctx, "MIDI files can only be dropped on a selected MIDI track.");
+                                        imported_ok = true;
                                     }
+                                }
+                                if imported_ok {
+                                    self.selected_clip_id = Some(cid);
+                                    self.dock_tab = DockTab::Editor;
+                                    self.toast(ctx, format!("Imported MIDI \"{}\" ({note_count} notes)", parsed.name));
+                                } else {
+                                    self.toast(ctx, "MIDI files can only be dropped on a selected MIDI track.");
                                 }
                             }
                             None => {

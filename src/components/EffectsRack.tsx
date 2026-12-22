@@ -1,7 +1,20 @@
-import React from 'react';
-import { Power, RotateCcw } from 'lucide-react';
-import { MasterEffects, Track, TrackEffects } from '../types/daw';
-import { createDefaultEffects } from '../data/presets';
+import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Check, Minimize2, Plus, Power, RotateCcw, Sliders, Trash2, X } from 'lucide-react';
+import {
+  EQEffect,
+  EQExtraBand,
+  EQExtraBandType,
+  EffectSlotId,
+  MAX_EXTRA_EQ_BANDS,
+  MasterEffectSlotId,
+  MasterEffects,
+  ReverbEffect,
+  Track,
+  TrackEffects,
+} from '../types/daw';
+import { createDefaultEffects, createDefaultMasterEffects } from '../data/presets';
+import { audioEngine } from '../audio/engine';
 import { Knob } from './Knob';
 
 interface EffectsRackProps {
@@ -13,21 +26,1908 @@ interface EffectsRackProps {
   onUpdateMasterEffects: (patch: Partial<MasterEffects>) => void;
 }
 
-function buildEqCurvePath(low: number, mid: number, high: number, width = 156, height = 44): string {
-  const pts: string[] = [];
-  const samples = 24;
-  for (let i = 0; i <= samples; i++) {
-    const t = i / samples; // 0..1 log frequency
-    const lowContrib = low * Math.pow(Math.max(0, 1 - t * 2.1), 1.8);
-    const midContrib = mid * Math.exp(-Math.pow((t - 0.52) / 0.22, 2));
-    const highContrib = high * Math.pow(Math.max(0, (t - 0.52) / 0.48), 1.8);
-    const totalDb = Math.max(-14, Math.min(14, lowContrib + midContrib + highContrib));
-    const x = t * width;
-    const y = height / 2 - (totalDb / 14) * (height / 2 - 4);
-    pts.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`);
-  }
-  return pts.join(' ');
+type BuiltinBandId = 'low' | 'mid' | 'high';
+type EqBandId = string;
+
+const TRACK_FX_MENU: { id: EffectSlotId; label: string; desc: string; color: string }[] = [
+  { id: 'eq', label: 'Parametric EQ', desc: 'Up to 8 bands + live spectrum', color: '#32a8c2' },
+  { id: 'drive', label: 'Warm Drive', desc: 'Soft tape saturation', color: '#e09f3e' },
+  { id: 'compressor', label: 'Compressor', desc: 'Dynamics + live GR meter', color: '#34b37e' },
+  { id: 'delay', label: 'Echo Delay', desc: 'Filtered feedback taps', color: '#5b8af0' },
+  { id: 'reverb', label: 'Room Reverb', desc: 'Detailed algorithmic space', color: '#8b7be8' },
+];
+
+const MASTER_FX_MENU: { id: MasterEffectSlotId; label: string; desc: string; color: string }[] = [
+  { id: 'eq', label: 'Master EQ', desc: 'Up to 8 bands + live spectrum', color: '#32a8c2' },
+  { id: 'compressor', label: 'Limiter / Glue', desc: 'Bus dynamics + live GR meter', color: '#34b37e' },
+  { id: 'reverb', label: 'Bus Reverb', desc: 'Detailed stereo room glue', color: '#8b7be8' },
+];
+
+const EXTRA_BAND_COLORS = ['#34b37e', '#e06a5a', '#5b8af0', '#d475a2', '#a3be5b'];
+const SMART_FREQ_SPOTS = [250, 2400, 520, 4200, 720, 11500, 180, 1600];
+
+const EXTRA_TYPE_LABELS: { value: EQExtraBandType; label: string }[] = [
+  { value: 'peaking', label: 'Peak Bell' },
+  { value: 'lowshelf', label: 'Low Shelf' },
+  { value: 'highshelf', label: 'High Shelf' },
+  { value: 'highpass', label: 'HPF Cut' },
+  { value: 'lowpass', label: 'LPF Cut' },
+];
+
+const EQ_PRESETS: { name: string; patch: Partial<EQEffect> }[] = [
+  {
+    name: 'Flat',
+    patch: { low: 0, mid: 0, high: 0, lowFreq: 120, lowType: 'lowshelf', midFreq: 1000, midQ: 0.9, highFreq: 6000, highType: 'highshelf', outputGain: 0, presetName: 'Flat', extraBands: [] },
+  },
+  {
+    name: 'Warm Bass',
+    patch: { low: 4.5, mid: -1.5, high: -2.0, lowFreq: 95, lowType: 'lowshelf', midFreq: 420, midQ: 1.1, highFreq: 5500, highType: 'highshelf', presetName: 'Warm Bass', extraBands: [] },
+  },
+  {
+    name: 'Vocal Air',
+    patch: { low: 0, mid: 2.0, high: 4.0, lowFreq: 85, lowType: 'highpass', midFreq: 2600, midQ: 1.2, highFreq: 8500, highType: 'highshelf', presetName: 'Vocal Air', extraBands: [] },
+  },
+  {
+    name: 'Sub Cut',
+    patch: { low: 0, mid: 0, high: 0, lowFreq: 110, lowType: 'highpass', midFreq: 1000, midQ: 0.9, highFreq: 6500, highType: 'highshelf', presetName: 'Sub Cut', extraBands: [] },
+  },
+  {
+    name: 'Bright',
+    patch: { low: -1.0, mid: 1.0, high: 4.5, lowFreq: 120, lowType: 'lowshelf', midFreq: 3200, midQ: 0.8, highFreq: 7000, highType: 'highshelf', presetName: 'Bright', extraBands: [] },
+  },
+  {
+    name: 'Lo-Fi Radio',
+    patch: { low: 0, mid: 3.5, high: 0, lowFreq: 320, lowType: 'highpass', midFreq: 1450, midQ: 1.6, highFreq: 3200, highType: 'lowpass', presetName: 'Lo-Fi Radio', extraBands: [] },
+  },
+];
+
+const REVERB_PRESETS: { name: string; patch: Partial<ReverbEffect> }[] = [
+  { name: 'Room', patch: { presetName: 'Room', decay: 1.2, preDelay: 12, size: 0.42, damping: 6800, lowCut: 160, earlyLevel: 0.62, width: 0.78, mix: 0.2 } },
+  { name: 'Plate', patch: { presetName: 'Plate', decay: 2.2, preDelay: 22, size: 0.58, damping: 9200, lowCut: 220, earlyLevel: 0.48, width: 0.96, mix: 0.26 } },
+  { name: 'Chamber', patch: { presetName: 'Chamber', decay: 2.6, preDelay: 28, size: 0.68, damping: 5400, lowCut: 140, earlyLevel: 0.55, width: 0.88, mix: 0.28 } },
+  { name: 'Hall', patch: { presetName: 'Hall', decay: 3.8, preDelay: 38, size: 0.85, damping: 4600, lowCut: 120, earlyLevel: 0.35, width: 0.95, mix: 0.32 } },
+  { name: 'Cathedral', patch: { presetName: 'Cathedral', decay: 5.4, preDelay: 55, size: 0.98, damping: 3800, lowCut: 180, earlyLevel: 0.28, width: 1.0, mix: 0.38 } },
+];
+
+const EQ_MIN_FREQ = 20;
+const EQ_MAX_FREQ = 20000;
+const EQ_MIN_DB = -12;
+const EQ_MAX_DB = 12;
+
+function freqToNorm(freq: number): number {
+  const f = Math.max(EQ_MIN_FREQ, Math.min(EQ_MAX_FREQ, freq));
+  return (Math.log10(f) - Math.log10(EQ_MIN_FREQ)) / (Math.log10(EQ_MAX_FREQ) - Math.log10(EQ_MIN_FREQ));
 }
+
+function normToFreq(norm: number): number {
+  const t = Math.max(0, Math.min(1, norm));
+  const minLog = Math.log10(EQ_MIN_FREQ);
+  const maxLog = Math.log10(EQ_MAX_FREQ);
+  return Math.round(Math.pow(10, minLog + t * (maxLog - minLog)));
+}
+
+function formatHz(freq: number): string {
+  if (freq >= 1000) return `${(freq / 1000).toFixed(freq >= 10000 ? 1 : 2).replace(/\.?0+$/, '')}k`;
+  return `${Math.round(freq)}`;
+}
+
+// Accurate RBJ biquad magnitude response (in dB) at frequency f for sampleRate 48kHz
+function biquadDbAt(
+  type: 'lowshelf' | 'highshelf' | 'peaking' | 'highpass' | 'lowpass',
+  f: number,
+  f0: number,
+  dbGain: number,
+  q: number,
+  sr = 48000
+): number {
+  const w0 = (2 * Math.PI * f0) / sr;
+  const cosw0 = Math.cos(w0);
+  const sinw0 = Math.sin(w0);
+  const A = Math.pow(10, dbGain / 40);
+  const alpha = sinw0 / (2 * Math.max(0.2, q));
+
+  let b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
+
+  if (type === 'peaking') {
+    b0 = 1 + alpha * A;
+    b1 = -2 * cosw0;
+    b2 = 1 - alpha * A;
+    a0 = 1 + alpha / A;
+    a1 = -2 * cosw0;
+    a2 = 1 - alpha / A;
+  } else if (type === 'lowshelf') {
+    const s = 2 * Math.sqrt(A) * (sinw0 / 2) * Math.SQRT2;
+    b0 = A * ((A + 1) - (A - 1) * cosw0 + s);
+    b1 = 2 * A * ((A - 1) - (A + 1) * cosw0);
+    b2 = A * ((A + 1) - (A - 1) * cosw0 - s);
+    a0 = (A + 1) + (A - 1) * cosw0 + s;
+    a1 = -2 * ((A - 1) + (A + 1) * cosw0);
+    a2 = (A + 1) + (A - 1) * cosw0 - s;
+  } else if (type === 'highshelf') {
+    const s = 2 * Math.sqrt(A) * (sinw0 / 2) * Math.SQRT2;
+    b0 = A * ((A + 1) + (A - 1) * cosw0 + s);
+    b1 = -2 * A * ((A - 1) + (A + 1) * cosw0);
+    b2 = A * ((A + 1) + (A - 1) * cosw0 - s);
+    a0 = (A + 1) - (A - 1) * cosw0 + s;
+    a1 = 2 * ((A - 1) - (A + 1) * cosw0);
+    a2 = (A + 1) - (A - 1) * cosw0 - s;
+  } else if (type === 'highpass') {
+    b0 = (1 + cosw0) / 2;
+    b1 = -(1 + cosw0);
+    b2 = (1 + cosw0) / 2;
+    a0 = 1 + alpha;
+    a1 = -2 * cosw0;
+    a2 = 1 - alpha;
+  } else if (type === 'lowpass') {
+    b0 = (1 - cosw0) / 2;
+    b1 = 1 - cosw0;
+    b2 = (1 - cosw0) / 2;
+    a0 = 1 + alpha;
+    a1 = -2 * cosw0;
+    a2 = 1 - alpha;
+  }
+
+  const w = (2 * Math.PI * f) / sr;
+  const cw = Math.cos(w);
+  const sw = Math.sin(w);
+  const c2w = Math.cos(2 * w);
+  const s2w = Math.sin(2 * w);
+
+  const numRe = b0 + b1 * cw + b2 * c2w;
+  const numIm = -b1 * sw - b2 * s2w;
+  const denRe = a0 + a1 * cw + a2 * c2w;
+  const denIm = -a1 * sw - a2 * s2w;
+
+  const mag2 = (numRe * numRe + numIm * numIm) / Math.max(1e-12, denRe * denRe + denIm * denIm);
+  return 10 * Math.log10(Math.max(1e-8, mag2));
+}
+
+function pickSmartFrequency(existingFreqs: number[]): number {
+  let best = SMART_FREQ_SPOTS[0];
+  let bestDist = -1;
+  for (const candidate of SMART_FREQ_SPOTS) {
+    const cNorm = freqToNorm(candidate);
+    let minD = Infinity;
+    for (const f of existingFreqs) {
+      minD = Math.min(minD, Math.abs(cNorm - freqToNorm(f)));
+    }
+    if (minD > bestDist) {
+      bestDist = minD;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function buildEqPaths(
+  eq: EQEffect,
+  activeBandId: EqBandId,
+  width: number,
+  height: number,
+  samples = 96,
+  padY = 6
+) {
+  const lowFreq = eq.lowFreq ?? 120;
+  const lowType = eq.lowType ?? 'lowshelf';
+  const midFreq = eq.midFreq ?? 1000;
+  const midQ = eq.midQ ?? 0.9;
+  const highFreq = eq.highFreq ?? 6000;
+  const highType = eq.highType ?? 'highshelf';
+  const extras = eq.extraBands ?? [];
+
+  const dbToY = (db: number) => {
+    const clamped = Math.max(-16, Math.min(16, db));
+    return height / 2 - (clamped / 16) * (height / 2 - padY);
+  };
+
+  const linePts: string[] = [];
+  const activePts: string[] = [];
+  const lowPts: string[] = [];
+  const midPts: string[] = [];
+  const highPts: string[] = [];
+  const extraPtsMap: string[][] = extras.map(() => []);
+
+  const activeExtra = extras.find((b) => b.id === activeBandId) ?? null;
+
+  for (let i = 0; i <= samples; i++) {
+    const t = i / samples;
+    const f = Math.pow(10, Math.log10(EQ_MIN_FREQ) + t * (Math.log10(EQ_MAX_FREQ) - Math.log10(EQ_MIN_FREQ)));
+    const lowDb = biquadDbAt(lowType, f, lowFreq, eq.low, 0.707);
+    const midDb = biquadDbAt('peaking', f, midFreq, eq.mid, midQ);
+    const highDb = biquadDbAt(highType, f, highFreq, eq.high, 0.707);
+
+    const xStr = (t * width).toFixed(1);
+    const prefix = i === 0 ? 'M' : 'L';
+    lowPts.push(`${prefix} ${xStr} ${dbToY(lowDb).toFixed(1)}`);
+    midPts.push(`${prefix} ${xStr} ${dbToY(midDb).toFixed(1)}`);
+    highPts.push(`${prefix} ${xStr} ${dbToY(highDb).toFixed(1)}`);
+
+    let extraSum = 0;
+    let activeBandDb = 0;
+
+    if (activeBandId === 'low') activeBandDb = lowDb;
+    else if (activeBandId === 'mid') activeBandDb = midDb;
+    else if (activeBandId === 'high') activeBandDb = highDb;
+
+    for (let j = 0; j < extras.length; j++) {
+      const eb = extras[j];
+      const ebDb = eb.enabled ? biquadDbAt(eb.type, f, eb.freq, eb.gain, eb.q) : 0;
+      extraPtsMap[j].push(`${prefix} ${xStr} ${dbToY(ebDb).toFixed(1)}`);
+      if (!eb.enabled) continue;
+      extraSum += ebDb;
+      if (activeExtra && eb.id === activeExtra.id) {
+        activeBandDb = ebDb;
+      }
+    }
+
+    const db = lowDb + midDb + highDb + extraSum;
+    linePts.push(`${prefix} ${xStr} ${dbToY(db).toFixed(1)}`);
+    activePts.push(`${prefix} ${xStr} ${dbToY(activeBandDb).toFixed(1)}`);
+  }
+
+  const line = linePts.join(' ');
+  const fill = `${line} L ${width} ${height / 2} L 0 ${height / 2} Z`;
+  const activeLine = activePts.join(' ');
+  const activeFill = `${activeLine} L ${width} ${height / 2} L 0 ${height / 2} Z`;
+
+  const perBandLines: { id: string; d: string; enabled: boolean }[] = [
+    { id: 'low', d: lowPts.join(' '), enabled: true },
+    { id: 'mid', d: midPts.join(' '), enabled: true },
+    { id: 'high', d: highPts.join(' '), enabled: true },
+    ...extras.map((eb, idx) => ({ id: eb.id, d: extraPtsMap[idx].join(' '), enabled: eb.enabled })),
+  ];
+
+  return {
+    line,
+    fill,
+    activeFill,
+    perBandLines,
+    lowPos: { x: freqToNorm(lowFreq) * width, y: dbToY(lowType === 'highpass' ? 0 : eq.low) },
+    midPos: { x: freqToNorm(midFreq) * width, y: dbToY(eq.mid) },
+    highPos: { x: freqToNorm(highFreq) * width, y: dbToY(highType === 'lowpass' ? 0 : eq.high) },
+    extraPositions: extras.map((eb) => {
+      const isCut = eb.type === 'highpass' || eb.type === 'lowpass';
+      return {
+        id: eb.id,
+        x: freqToNorm(eb.freq) * width,
+        y: dbToY(isCut ? 0 : eb.gain),
+      };
+    }),
+  };
+}
+
+// Live logarithmic FFT spectrum analyzer rendered behind the Parametric EQ curve
+const EqSpectrumCanvas: React.FC<{
+  target: 'track' | 'master';
+  trackId: string | null;
+  accentColor: string;
+  expanded?: boolean;
+}> = ({ target, trackId, accentColor, expanded = false }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fftBufRef = useRef<Uint8Array<ArrayBuffer>>(new Uint8Array(new ArrayBuffer(512)));
+  const smoothRef = useRef<Float32Array>(new Float32Array(128));
+
+  useEffect(() => {
+    let rafId = 0;
+    const render = () => {
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const w = canvas.clientWidth || 420;
+        const h = canvas.clientHeight || 96;
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, w, h);
+
+          const { active, sampleRate } = audioEngine.getSpectrumData(target, trackId, fftBufRef.current);
+          const bins = fftBufRef.current;
+          const binCount = bins.length;
+          const cols = expanded ? 128 : 88;
+          const smooth = smoothRef.current;
+          let maxEnergy = 0;
+
+          const minLog = Math.log10(EQ_MIN_FREQ);
+          const maxLog = Math.log10(EQ_MAX_FREQ);
+          const nyquist = sampleRate / 2;
+
+          for (let i = 0; i < cols; i++) {
+            const t = i / (cols - 1);
+            const f = Math.pow(10, minLog + t * (maxLog - minLog));
+            const exactBin = (f / nyquist) * binCount;
+            let raw = 0;
+            if (active) {
+              const b0 = Math.max(0, Math.min(binCount - 1, Math.floor(exactBin)));
+              const b1 = Math.max(0, Math.min(binCount - 1, b0 + 1));
+              const frac = exactBin - Math.floor(exactBin);
+              // Interpolate cleanly across low/mid bins
+              const v = bins[b0] * (1 - frac) + bins[b1] * frac;
+              raw = Math.min(1, (v / 255) * 1.18);
+            }
+            const prev = smooth[i] || 0;
+            smooth[i] = raw > prev ? prev * 0.35 + raw * 0.65 : prev * 0.88;
+            if (smooth[i] > maxEnergy) maxEnergy = smooth[i];
+          }
+
+          if (maxEnergy > 0.008) {
+            const resolvedColor =
+              accentColor.startsWith('var(')
+                ? getComputedStyle(canvas).getPropertyValue('--accent').trim() || '#32a8c2'
+                : accentColor;
+
+            ctx.beginPath();
+            ctx.moveTo(0, h);
+            for (let i = 0; i < cols; i++) {
+              const x = (i / (cols - 1)) * w;
+              const y = h - Math.pow(smooth[i], 0.92) * (h - 6);
+              if (i === 0) ctx.lineTo(x, y);
+              else {
+                const prevX = ((i - 1) / (cols - 1)) * w;
+                const midX = (prevX + x) * 0.5;
+                ctx.quadraticCurveTo(prevX, h - Math.pow(smooth[i - 1], 0.92) * (h - 6), midX, (y + h - Math.pow(smooth[i - 1], 0.92) * (h - 6)) * 0.5);
+              }
+            }
+            ctx.lineTo(w, h - Math.pow(smooth[cols - 1], 0.92) * (h - 6));
+            ctx.lineTo(w, h);
+            ctx.closePath();
+
+            const grad = ctx.createLinearGradient(0, 0, 0, h);
+            grad.addColorStop(0, `${resolvedColor}55`);
+            grad.addColorStop(0.55, `${resolvedColor}22`);
+            grad.addColorStop(1, `${resolvedColor}05`);
+            ctx.fillStyle = grad;
+            ctx.fill();
+
+            ctx.beginPath();
+            for (let i = 0; i < cols; i++) {
+              const x = (i / (cols - 1)) * w;
+              const y = h - Math.pow(smooth[i], 0.92) * (h - 6);
+              if (i === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.strokeStyle = `${resolvedColor}88`;
+            ctx.lineWidth = expanded ? 1.4 : 1.05;
+            ctx.stroke();
+          }
+        }
+      }
+      rafId = requestAnimationFrame(render);
+    };
+    rafId = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(rafId);
+  }, [target, trackId, accentColor, expanded]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="absolute inset-0 w-full h-full pointer-events-none"
+    />
+  );
+};
+
+interface ParametricEqModuleProps {
+  title: string;
+  target: 'track' | 'master';
+  trackId: string | null;
+  eq: EQEffect;
+  accentColor: string;
+  showTrim?: boolean;
+  onChange: (patch: Partial<EQEffect>) => void;
+  onRemove: () => void;
+}
+
+const ParametricEqModule: React.FC<ParametricEqModuleProps> = ({
+  title,
+  target,
+  trackId,
+  eq,
+  accentColor,
+  showTrim = false,
+  onChange,
+  onRemove,
+}) => {
+  const [activeBand, setActiveBand] = useState<EqBandId>('mid');
+  const [draggingBand, setDraggingBand] = useState<EqBandId | null>(null);
+  const [isBig, setIsBig] = useState(false);
+  const [hoverCoord, setHoverCoord] = useState<{ x: number; y: number; freq: number; db: number } | null>(null);
+  const compactSvgRef = useRef<SVGSVGElement | null>(null);
+  const bigSvgRef = useRef<SVGSVGElement | null>(null);
+
+  useEffect(() => {
+    if (!isBig) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setIsBig(false);
+        setHoverCoord(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isBig]);
+
+  const W = 420;
+  const H = 96;
+  const BIG_W = 880;
+  const BIG_H = 310;
+  const lowFreq = eq.lowFreq ?? 120;
+  const lowType = eq.lowType ?? 'lowshelf';
+  const midFreq = eq.midFreq ?? 1000;
+  const midQ = eq.midQ ?? 0.9;
+  const highFreq = eq.highFreq ?? 6000;
+  const highType = eq.highType ?? 'highshelf';
+  const trim = eq.outputGain ?? 0;
+  const extras = eq.extraBands ?? [];
+
+  const isBuiltin = (id: string): id is BuiltinBandId => id === 'low' || id === 'mid' || id === 'high';
+  const activeExtra = !isBuiltin(activeBand) ? extras.find((b) => b.id === activeBand) ?? null : null;
+  const resolvedActiveBand: EqBandId = isBuiltin(activeBand) || activeExtra ? activeBand : 'mid';
+  const resolvedExtra = !isBuiltin(resolvedActiveBand) ? activeExtra : null;
+
+  const totalBands = 3 + extras.length;
+  const canAddMore = extras.length < MAX_EXTRA_EQ_BANDS;
+
+  const getBandColor = (id: EqBandId): string => {
+    if (id === 'low') return '#e8984c';
+    if (id === 'mid') return accentColor;
+    if (id === 'high') return '#8b7be8';
+    const idx = extras.findIndex((b) => b.id === id);
+    return EXTRA_BAND_COLORS[(idx >= 0 ? idx : 0) % EXTRA_BAND_COLORS.length];
+  };
+
+  const paths = buildEqPaths(eq, resolvedActiveBand, W, H);
+  const bigPaths = isBig ? buildEqPaths(eq, resolvedActiveBand, BIG_W, BIG_H, 192, 16) : null;
+
+  const updateExtraBand = (id: string, patch: Partial<EQExtraBand>) => {
+    const next = extras.map((b) => (b.id === id ? { ...b, ...patch } : b));
+    onChange({ extraBands: next, presetName: 'Custom' });
+  };
+
+  const addExtraBand = (freq?: number, gain = 0) => {
+    if (!canAddMore) return;
+    const usedFreqs = [lowFreq, midFreq, highFreq, ...extras.map((b) => b.freq)];
+    const targetFreq = Math.max(25, Math.min(18000, Math.round(freq ?? pickSmartFrequency(usedFreqs))));
+    const clampedGain = Math.max(EQ_MIN_DB, Math.min(EQ_MAX_DB, Number(gain.toFixed(1))));
+    const newBand: EQExtraBand = {
+      id: `eqb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      enabled: true,
+      type: 'peaking',
+      freq: targetFreq,
+      gain: Math.abs(clampedGain) < 0.35 ? 0 : clampedGain,
+      q: 1.5,
+    };
+    onChange({ extraBands: [...extras, newBand], presetName: 'Custom' });
+    setActiveBand(newBand.id);
+  };
+
+  const removeExtraBand = (id: string) => {
+    const next = extras.filter((b) => b.id !== id);
+    onChange({ extraBands: next, presetName: 'Custom' });
+    if (activeBand === id) setActiveBand('mid');
+    if (draggingBand === id) setDraggingBand(null);
+  };
+
+  const pointerToFreqGain = (clientX: number, clientY: number, svgEl: SVGSVGElement | null) => {
+    if (!svgEl) return null;
+    const rect = svgEl.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+    const rawFreq = normToFreq(nx);
+    const rawDb = Math.max(EQ_MIN_DB, Math.min(EQ_MAX_DB, Number(((0.5 - ny) * 32).toFixed(1))));
+    const snappedDb = Math.abs(rawDb) < 0.35 ? 0 : rawDb;
+    return { nx, ny, rawFreq, rawDb, snappedDb };
+  };
+
+  const applyPointerToBand = (band: EqBandId, clientX: number, clientY: number, svgEl: SVGSVGElement | null) => {
+    const pt = pointerToFreqGain(clientX, clientY, svgEl);
+    if (!pt) return;
+    const { rawFreq, snappedDb } = pt;
+
+    if (band === 'low') {
+      const f = Math.max(30, Math.min(450, rawFreq));
+      onChange(
+        lowType === 'highpass'
+          ? { lowFreq: f, presetName: 'Custom' }
+          : { lowFreq: f, low: snappedDb, presetName: 'Custom' }
+      );
+    } else if (band === 'mid') {
+      const f = Math.max(180, Math.min(7500, rawFreq));
+      onChange({ midFreq: f, mid: snappedDb, presetName: 'Custom' });
+    } else if (band === 'high') {
+      const f = Math.max(1800, Math.min(16000, rawFreq));
+      onChange(
+        highType === 'lowpass'
+          ? { highFreq: f, presetName: 'Custom' }
+          : { highFreq: f, high: snappedDb, presetName: 'Custom' }
+      );
+    } else {
+      const eb = extras.find((b) => b.id === band);
+      if (!eb) return;
+      const f = Math.max(25, Math.min(18000, rawFreq));
+      const isCut = eb.type === 'highpass' || eb.type === 'lowpass';
+      updateExtraBand(band, isCut ? { freq: f } : { freq: f, gain: snappedDb });
+    }
+  };
+
+  const activeFreq = resolvedExtra
+    ? resolvedExtra.freq
+    : resolvedActiveBand === 'low'
+    ? lowFreq
+    : resolvedActiveBand === 'mid'
+    ? midFreq
+    : highFreq;
+
+  const activeGain = resolvedExtra
+    ? resolvedExtra.gain
+    : resolvedActiveBand === 'low'
+    ? eq.low
+    : resolvedActiveBand === 'mid'
+    ? eq.mid
+    : eq.high;
+
+  const activeIsCut = resolvedExtra
+    ? resolvedExtra.type === 'highpass' || resolvedExtra.type === 'lowpass'
+    : (resolvedActiveBand === 'low' && lowType === 'highpass') ||
+      (resolvedActiveBand === 'high' && highType === 'lowpass');
+
+  const activeQ = resolvedExtra ? resolvedExtra.q : midQ;
+  const activeColor = getBandColor(resolvedActiveBand);
+  const showQKnob = resolvedActiveBand === 'mid' || resolvedExtra !== null;
+  const activeGainDisabled = !eq.enabled || activeIsCut || (resolvedExtra !== null && !resolvedExtra.enabled);
+  const activeCtrlDisabled = !eq.enabled || (resolvedExtra !== null && !resolvedExtra.enabled);
+
+  const gridFreqs = [50, 100, 250, 500, 1000, 2500, 5000, 10000];
+  const bigGridFreqs = [25, 30, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 7000, 10000, 15000, 20000];
+  const bigMajorFreqs = new Set([30, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]);
+  const bigDbLevels = [-12, -9, -6, -3, 0, 3, 6, 9, 12];
+
+  const activeMinFreq = resolvedExtra ? 25 : resolvedActiveBand === 'low' ? 30 : resolvedActiveBand === 'mid' ? 180 : 1800;
+  const activeMaxFreq = resolvedExtra ? 18000 : resolvedActiveBand === 'low' ? 450 : resolvedActiveBand === 'mid' ? 7500 : 16000;
+  const activeStepFreq = resolvedExtra ? 10 : resolvedActiveBand === 'low' ? 5 : resolvedActiveBand === 'mid' ? 10 : 50;
+  const activeDefaultFreq = resolvedExtra ? 1000 : resolvedActiveBand === 'low' ? 120 : resolvedActiveBand === 'mid' ? 1000 : 6000;
+
+  const setActiveFreq = (val: number) => {
+    const clamped = Math.max(activeMinFreq, Math.min(activeMaxFreq, val));
+    if (resolvedExtra) updateExtraBand(resolvedExtra.id, { freq: Math.round(clamped) });
+    else {
+      onChange(
+        resolvedActiveBand === 'low'
+          ? { lowFreq: Math.round(clamped), presetName: 'Custom' }
+          : resolvedActiveBand === 'mid'
+          ? { midFreq: Math.round(clamped), presetName: 'Custom' }
+          : { highFreq: Math.round(clamped), presetName: 'Custom' }
+      );
+    }
+  };
+
+  const setActiveGain = (val: number) => {
+    const clamped = Math.max(EQ_MIN_DB, Math.min(EQ_MAX_DB, Number(val.toFixed(1))));
+    if (resolvedExtra) updateExtraBand(resolvedExtra.id, { gain: clamped });
+    else {
+      onChange(
+        resolvedActiveBand === 'low'
+          ? { low: clamped, presetName: 'Custom' }
+          : resolvedActiveBand === 'mid'
+          ? { mid: clamped, presetName: 'Custom' }
+          : { high: clamped, presetName: 'Custom' }
+      );
+    }
+  };
+
+  const setActiveQ = (val: number) => {
+    const maxQ = resolvedExtra ? 10.0 : 8.0;
+    const clamped = Math.max(0.3, Math.min(maxQ, Number(val.toFixed(2))));
+    if (resolvedExtra) updateExtraBand(resolvedExtra.id, { q: clamped });
+    else onChange({ midQ: clamped, presetName: 'Custom' });
+  };
+
+  const getDragReadout = (id: EqBandId) => {
+    if (id === 'low') {
+      return `L · ${formatHz(lowFreq)}Hz${lowType === 'highpass' ? ' · HPF' : ` · ${eq.low > 0 ? '+' : ''}${eq.low.toFixed(1)}dB`}`;
+    }
+    if (id === 'mid') {
+      return `M · ${formatHz(midFreq)}Hz · ${eq.mid > 0 ? '+' : ''}${eq.mid.toFixed(1)}dB · Q ${midQ.toFixed(1)}`;
+    }
+    if (id === 'high') {
+      return `H · ${formatHz(highFreq)}Hz${highType === 'lowpass' ? ' · LPF' : ` · ${eq.high > 0 ? '+' : ''}${eq.high.toFixed(1)}dB`}`;
+    }
+    const idx = extras.findIndex((b) => b.id === id);
+    const eb = extras[idx];
+    if (!eb) return '';
+    const isCut = eb.type === 'highpass' || eb.type === 'lowpass';
+    return `${idx + 4} · ${formatHz(eb.freq)}Hz${isCut ? ` · ${eb.type === 'highpass' ? 'HPF' : 'LPF'}` : ` · ${eb.gain > 0 ? '+' : ''}${eb.gain.toFixed(1)}dB`} · Q ${eb.q.toFixed(1)}`;
+  };
+
+  const renderEqCanvas = (expanded: boolean) => {
+    const width = expanded ? BIG_W : W;
+    const height = expanded ? BIG_H : H;
+    const padY = expanded ? 16 : 6;
+    const curPaths = expanded && bigPaths ? bigPaths : paths;
+    const refObj = expanded ? bigSvgRef : compactSvgRef;
+    const curGridFreqs = expanded ? bigGridFreqs : gridFreqs;
+    const curDbLevels = expanded ? bigDbLevels : [-12, -6, 0, 6, 12];
+
+    const dotItems = [
+      { id: 'low' as const, label: 'L', pos: curPaths.lowPos, isExtra: false, enabled: true },
+      { id: 'mid' as const, label: 'M', pos: curPaths.midPos, isExtra: false, enabled: true },
+      { id: 'high' as const, label: 'H', pos: curPaths.highPos, isExtra: false, enabled: true },
+      ...curPaths.extraPositions.map((ep, idx) => ({
+        id: ep.id,
+        label: `${idx + 4}`,
+        pos: { x: ep.x, y: ep.y },
+        isExtra: true,
+        enabled: extras[idx]?.enabled ?? true,
+      })),
+    ];
+
+    return (
+      <div
+        className={`relative rounded-md border overflow-hidden select-none ${expanded ? '' : 'my-1.5'}`}
+        style={{
+          backgroundColor: 'var(--bg-sunken)',
+          borderColor: 'var(--border-subtle)',
+          opacity: eq.enabled ? 1 : 0.45,
+        }}
+      >
+        {/* Live FFT spectrum analyzer behind the EQ curve */}
+        <EqSpectrumCanvas target={target} trackId={trackId} accentColor={accentColor} expanded={expanded} />
+
+        <svg
+          ref={refObj}
+          width="100%"
+          height={expanded ? undefined : height}
+          viewBox={`0 0 ${width} ${height}`}
+          className={`relative z-10 block w-full touch-none ${expanded ? 'h-auto max-h-[52vh]' : ''}`}
+          style={{ cursor: expanded ? (draggingBand ? 'grabbing' : 'crosshair') : 'zoom-in' }}
+          onDoubleClick={() => {
+            setHoverCoord(null);
+            setIsBig((prev) => !prev);
+          }}
+          onPointerMove={(e) => {
+            if (expanded) {
+              const pt = pointerToFreqGain(e.clientX, e.clientY, refObj.current);
+              if (pt) {
+                setHoverCoord({ x: pt.nx * width, y: pt.ny * height, freq: pt.rawFreq, db: pt.rawDb });
+              }
+            }
+            if (!draggingBand || !eq.enabled) return;
+            applyPointerToBand(draggingBand, e.clientX, e.clientY, refObj.current);
+          }}
+          onPointerLeave={() => {
+            if (expanded) setHoverCoord(null);
+          }}
+          onPointerUp={() => setDraggingBand(null)}
+          onPointerCancel={() => setDraggingBand(null)}
+          onWheel={(e) => {
+            if (!eq.enabled) return;
+            if (resolvedActiveBand === 'mid') {
+              e.preventDefault();
+              const delta = e.deltaY > 0 ? -0.18 : 0.18;
+              onChange({ midQ: Math.max(0.3, Math.min(8, Number((midQ + delta).toFixed(2)))), presetName: 'Custom' });
+            } else if (resolvedExtra && resolvedExtra.enabled) {
+              e.preventDefault();
+              const delta = e.deltaY > 0 ? -0.2 : 0.2;
+              updateExtraBand(resolvedExtra.id, {
+                q: Math.max(0.3, Math.min(10, Number((resolvedExtra.q + delta).toFixed(2)))),
+              });
+            }
+          }}
+        >
+          {curGridFreqs.map((gf) => {
+            const x = freqToNorm(gf) * width;
+            const isMajor = !expanded || bigMajorFreqs.has(gf);
+            return (
+              <g key={gf}>
+                <line
+                  x1={x}
+                  y1={0}
+                  x2={x}
+                  y2={height}
+                  stroke={isMajor ? 'var(--border-strong)' : 'var(--border-subtle)'}
+                  strokeWidth={isMajor ? (expanded ? 0.8 : 0.7) : 0.5}
+                  opacity={isMajor ? (expanded ? 0.5 : 0.55) : 0.3}
+                />
+                {isMajor && (
+                  <text
+                    x={Math.min(width - (expanded ? 22 : 14), x + 3)}
+                    y={height - (expanded ? 6 : 3)}
+                    fontSize={expanded ? '10' : '7.5'}
+                    fontFamily="monospace"
+                    fill="var(--text-muted)"
+                    opacity={0.85}
+                  >
+                    {formatHz(gf)}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+
+          {curDbLevels.map((db) => {
+            const y = height / 2 - (db / 16) * (height / 2 - padY);
+            const isZero = db === 0;
+            const isMajor = Math.abs(db) % 6 === 0;
+            return (
+              <g key={db}>
+                <line
+                  x1={0}
+                  y1={y}
+                  x2={width}
+                  y2={y}
+                  stroke={isZero ? 'var(--border-strong)' : 'var(--border-subtle)'}
+                  strokeWidth={isZero ? (expanded ? 1.2 : 1) : 0.6}
+                  strokeDasharray={isZero ? undefined : expanded && isMajor ? '4 4' : '2 3'}
+                  opacity={isZero ? 0.85 : isMajor ? 0.55 : 0.3}
+                />
+                {expanded && isMajor && (
+                  <text
+                    x={6}
+                    y={y - 3}
+                    fontSize="9.5"
+                    fontFamily="monospace"
+                    fill="var(--text-muted)"
+                    opacity={isZero ? 0.95 : 0.75}
+                  >
+                    {db > 0 ? `+${db}` : db} dB
+                  </text>
+                )}
+              </g>
+            );
+          })}
+
+          {expanded && hoverCoord && !draggingBand && (
+            <g pointerEvents="none" opacity={0.45}>
+              <line x1={hoverCoord.x} y1={0} x2={hoverCoord.x} y2={height} stroke="var(--text-secondary)" strokeWidth={0.8} strokeDasharray="3 3" />
+              <line x1={0} y1={hoverCoord.y} x2={width} y2={hoverCoord.y} stroke="var(--text-secondary)" strokeWidth={0.8} strokeDasharray="3 3" />
+            </g>
+          )}
+
+          {expanded && eq.enabled && curPaths.perBandLines.map((pl) => {
+            if (!pl.enabled) return null;
+            const isAct = pl.id === resolvedActiveBand;
+            return (
+              <path
+                key={pl.id}
+                d={pl.d}
+                fill="none"
+                stroke={getBandColor(pl.id)}
+                strokeWidth={isAct ? 1.6 : 1}
+                opacity={isAct ? 0.85 : 0.35}
+                pointerEvents="none"
+              />
+            );
+          })}
+
+          {eq.enabled && (
+            <path
+              d={curPaths.activeFill}
+              fill={`color-mix(in srgb, ${activeColor} ${expanded ? '18%' : '14%'}, transparent)`}
+              pointerEvents="none"
+            />
+          )}
+
+          <path
+            d={curPaths.fill}
+            fill={eq.enabled ? `color-mix(in srgb, ${accentColor} 10%, transparent)` : 'rgba(150,150,150,0.06)'}
+            pointerEvents="none"
+          />
+          <path
+            d={curPaths.line}
+            fill="none"
+            stroke={eq.enabled ? accentColor : 'var(--text-muted)'}
+            strokeWidth={expanded ? 2.6 : 2}
+            strokeLinejoin="round"
+            pointerEvents="none"
+            style={eq.enabled ? { filter: `drop-shadow(0 0 ${expanded ? 7 : 4}px ${accentColor}66)` } : undefined}
+          />
+
+          {dotItems.map(({ id, label, pos, isExtra, enabled }) => {
+            const isActive = resolvedActiveBand === id;
+            const c = getBandColor(id);
+            const rHalo = expanded ? 16 : 11;
+            const rDot = expanded ? (isActive ? 10.5 : 8.5) : (isActive ? 7.5 : 6.2);
+            return (
+              <g
+                key={id}
+                style={{ cursor: eq.enabled ? 'grab' : 'default', opacity: enabled ? 1 : 0.45 }}
+                onPointerDown={(e) => {
+                  if (!eq.enabled) return;
+                  e.stopPropagation();
+                  (refObj.current as Element | null)?.setPointerCapture?.(e.pointerId);
+                  setActiveBand(id);
+                  setDraggingBand(id);
+                  applyPointerToBand(id, e.clientX, e.clientY, refObj.current);
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  if (!eq.enabled) return;
+                  if (id === 'low') onChange({ low: 0, lowFreq: 120, presetName: 'Custom' });
+                  else if (id === 'mid') onChange({ mid: 0, midFreq: 1000, midQ: 0.9, presetName: 'Custom' });
+                  else if (id === 'high') onChange({ high: 0, highFreq: 6000, presetName: 'Custom' });
+                  else removeExtraBand(id);
+                }}
+                onContextMenu={(e) => {
+                  if (!isExtra) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  removeExtraBand(id);
+                }}
+              >
+                {isActive && (
+                  <circle cx={pos.x} cy={pos.y} r={rHalo} fill={c} opacity={0.22} />
+                )}
+                <circle
+                  cx={pos.x}
+                  cy={pos.y}
+                  r={rDot}
+                  fill="var(--bg-surface)"
+                  stroke={c}
+                  strokeWidth={expanded ? (isActive ? 2.6 : 2) : (isActive ? 2.2 : 1.7)}
+                />
+                <text
+                  x={pos.x}
+                  y={pos.y + (expanded ? 3.5 : 2.7)}
+                  textAnchor="middle"
+                  fontSize={expanded ? '10' : '7.5'}
+                  fontWeight="700"
+                  fontFamily="monospace"
+                  fill="var(--text-primary)"
+                  pointerEvents="none"
+                >
+                  {label}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+
+        {draggingBand ? (
+          <div
+            className="absolute z-20 top-1.5 right-1.5 px-1.5 py-0.5 rounded font-mono text-[10px] pointer-events-none border"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 92%, transparent)',
+              borderColor: getBandColor(draggingBand),
+              color: 'var(--text-primary)',
+            }}
+          >
+            {getDragReadout(draggingBand)}
+          </div>
+        ) : expanded && hoverCoord ? (
+          <div
+            className="absolute z-20 top-2 right-2 px-2 py-0.5 rounded font-mono text-[10.5px] pointer-events-none border tabular-nums"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 90%, transparent)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            {formatHz(hoverCoord.freq)}Hz · {hoverCoord.db > 0 ? '+' : ''}{hoverCoord.db.toFixed(1)}dB
+          </div>
+        ) : !expanded ? (
+          <div
+            className="absolute z-20 bottom-1 right-1.5 text-[8.5px] font-mono pointer-events-none opacity-55"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            2× click to expand
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const renderHeaderControls = (expanded: boolean) => (
+    <div className="flex items-center gap-1.5 shrink-0">
+      <select
+        value={eq.presetName || 'Custom'}
+        onChange={(e) => {
+          const found = EQ_PRESETS.find((p) => p.name === e.target.value);
+          if (found) {
+            onChange(found.patch);
+            if (!isBuiltin(activeBand)) setActiveBand('mid');
+          }
+        }}
+        className={`rounded border outline-none cursor-pointer font-mono ${expanded ? 'px-2 py-1 text-[11px]' : 'px-1.5 py-0.5 text-[10px]'}`}
+        style={{
+          backgroundColor: 'var(--bg-sunken)',
+          borderColor: 'var(--border-subtle)',
+          color: 'var(--text-secondary)',
+        }}
+        aria-label="EQ Preset"
+      >
+        {EQ_PRESETS.map((p) => (
+          <option key={p.name} value={p.name} style={{ backgroundColor: 'var(--bg-surface)' }}>
+            {p.name}
+          </option>
+        ))}
+        <option value="Custom" style={{ backgroundColor: 'var(--bg-surface)' }}>
+          Custom
+        </option>
+      </select>
+
+      <button
+        onClick={() => onChange({ enabled: !eq.enabled })}
+        className={`flex items-center gap-1 rounded font-semibold transition-colors cursor-pointer ${expanded ? 'px-2 py-1 text-[11px]' : 'px-1.5 py-0.5 text-[10px]'}`}
+        style={{
+          backgroundColor: eq.enabled ? `color-mix(in srgb, ${accentColor} 18%, transparent)` : 'var(--bg-sunken)',
+          color: eq.enabled ? accentColor : 'var(--text-muted)',
+        }}
+        title={`${eq.enabled ? 'Bypass' : 'Enable'} ${title}`}
+      >
+        <Power size={expanded ? 12 : 10} />
+        <span>{eq.enabled ? 'On' : 'Off'}</span>
+      </button>
+
+      {expanded ? (
+        <button
+          onClick={() => {
+            setHoverCoord(null);
+            setIsBig(false);
+          }}
+          className="flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+          style={{
+            backgroundColor: 'var(--bg-sunken)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-primary)',
+          }}
+          title="Exit Big Mode (Esc)"
+        >
+          <Minimize2 size={12} />
+          <span>Done</span>
+        </button>
+      ) : (
+        <button
+          onClick={onRemove}
+          className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+          style={{ color: 'var(--text-muted)' }}
+          title={`Remove ${title}`}
+        >
+          <X size={12} />
+        </button>
+      )}
+    </div>
+  );
+
+  const renderBandStrip = (expanded: boolean) => (
+    <div className={`flex flex-col gap-1.5 shrink-0 ${expanded ? 'w-[240px]' : 'w-[196px]'}`}>
+      <div className="flex items-center gap-[3px]">
+        {(['low', 'mid', 'high'] as BuiltinBandId[]).map((b) => {
+          const active = resolvedActiveBand === b;
+          const c = getBandColor(b);
+          return (
+            <button
+              key={b}
+              onClick={() => setActiveBand(b)}
+              className={`${expanded ? 'w-[25px] h-[25px] text-[10.5px]' : 'w-[20px] h-[20px] text-[9px]'} rounded border font-mono font-semibold uppercase cursor-pointer transition-colors`}
+              style={{
+                backgroundColor: active ? `color-mix(in srgb, ${c} 22%, var(--bg-sunken))` : 'var(--bg-sunken)',
+                borderColor: active ? c : 'var(--border-subtle)',
+                color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+              }}
+            >
+              {b[0]}
+            </button>
+          );
+        })}
+        {extras.map((eb, idx) => {
+          const active = resolvedActiveBand === eb.id;
+          const c = getBandColor(eb.id);
+          return (
+            <button
+              key={eb.id}
+              onClick={() => setActiveBand(eb.id)}
+              className={`${expanded ? 'w-[25px] h-[25px] text-[10.5px]' : 'w-[20px] h-[20px] text-[9px]'} rounded border font-mono font-semibold cursor-pointer transition-colors`}
+              style={{
+                backgroundColor: active ? `color-mix(in srgb, ${c} 22%, var(--bg-sunken))` : 'var(--bg-sunken)',
+                borderColor: active ? c : 'var(--border-subtle)',
+                color: active ? 'var(--text-primary)' : eb.enabled ? 'var(--text-secondary)' : 'var(--text-muted)',
+                opacity: eb.enabled ? 1 : 0.5,
+              }}
+              title={`Band ${idx + 4} (${formatHz(eb.freq)}Hz)`}
+            >
+              {idx + 4}
+            </button>
+          );
+        })}
+        {canAddMore && (
+          <button
+            onClick={() => addExtraBand()}
+            disabled={!eq.enabled}
+            className={`${expanded ? 'w-[25px] h-[25px]' : 'w-[20px] h-[20px]'} flex items-center justify-center rounded border border-dashed text-[10px] cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-hover)]`}
+            style={{
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-muted)',
+              backgroundColor: 'var(--bg-sunken)',
+            }}
+            title={`Add EQ dot (${totalBands}/${3 + MAX_EXTRA_EQ_BANDS})`}
+          >
+            <Plus size={expanded ? 12 : 10} />
+          </button>
+        )}
+      </div>
+
+      {resolvedExtra ? (
+        <div className="flex items-center gap-1">
+          <select
+            value={resolvedExtra.type}
+            onChange={(e) =>
+              updateExtraBand(resolvedExtra.id, { type: e.target.value as EQExtraBandType })
+            }
+            disabled={!eq.enabled}
+            className={`flex-1 min-w-0 rounded border font-mono outline-none cursor-pointer disabled:opacity-40 ${expanded ? 'px-1.5 py-1 text-[10.5px]' : 'px-1 py-0.5 text-[9.5px]'}`}
+            style={{
+              backgroundColor: 'var(--bg-sunken)',
+              borderColor: activeColor,
+              color: 'var(--text-secondary)',
+            }}
+            aria-label="Extra band filter type"
+          >
+            {EXTRA_TYPE_LABELS.map((opt) => (
+              <option key={opt.value} value={opt.value} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+          <button
+            onClick={() => updateExtraBand(resolvedExtra.id, { enabled: !resolvedExtra.enabled })}
+            disabled={!eq.enabled}
+            className={`${expanded ? 'p-1.5' : 'p-0.5'} rounded border cursor-pointer disabled:opacity-40`}
+            style={{
+              backgroundColor: resolvedExtra.enabled ? `color-mix(in srgb, ${activeColor} 18%, var(--bg-sunken))` : 'var(--bg-sunken)',
+              borderColor: resolvedExtra.enabled ? activeColor : 'var(--border-subtle)',
+              color: resolvedExtra.enabled ? activeColor : 'var(--text-muted)',
+            }}
+            title={resolvedExtra.enabled ? 'Bypass this dot' : 'Enable this dot'}
+          >
+            <Power size={expanded ? 12 : 10} />
+          </button>
+          <button
+            onClick={() => removeExtraBand(resolvedExtra.id)}
+            className={`${expanded ? 'p-1.5' : 'p-0.5'} rounded border cursor-pointer hover:text-rose-400 hover:border-rose-500/50`}
+            style={{
+              backgroundColor: 'var(--bg-sunken)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-muted)',
+            }}
+            title="Remove this EQ dot"
+          >
+            <Trash2 size={expanded ? 12 : 10} />
+          </button>
+        </div>
+      ) : resolvedActiveBand === 'low' ? (
+        <button
+          onClick={() =>
+            onChange({ lowType: lowType === 'lowshelf' ? 'highpass' : 'lowshelf', presetName: 'Custom' })
+          }
+          className={`rounded border font-mono cursor-pointer transition-colors ${expanded ? 'py-1 text-[10.5px]' : 'py-0.5 text-[9.5px]'}`}
+          style={{
+            backgroundColor: lowType === 'highpass' ? 'rgba(232,152,76,0.16)' : 'var(--bg-sunken)',
+            borderColor: lowType === 'highpass' ? '#e8984c' : 'var(--border-subtle)',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          {lowType === 'highpass' ? 'Mode: HPF Cut' : 'Mode: Low Shelf'}
+        </button>
+      ) : resolvedActiveBand === 'high' ? (
+        <button
+          onClick={() =>
+            onChange({ highType: highType === 'highshelf' ? 'lowpass' : 'highshelf', presetName: 'Custom' })
+          }
+          className={`rounded border font-mono cursor-pointer transition-colors ${expanded ? 'py-1 text-[10.5px]' : 'py-0.5 text-[9.5px]'}`}
+          style={{
+            backgroundColor: highType === 'lowpass' ? 'rgba(139,123,232,0.16)' : 'var(--bg-sunken)',
+            borderColor: highType === 'lowpass' ? '#8b7be8' : 'var(--border-subtle)',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          {highType === 'lowpass' ? 'Mode: LPF Cut' : 'Mode: High Shelf'}
+        </button>
+      ) : (
+        <div
+          className={`text-center rounded border font-mono ${expanded ? 'py-1 text-[10.5px]' : 'py-0.5 text-[9.5px]'}`}
+          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)', backgroundColor: 'var(--bg-sunken)' }}
+        >
+          Peak Bell
+        </div>
+      )}
+    </div>
+  );
+
+  const renderKnobs = (expanded: boolean) => {
+    const knobSize = expanded ? 46 : 36;
+    return (
+      <div className={`flex items-center justify-end flex-1 ${expanded ? 'gap-5' : 'gap-2.5'}`}>
+        <div className="flex flex-col items-center gap-1">
+          <Knob
+            label="Freq"
+            value={activeFreq}
+            min={activeMinFreq}
+            max={activeMaxFreq}
+            step={activeStepFreq}
+            size={knobSize}
+            defaultValue={activeDefaultFreq}
+            disabled={activeCtrlDisabled}
+            color={activeColor}
+            formatValue={(v) => `${formatHz(v)}Hz`}
+            onChange={setActiveFreq}
+          />
+          {expanded && (
+            <input
+              type="number"
+              min={activeMinFreq}
+              max={activeMaxFreq}
+              step={activeStepFreq}
+              value={Math.round(activeFreq)}
+              disabled={activeCtrlDisabled}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                if (Number.isFinite(n)) setActiveFreq(n);
+              }}
+              className="w-[68px] text-center rounded border px-1 py-0.5 text-[10.5px] font-mono tabular-nums outline-none disabled:opacity-40"
+              style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+              aria-label="Frequency Hz"
+            />
+          )}
+        </div>
+
+        <div className="flex flex-col items-center gap-1">
+          <Knob
+            label="Gain"
+            value={activeGain}
+            min={EQ_MIN_DB}
+            max={EQ_MAX_DB}
+            step={expanded ? 0.1 : 0.5}
+            size={knobSize}
+            defaultValue={0}
+            bipolar
+            disabled={activeGainDisabled}
+            color={activeColor}
+            formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`}
+            onChange={setActiveGain}
+          />
+          {expanded && (
+            <input
+              type="number"
+              min={EQ_MIN_DB}
+              max={EQ_MAX_DB}
+              step={0.1}
+              value={Number(activeGain.toFixed(1))}
+              disabled={activeGainDisabled}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                if (Number.isFinite(n)) setActiveGain(n);
+              }}
+              className="w-[64px] text-center rounded border px-1 py-0.5 text-[10.5px] font-mono tabular-nums outline-none disabled:opacity-40"
+              style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+              aria-label="Gain dB"
+            />
+          )}
+        </div>
+
+        {showQKnob && (
+          <div className="flex flex-col items-center gap-1">
+            <Knob
+              label="Q"
+              value={activeQ}
+              min={0.3}
+              max={resolvedExtra ? 10.0 : 8.0}
+              step={expanded ? 0.05 : 0.1}
+              size={knobSize}
+              defaultValue={resolvedExtra ? 1.5 : 0.9}
+              disabled={activeCtrlDisabled}
+              color={activeColor}
+              formatValue={(v) => v.toFixed(expanded ? 2 : 1)}
+              onChange={setActiveQ}
+            />
+            {expanded && (
+              <input
+                type="number"
+                min={0.3}
+                max={resolvedExtra ? 10.0 : 8.0}
+                step={0.1}
+                value={Number(activeQ.toFixed(2))}
+                disabled={activeCtrlDisabled}
+                onChange={(e) => {
+                  const n = Number(e.target.value);
+                  if (Number.isFinite(n)) setActiveQ(n);
+                }}
+                className="w-[58px] text-center rounded border px-1 py-0.5 text-[10.5px] font-mono tabular-nums outline-none disabled:opacity-40"
+                style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                aria-label="Q factor"
+              />
+            )}
+          </div>
+        )}
+
+        {showTrim && (
+          <div className="flex flex-col items-center gap-1">
+            <Knob
+              label="Trim"
+              value={trim}
+              min={-12}
+              max={12}
+              step={expanded ? 0.1 : 0.5}
+              size={knobSize}
+              defaultValue={0}
+              bipolar
+              disabled={!eq.enabled}
+              color="var(--text-secondary)"
+              formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`}
+              onChange={(val) => onChange({ outputGain: val })}
+            />
+            {expanded && (
+              <input
+                type="number"
+                min={-12}
+                max={12}
+                step={0.1}
+                value={Number(trim.toFixed(1))}
+                disabled={!eq.enabled}
+                onChange={(e) => {
+                  const n = Number(e.target.value);
+                  if (Number.isFinite(n)) onChange({ outputGain: Math.max(-12, Math.min(12, Number(n.toFixed(1)))) });
+                }}
+                className="w-[60px] text-center rounded border px-1 py-0.5 text-[10.5px] font-mono tabular-nums outline-none disabled:opacity-40"
+                style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                aria-label="Output trim dB"
+              />
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <>
+      <div
+        className="relative flex flex-col justify-between p-2.5 rounded-lg border w-[488px] shrink-0 overflow-hidden"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: eq.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
+          boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.03)',
+        }}
+      >
+        <div
+          className="absolute inset-x-0 top-0 h-[2px] transition-opacity"
+          style={{ backgroundColor: accentColor, opacity: eq.enabled ? 0.9 : 0.15 }}
+        />
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className="w-2 h-2 rounded-full shrink-0"
+              style={{
+                backgroundColor: eq.enabled ? accentColor : 'var(--border-strong)',
+                boxShadow: eq.enabled ? `0 0 8px ${accentColor}` : 'none',
+              }}
+            />
+            <span className="text-[11.5px] font-semibold tracking-tight whitespace-nowrap" style={{ color: 'var(--text-primary)' }}>
+              {title}
+            </span>
+            <span
+              className="text-[9.5px] font-mono tabular-nums px-1 rounded border"
+              style={{ color: 'var(--text-muted)', borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sunken)' }}
+            >
+              {totalBands}/{3 + MAX_EXTRA_EQ_BANDS}
+            </span>
+          </div>
+          {renderHeaderControls(false)}
+        </div>
+
+        {renderEqCanvas(false)}
+
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          {renderBandStrip(false)}
+          {renderKnobs(false)}
+        </div>
+      </div>
+
+      {isBig &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-sm"
+            onClick={() => {
+              setHoverCoord(null);
+              setIsBig(false);
+            }}
+          >
+            <div
+              className="relative flex flex-col gap-3 w-[92vw] max-w-[960px] p-4 rounded-xl border shadow-2xl overflow-hidden"
+              style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div
+                className="absolute inset-x-0 top-0 h-[2.5px]"
+                style={{ backgroundColor: accentColor, opacity: eq.enabled ? 0.95 : 0.2 }}
+              />
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full"
+                    style={{
+                      backgroundColor: eq.enabled ? accentColor : 'var(--border-strong)',
+                      boxShadow: eq.enabled ? `0 0 10px ${accentColor}` : 'none',
+                    }}
+                  />
+                  <span className="text-[14px] font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+                    {title}
+                  </span>
+                  <span
+                    className="text-[10.5px] font-mono tabular-nums px-1.5 py-0.5 rounded border"
+                    style={{ color: 'var(--text-muted)', borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sunken)' }}
+                  >
+                    {totalBands}/{3 + MAX_EXTRA_EQ_BANDS} bands
+                  </span>
+                  <span className="hidden sm:inline text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    · Double-click graph to exit · Scroll on dot for Q · Right-click extra dot to remove
+                  </span>
+                </div>
+                {renderHeaderControls(true)}
+              </div>
+
+              {renderEqCanvas(true)}
+
+              <div
+                className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                {renderBandStrip(true)}
+                {renderKnobs(true)}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+    </>
+  );
+};
+
+// Drive Waveshaper curve visualizer
+const DriveCurveViz: React.FC<{ amount: number; color: string; enabled: boolean }> = ({ amount, color, enabled }) => {
+  const k = Math.max(0.01, amount) * 28;
+  const pts: string[] = [];
+  for (let i = 0; i <= 32; i++) {
+    const t = i / 32;
+    const x = t * 2 - 1;
+    const y = ((1 + k) * x) / (1 + k * Math.abs(x));
+    pts.push(`${i === 0 ? 'M' : 'L'} ${(t * 116).toFixed(1)} ${(28 - y * 22).toFixed(1)}`);
+  }
+  return (
+    <svg width="100%" height={68} viewBox="0 0 116 56" className="rounded-md border" style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', opacity: enabled ? 1 : 0.4 }}>
+      <line x1={0} y1={28} x2={116} y2={28} stroke="var(--border-subtle)" strokeWidth={0.8} strokeDasharray="2 3" />
+      <line x1={58} y1={0} x2={58} y2={56} stroke="var(--border-subtle)" strokeWidth={0.8} strokeDasharray="2 3" />
+      <line x1={0} y1={50} x2={116} y2={6} stroke="var(--border-strong)" strokeWidth={0.8} opacity={0.45} />
+      <path d={pts.join(' ')} fill="none" stroke={enabled ? color : 'var(--text-muted)'} strokeWidth={2} strokeLinecap="round" />
+    </svg>
+  );
+};
+
+// Live Compressor visualizer: knee curve + scrolling gain-reduction history + live vertical GR bar
+const CompLiveViz: React.FC<{
+  target: 'track' | 'master';
+  trackId: string | null;
+  threshold: number;
+  ratio: number;
+  color: string;
+  enabled: boolean;
+}> = ({ target, trackId, threshold, ratio, color, enabled }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const grHistoryRef = useRef<Float32Array>(new Float32Array(72));
+  const smoothGrRef = useRef(0);
+  const [grReadout, setGrReadout] = useState(0);
+  const lastReadoutRef = useRef(0);
+
+  useEffect(() => {
+    let rafId = 0;
+    let tick = 0;
+    const render = (now: number) => {
+      const rawGr = enabled ? audioEngine.getCompressorReduction(target, trackId) : 0; // <= 0 dB
+      const clampedGr = Math.max(-24, Math.min(0, rawGr));
+      const absGr = -clampedGr;
+      smoothGrRef.current = absGr > smoothGrRef.current
+        ? smoothGrRef.current * 0.25 + absGr * 0.75
+        : smoothGrRef.current * 0.88 + absGr * 0.12;
+
+      if (tick++ % 2 === 0) {
+        const hist = grHistoryRef.current;
+        hist.copyWithin(0, 1);
+        hist[hist.length - 1] = smoothGrRef.current;
+      }
+
+      if (now - lastReadoutRef.current > 80) {
+        lastReadoutRef.current = now;
+        setGrReadout(smoothGrRef.current);
+      }
+
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const w = canvas.clientWidth || 236;
+        const h = canvas.clientHeight || 74;
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, w, h);
+
+          const resolved = color.startsWith('var(')
+            ? getComputedStyle(canvas).getPropertyValue('--accent').trim() || '#34b37e'
+            : color;
+
+          // Layout: [Knee curve 80px] [gap 8px] [Scrolling GR trace flex] [gap 6px] [GR meter 14px]
+          const curveW = 82;
+          const meterW = 12;
+          const histX = curveW + 8;
+          const histW = Math.max(40, w - histX - meterW - 10);
+          const meterX = histX + histW + 6;
+          const minDb = -48;
+
+          // --- Left: Transfer Knee Curve ---
+          const toX = (db: number) => 4 + ((db - minDb) / -minDb) * (curveW - 8);
+          const toY = (db: number) => h - 5 - ((db - minDb) / -minDb) * (h - 10);
+          const outAt0 = threshold + (0 - threshold) / Math.max(1, ratio);
+
+          ctx.strokeStyle = 'rgba(150,160,175,0.22)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          ctx.moveTo(toX(minDb), toY(minDb));
+          ctx.lineTo(toX(0), toY(0));
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.strokeStyle = enabled ? resolved : '#666';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(toX(minDb), toY(minDb));
+          ctx.lineTo(toX(threshold), toY(threshold));
+          ctx.lineTo(toX(0), toY(outAt0));
+          ctx.stroke();
+
+          // Knee anchor
+          ctx.fillStyle = '#181c22';
+          ctx.strokeStyle = enabled ? resolved : '#666';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(toX(threshold), toY(threshold), 2.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          // Active compression operating dot riding the curve above threshold
+          if (enabled && smoothGrRef.current > 0.15) {
+            const inputOver = (smoothGrRef.current * ratio) / Math.max(0.1, ratio - 1);
+            const activeIn = Math.min(0, threshold + inputOver);
+            const activeOut = Math.min(0, activeIn - smoothGrRef.current);
+            const dx = toX(activeIn);
+            const dy = toY(activeOut);
+            ctx.fillStyle = '#f59e0b';
+            ctx.beginPath();
+            ctx.arc(dx, dy, 4.2, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = '#fef3c7';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+          }
+
+          // Divider
+          ctx.strokeStyle = 'rgba(150,160,175,0.18)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(curveW + 3, 5);
+          ctx.lineTo(curveW + 3, h - 5);
+          ctx.stroke();
+
+          // --- Middle: Scrolling Gain Reduction History ---
+          const hist = grHistoryRef.current;
+          const grScale = 18; // full scale = -18 dB reduction
+          ctx.strokeStyle = 'rgba(150,160,175,0.18)';
+          ctx.setLineDash([2, 3]);
+          for (const mark of [6, 12]) {
+            const my = 6 + (mark / grScale) * (h - 12);
+            ctx.beginPath();
+            ctx.moveTo(histX, my);
+            ctx.lineTo(histX + histW, my);
+            ctx.stroke();
+          }
+          ctx.setLineDash([]);
+
+          ctx.strokeStyle = 'rgba(200,210,220,0.35)';
+          ctx.beginPath();
+          ctx.moveTo(histX, 6);
+          ctx.lineTo(histX + histW, 6);
+          ctx.stroke();
+
+          const grad = ctx.createLinearGradient(0, 6, 0, h - 6);
+          grad.addColorStop(0, 'rgba(245,158,11,0.55)');
+          grad.addColorStop(1, 'rgba(239,68,68,0.15)');
+
+          ctx.beginPath();
+          ctx.moveTo(histX, 6);
+          for (let i = 0; i < hist.length; i++) {
+            const px = histX + (i / (hist.length - 1)) * histW;
+            const py = 6 + Math.min(1, hist[i] / grScale) * (h - 12);
+            ctx.lineTo(px, py);
+          }
+          ctx.lineTo(histX + histW, 6);
+          ctx.closePath();
+          ctx.fillStyle = enabled ? grad : 'rgba(120,120,120,0.1)';
+          ctx.fill();
+
+          ctx.beginPath();
+          for (let i = 0; i < hist.length; i++) {
+            const px = histX + (i / (hist.length - 1)) * histW;
+            const py = 6 + Math.min(1, hist[i] / grScale) * (h - 12);
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.strokeStyle = enabled ? '#f59e0b' : '#666';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+
+          ctx.font = '8px monospace';
+          ctx.fillStyle = 'rgba(170,180,190,0.65)';
+          ctx.fillText('GR', histX + 2, h - 4);
+
+          // --- Right: Live Vertical Gain Reduction Bar ---
+          ctx.fillStyle = 'rgba(0,0,0,0.32)';
+          ctx.fillRect(meterX, 6, meterW, h - 12);
+          const barFrac = Math.min(1, smoothGrRef.current / grScale);
+          if (enabled && barFrac > 0.005) {
+            const barH = barFrac * (h - 12);
+            const mGrad = ctx.createLinearGradient(0, 6, 0, h - 6);
+            mGrad.addColorStop(0, '#f59e0b');
+            mGrad.addColorStop(1, '#ef4444');
+            ctx.fillStyle = mGrad;
+            ctx.fillRect(meterX + 1, 6, meterW - 2, barH);
+          }
+        }
+      }
+
+      rafId = requestAnimationFrame(render);
+    };
+    rafId = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(rafId);
+  }, [target, trackId, threshold, ratio, color, enabled]);
+
+  return (
+    <div
+      className="relative rounded-md border overflow-hidden"
+      style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', opacity: enabled ? 1 : 0.45 }}
+    >
+      <canvas ref={canvasRef} className="block w-full h-[74px]" />
+      <div
+        className="absolute top-1 left-1.5 font-mono text-[8.5px] pointer-events-none"
+        style={{ color: 'var(--text-muted)' }}
+      >
+        Curve
+      </div>
+      <div
+        className="absolute top-1 right-5 font-mono text-[8.5px] tabular-nums pointer-events-none"
+        style={{ color: grReadout > 0.2 ? '#f59e0b' : 'var(--text-muted)' }}
+      >
+        {grReadout > 0.15 ? `-${grReadout.toFixed(1)}dB` : '0.0dB'}
+      </div>
+    </div>
+  );
+};
+
+// Delay tap visualizer
+const DelayTapsViz: React.FC<{ time: number; feedback: number; mix: number; color: string; enabled: boolean }> = ({ time, feedback, mix, color, enabled }) => {
+  const bars = 7;
+  return (
+    <div className="flex items-end justify-between gap-1 px-2.5 py-2 h-[68px] rounded-md border" style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', opacity: enabled ? 1 : 0.4 }}>
+      {Array.from({ length: bars }).map((_, i) => {
+        const hPct = i === 0 ? 100 : Math.max(8, Math.pow(feedback, i) * mix * 125);
+        const spacing = Math.min(100, Math.round(time * 100));
+        return (
+          <div key={i} className="flex-1 flex flex-col items-center justify-end h-full" style={{ opacity: i === 0 ? 0.95 : Math.max(0.2, 1 - i * 0.12) }}>
+            <div
+              className="w-full rounded-t-[2px] transition-all duration-150"
+              style={{
+                height: `${Math.min(100, hPct)}%`,
+                maxWidth: i === 0 ? 8 : Math.max(4, 10 - spacing * 0.03),
+                backgroundColor: enabled ? color : 'var(--text-muted)',
+              }}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
+// Detailed Reverb impulse/envelope/tone visualizer with real-time wet energy bloom
+const DetailedReverbViz: React.FC<{
+  target: 'track' | 'master';
+  trackId: string | null;
+  reverb: ReverbEffect;
+  color: string;
+}> = ({ target, trackId, reverb, color }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wetSmoothRef = useRef(0);
+
+  const preDelay = reverb.preDelay ?? 18;
+  const decay = reverb.decay || 1.8;
+  const size = reverb.size ?? 0.55;
+  const damping = reverb.damping ?? 6800;
+  const lowCut = reverb.lowCut ?? 160;
+  const early = reverb.earlyLevel ?? 0.45;
+  const width = reverb.width ?? 0.85;
+  const mix = reverb.mix;
+  const enabled = reverb.enabled;
+
+  useEffect(() => {
+    let rafId = 0;
+    const render = () => {
+      const liveWet = enabled ? audioEngine.getReverbWetLevel(target, trackId) : 0;
+      wetSmoothRef.current = liveWet > wetSmoothRef.current
+        ? wetSmoothRef.current * 0.3 + liveWet * 0.7
+        : wetSmoothRef.current * 0.9 + liveWet * 0.1;
+
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const w = canvas.clientWidth || 350;
+        const h = canvas.clientHeight || 66;
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, w, h);
+
+          const resolved = color.startsWith('var(')
+            ? getComputedStyle(canvas).getPropertyValue('--accent').trim() || '#8b7be8'
+            : color;
+
+          const baseLineY = h - 13; // leave bottom strip for lowCut -> damping tone band
+          const drawH = baseLineY - 6;
+
+          // Pre-delay gap region
+          const preFrac = Math.min(0.24, (preDelay / 120) * 0.24);
+          const preX = Math.max(6, preFrac * w);
+          if (preX > 8) {
+            ctx.fillStyle = 'rgba(148,163,184,0.12)';
+            ctx.fillRect(0, 0, preX, baseLineY);
+            ctx.strokeStyle = 'rgba(148,163,184,0.45)';
+            ctx.setLineDash([2, 2]);
+            ctx.beginPath();
+            ctx.moveTo(preX, 0);
+            ctx.lineTo(preX, baseLineY);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          // Early reflection spikes (left/right width offset visualized subtly)
+          const tapCount = 6;
+          for (let i = 0; i < tapCount; i++) {
+            const tapSpan = (0.04 + i * 0.032) * (0.6 + size * 0.65);
+            const tx = Math.min(w - 6, preX + tapSpan * w * 0.85);
+            const spikeH = early * (0.85 - i * 0.1) * drawH * (0.65 + wetSmoothRef.current * 0.55);
+            ctx.strokeStyle = enabled ? resolved : '#666';
+            ctx.globalAlpha = 0.65 - i * 0.06;
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.moveTo(tx, baseLineY);
+            ctx.lineTo(tx, Math.max(4, baseLineY - spikeH));
+            ctx.stroke();
+            // Stereo decorrelation ghost spike
+            const rx = Math.min(w - 4, tx + width * 3.5);
+            ctx.globalAlpha = 0.28;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(rx, baseLineY);
+            ctx.lineTo(rx, Math.max(4, baseLineY - spikeH * 0.82));
+            ctx.stroke();
+          }
+          ctx.globalAlpha = 1;
+
+          // Exponential decay envelope tail + reactive live wet glow
+          const tailW = w - preX;
+          const dampNorm = (Math.log10(Math.max(1200, damping)) - Math.log10(1200)) / (Math.log10(18000) - Math.log10(1200));
+          const decayRate = Math.max(1.2, 5.2 - (decay / 6.0) * 3.7);
+          const bloom = 1 + wetSmoothRef.current * 0.7;
+
+          ctx.beginPath();
+          ctx.moveTo(preX, baseLineY);
+          const steps = 48;
+          for (let i = 0; i <= steps; i++) {
+            const t = i / steps;
+            const x = preX + t * tailW;
+            const amp = Math.exp(-t * decayRate) * Math.max(0.28, Math.min(1, mix * 1.45)) * Math.min(1, 0.72 * bloom);
+            const y = baseLineY - amp * drawH;
+            ctx.lineTo(x, Math.max(3, y));
+          }
+          ctx.lineTo(w, baseLineY);
+          ctx.closePath();
+
+          const grad = ctx.createLinearGradient(preX, 0, w, 0);
+          const warmTint = dampNorm < 0.45 ? '#e09f3e' : resolved;
+          grad.addColorStop(0, enabled ? `${resolved}55` : 'rgba(130,130,130,0.12)');
+          grad.addColorStop(0.55, enabled ? `${warmTint}${wetSmoothRef.current > 0.12 ? '48' : '28'}` : 'rgba(130,130,130,0.08)');
+          grad.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = grad;
+          ctx.fill();
+
+          ctx.beginPath();
+          for (let i = 0; i <= steps; i++) {
+            const t = i / steps;
+            const x = preX + t * tailW;
+            const amp = Math.exp(-t * decayRate) * Math.max(0.28, Math.min(1, mix * 1.45)) * Math.min(1, 0.72 * bloom);
+            const y = baseLineY - amp * drawH;
+            if (i === 0) ctx.moveTo(x, Math.max(3, y));
+            else ctx.lineTo(x, Math.max(3, y));
+          }
+          ctx.strokeStyle = enabled ? warmTint : '#666';
+          ctx.lineWidth = 1.7 + wetSmoothRef.current * 0.8;
+          ctx.stroke();
+
+          // Live wet energy shimmer bar on right edge
+          if (enabled && wetSmoothRef.current > 0.02) {
+            const ew = wetSmoothRef.current * 36;
+            ctx.fillStyle = `${resolved}99`;
+            ctx.fillRect(w - ew - 4, 5, ew, 3);
+          }
+
+          // Bottom Tone Passband Strip (lowCut -> damping across log 20Hz..20kHz)
+          ctx.fillStyle = 'rgba(0,0,0,0.28)';
+          ctx.fillRect(0, baseLineY, w, h - baseLineY);
+          const lcX = freqToNorm(lowCut) * w;
+          const dpX = freqToNorm(damping) * w;
+          const bandGrad = ctx.createLinearGradient(lcX, 0, dpX, 0);
+          bandGrad.addColorStop(0, `${resolved}33`);
+          bandGrad.addColorStop(0.5, `${resolved}77`);
+          bandGrad.addColorStop(1, `${warmTint}55`);
+          ctx.fillStyle = enabled ? bandGrad : 'rgba(130,130,130,0.22)';
+          ctx.fillRect(lcX, baseLineY + 3, Math.max(4, dpX - lcX), 6);
+
+          ctx.font = '8px monospace';
+          ctx.fillStyle = 'rgba(180,190,205,0.75)';
+          ctx.fillText(`PD ${Math.round(preDelay)}ms`, 4, 11);
+          ctx.fillText(`ER ${Math.round(early * 100)}%`, Math.min(w - 92, preX + 6), 11);
+          ctx.fillText(`W ${Math.round(width * 100)}%`, w - 42, 11);
+          ctx.fillText(`${Math.round(lowCut)}–${formatHz(damping)}Hz`, Math.max(4, Math.min(w - 66, lcX + 2)), h - 2);
+        }
+      }
+      rafId = requestAnimationFrame(render);
+    };
+    rafId = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(rafId);
+  }, [target, trackId, preDelay, decay, size, damping, lowCut, early, width, mix, enabled, color]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="block w-full h-[66px] rounded-md border"
+      style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', opacity: enabled ? 1 : 0.45 }}
+    />
+  );
+};
+
+interface DetailedReverbModuleProps {
+  title: string;
+  target: 'track' | 'master';
+  trackId: string | null;
+  reverb: ReverbEffect;
+  accentColor: string;
+  onChange: (patch: Partial<ReverbEffect>) => void;
+  onRemove: () => void;
+}
+
+const DetailedReverbModule: React.FC<DetailedReverbModuleProps> = ({
+  title,
+  target,
+  trackId,
+  reverb,
+  accentColor,
+  onChange,
+  onRemove,
+}) => {
+  const preDelay = reverb.preDelay ?? 18;
+  const damping = reverb.damping ?? 6800;
+  const lowCut = reverb.lowCut ?? 160;
+  const size = reverb.size ?? 0.55;
+  const width = reverb.width ?? 0.85;
+  const earlyLevel = reverb.earlyLevel ?? 0.45;
+
+  const update = (patch: Partial<ReverbEffect>) => onChange({ ...patch, presetName: patch.presetName ?? 'Custom' });
+
+  return (
+    <div
+      className="relative flex flex-col justify-between p-2.5 rounded-lg border w-[412px] shrink-0 overflow-hidden"
+      style={{
+        backgroundColor: 'var(--bg-surface)',
+        borderColor: reverb.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
+      }}
+    >
+      <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: accentColor, opacity: reverb.enabled ? 0.9 : 0.15 }} />
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span
+            className="w-2 h-2 rounded-full"
+            style={{
+              backgroundColor: reverb.enabled ? accentColor : 'var(--border-strong)',
+              boxShadow: reverb.enabled ? `0 0 8px ${accentColor}` : 'none',
+            }}
+          />
+          <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+            {title}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <select
+            value={reverb.presetName || 'Custom'}
+            onChange={(e) => {
+              const found = REVERB_PRESETS.find((p) => p.name === e.target.value);
+              if (found) onChange(found.patch);
+            }}
+            className="rounded border px-1.5 py-0.5 text-[10px] font-mono outline-none cursor-pointer"
+            style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+            aria-label="Reverb Preset"
+          >
+            {REVERB_PRESETS.map((p) => (
+              <option key={p.name} value={p.name} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                {p.name}
+              </option>
+            ))}
+            <option value="Custom" style={{ backgroundColor: 'var(--bg-surface)' }}>
+              Custom
+            </option>
+          </select>
+
+          <button
+            onClick={() => onChange({ enabled: !reverb.enabled })}
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer"
+            style={{
+              backgroundColor: reverb.enabled ? `color-mix(in srgb, ${accentColor} 18%, transparent)` : 'var(--bg-sunken)',
+              color: reverb.enabled ? accentColor : 'var(--text-muted)',
+            }}
+          >
+            <Power size={10} />
+            <span>{reverb.enabled ? 'On' : 'Off'}</span>
+          </button>
+
+          <button
+            onClick={onRemove}
+            className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+            title={`Remove ${title}`}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      </div>
+
+      <div className="my-1.5">
+        <DetailedReverbViz target={target} trackId={trackId} reverb={reverb} color={accentColor} />
+      </div>
+
+      {/* Detailed 8-parameter knob strip */}
+      <div className="flex items-center justify-between gap-1">
+        <Knob label="Pre" value={preDelay} min={0} max={120} step={1} size={30} defaultValue={18} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v)}ms`} onChange={(v) => update({ preDelay: v })} />
+        <Knob label="Decay" value={reverb.decay} min={0.3} max={6.0} step={0.1} size={30} defaultValue={1.8} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${v.toFixed(1)}s`} onChange={(v) => update({ decay: v })} />
+        <Knob label="Size" value={size} min={0.2} max={1.0} step={0.01} size={30} defaultValue={0.55} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ size: v })} />
+        <Knob label="Damp" value={damping} min={1200} max={18000} step={100} size={30} defaultValue={6800} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${formatHz(v)}`} onChange={(v) => update({ damping: v })} />
+        <Knob label="LoCut" value={lowCut} min={20} max={600} step={10} size={30} defaultValue={160} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v)}Hz`} onChange={(v) => update({ lowCut: v })} />
+        <Knob label="Early" value={earlyLevel} min={0} max={1} step={0.01} size={30} defaultValue={0.45} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ earlyLevel: v })} />
+        <Knob label="Width" value={width} min={0} max={1} step={0.01} size={30} defaultValue={0.85} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ width: v })} />
+        <Knob label="Mix" value={reverb.mix} min={0} max={1} step={0.01} size={30} defaultValue={0.24} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ mix: v })} />
+      </div>
+    </div>
+  );
+};
 
 export const EffectsRack: React.FC<EffectsRackProps> = ({
   target,
@@ -38,14 +1938,99 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   onUpdateMasterEffects,
 }) => {
   const activeTarget = target === 'master' || !track ? 'master' : 'track';
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
 
-  const renderToggle = (enabled: boolean, onToggle: () => void, label: string) => (
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('contextmenu', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('contextmenu', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [ctxMenu]);
+
+  const fx = activeTarget === 'track' && track ? track.effects : null;
+  const trackColor = track?.color || 'var(--accent)';
+  const trackChain: EffectSlotId[] = fx?.chain ?? [];
+  const masterChain: MasterEffectSlotId[] = master.chain ?? [];
+  const currentChainLength = activeTarget === 'master' ? masterChain.length : trackChain.length;
+
+  const insertTrackFx = (slot: EffectSlotId) => {
+    if (!track || !fx) return;
+    const nextChain = trackChain.includes(slot) ? trackChain : [...trackChain, slot];
+    onUpdateTrackEffects(track.id, {
+      ...fx,
+      chain: nextChain,
+      [slot]: { ...fx[slot], enabled: true },
+    });
+  };
+
+  const removeTrackFx = (slot: EffectSlotId) => {
+    if (!track || !fx) return;
+    const nextChain = trackChain.filter((id) => id !== slot);
+    onUpdateTrackEffects(track.id, {
+      ...fx,
+      chain: nextChain,
+      [slot]: { ...fx[slot], enabled: false },
+    });
+  };
+
+  const insertMasterFx = (slot: MasterEffectSlotId) => {
+    const nextChain = masterChain.includes(slot) ? masterChain : [...masterChain, slot];
+    onUpdateMasterEffects({
+      chain: nextChain,
+      [slot]: { ...master[slot], enabled: true },
+    });
+  };
+
+  const removeMasterFx = (slot: MasterEffectSlotId) => {
+    const nextChain = masterChain.filter((id) => id !== slot);
+    onUpdateMasterEffects({
+      chain: nextChain,
+      [slot]: { ...master[slot], enabled: false },
+    });
+  };
+
+  const handleInsertAny = (rawId: string) => {
+    if (activeTarget === 'master') {
+      if (rawId === 'eq' || rawId === 'compressor' || rawId === 'reverb') {
+        insertMasterFx(rawId);
+      }
+    } else if (
+      rawId === 'eq' ||
+      rawId === 'drive' ||
+      rawId === 'compressor' ||
+      rawId === 'delay' ||
+      rawId === 'reverb'
+    ) {
+      insertTrackFx(rawId);
+    }
+  };
+
+  const handleClearChain = () => {
+    if (activeTarget === 'master') {
+      const def = createDefaultMasterEffects();
+      onUpdateMasterEffects({ ...def, volume: master.volume });
+    } else if (track) {
+      onUpdateTrackEffects(track.id, createDefaultEffects());
+    }
+  };
+
+  const renderToggle = (enabled: boolean, onToggle: () => void, label: string, color: string) => (
     <button
       onClick={onToggle}
       className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold transition-colors cursor-pointer"
       style={{
-        backgroundColor: enabled ? 'var(--accent-soft)' : 'var(--bg-sunken)',
-        color: enabled ? 'var(--accent)' : 'var(--text-muted)',
+        backgroundColor: enabled ? `color-mix(in srgb, ${color} 18%, transparent)` : 'var(--bg-sunken)',
+        color: enabled ? color : 'var(--text-muted)',
       }}
       title={`${enabled ? 'Bypass' : 'Enable'} ${label}`}
     >
@@ -54,17 +2039,370 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
     </button>
   );
 
-  const fx = activeTarget === 'track' && track ? track.effects : null;
+  const renderRemoveBtn = (label: string, onRemove: () => void) => (
+    <button
+      onClick={onRemove}
+      className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+      style={{ color: 'var(--text-muted)' }}
+      title={`Remove ${label}`}
+    >
+      <X size={12} />
+    </button>
+  );
+
+  const cardClass = 'relative flex flex-col justify-between p-2.5 rounded-lg border shrink-0 overflow-hidden';
+
+  const renderTrackSlot = (slot: EffectSlotId) => {
+    if (!fx || !track) return null;
+    if (slot === 'eq') {
+      return (
+        <ParametricEqModule
+          key="eq"
+          title="Parametric EQ"
+          target="track"
+          trackId={track.id}
+          eq={fx.eq}
+          accentColor={trackColor}
+          showTrim
+          onChange={(patch) => onUpdateTrackEffects(track.id, { ...fx, eq: { ...fx.eq, ...patch } })}
+          onRemove={() => removeTrackFx('eq')}
+        />
+      );
+    }
+    if (slot === 'drive') {
+      return (
+        <div
+          key="drive"
+          className={`${cardClass} w-44`}
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: fx.drive.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
+          }}
+        >
+          <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: trackColor, opacity: fx.drive.enabled ? 0.9 : 0.15 }} />
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Warm Drive
+            </span>
+            <div className="flex items-center gap-1">
+              {renderToggle(
+                fx.drive.enabled,
+                () => onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, enabled: !fx.drive.enabled } }),
+                'Drive',
+                trackColor
+              )}
+              {renderRemoveBtn('Warm Drive', () => removeTrackFx('drive'))}
+            </div>
+          </div>
+          <div className="my-1.5">
+            <DriveCurveViz amount={fx.drive.amount} color={trackColor} enabled={fx.drive.enabled} />
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <Knob
+              label="Warmth"
+              value={fx.drive.amount}
+              min={0}
+              max={1}
+              step={0.01}
+              size={36}
+              defaultValue={0.2}
+              disabled={!fx.drive.enabled}
+              color={trackColor}
+              formatValue={(v) => `${Math.round(v * 100)}%`}
+              onChange={(amount) => onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, amount } })}
+            />
+            <div className="flex flex-col gap-1 flex-1">
+              {[
+                { label: 'Soft', amt: 0.18 },
+                { label: 'Tape', amt: 0.45 },
+                { label: 'Crunch', amt: 0.8 },
+              ].map((p) => (
+                <button
+                  key={p.label}
+                  disabled={!fx.drive.enabled}
+                  onClick={() => onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, amount: p.amt } })}
+                  className="py-0.5 rounded border text-[9.5px] font-mono cursor-pointer disabled:opacity-40 hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: Math.abs(fx.drive.amount - p.amt) < 0.08 ? `color-mix(in srgb, ${trackColor} 18%, var(--bg-sunken))` : 'var(--bg-sunken)',
+                    borderColor: Math.abs(fx.drive.amount - p.amt) < 0.08 ? trackColor : 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      );
+    }
+    if (slot === 'compressor') {
+      return (
+        <div
+          key="compressor"
+          className={`${cardClass} w-[272px]`}
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: fx.compressor.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
+          }}
+        >
+          <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: trackColor, opacity: fx.compressor.enabled ? 0.9 : 0.15 }} />
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Compressor
+            </span>
+            <div className="flex items-center gap-1">
+              {renderToggle(
+                fx.compressor.enabled,
+                () => onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, enabled: !fx.compressor.enabled } }),
+                'Compressor',
+                trackColor
+              )}
+              {renderRemoveBtn('Compressor', () => removeTrackFx('compressor'))}
+            </div>
+          </div>
+          <div className="my-1.5">
+            <CompLiveViz
+              target="track"
+              trackId={track.id}
+              threshold={fx.compressor.threshold}
+              ratio={fx.compressor.ratio}
+              color={trackColor}
+              enabled={fx.compressor.enabled}
+            />
+          </div>
+          <div className="flex items-center justify-around">
+            <Knob
+              label="Thresh"
+              value={fx.compressor.threshold}
+              min={-48}
+              max={0}
+              step={0.5}
+              size={34}
+              defaultValue={-18}
+              disabled={!fx.compressor.enabled}
+              color={trackColor}
+              formatValue={(v) => `${v.toFixed(0)}dB`}
+              onChange={(threshold) => onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, threshold } })}
+            />
+            <Knob
+              label="Ratio"
+              value={fx.compressor.ratio}
+              min={1}
+              max={12}
+              step={0.5}
+              size={34}
+              defaultValue={3}
+              disabled={!fx.compressor.enabled}
+              color={trackColor}
+              formatValue={(v) => `${v.toFixed(1)}:1`}
+              onChange={(ratio) => onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, ratio } })}
+            />
+            <Knob
+              label="Gain"
+              value={fx.compressor.makeup}
+              min={0}
+              max={12}
+              step={0.5}
+              size={34}
+              defaultValue={2}
+              disabled={!fx.compressor.enabled}
+              color={trackColor}
+              formatValue={(v) => `+${v.toFixed(1)}dB`}
+              onChange={(makeup) => onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, makeup } })}
+            />
+          </div>
+        </div>
+      );
+    }
+    if (slot === 'delay') {
+      return (
+        <div
+          key="delay"
+          className={`${cardClass} w-60`}
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: fx.delay.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
+          }}
+        >
+          <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: trackColor, opacity: fx.delay.enabled ? 0.9 : 0.15 }} />
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Echo Delay
+            </span>
+            <div className="flex items-center gap-1">
+              {renderToggle(
+                fx.delay.enabled,
+                () => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, enabled: !fx.delay.enabled } }),
+                'Delay',
+                trackColor
+              )}
+              {renderRemoveBtn('Echo Delay', () => removeTrackFx('delay'))}
+            </div>
+          </div>
+          <div className="my-1.5">
+            <DelayTapsViz time={fx.delay.time} feedback={fx.delay.feedback} mix={fx.delay.mix} color={trackColor} enabled={fx.delay.enabled} />
+          </div>
+          <div className="flex items-center justify-around">
+            <Knob
+              label="Time"
+              value={fx.delay.time}
+              min={0.05}
+              max={1.0}
+              step={0.01}
+              size={34}
+              defaultValue={0.375}
+              disabled={!fx.delay.enabled}
+              color={trackColor}
+              formatValue={(v) => `${Math.round(v * 1000)}ms`}
+              onChange={(time) => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, time } })}
+            />
+            <Knob
+              label="Feedbk"
+              value={fx.delay.feedback}
+              min={0}
+              max={0.82}
+              step={0.01}
+              size={34}
+              defaultValue={0.32}
+              disabled={!fx.delay.enabled}
+              color={trackColor}
+              formatValue={(v) => `${Math.round(v * 100)}%`}
+              onChange={(feedback) => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, feedback } })}
+            />
+            <Knob
+              label="Mix"
+              value={fx.delay.mix}
+              min={0}
+              max={0.9}
+              step={0.01}
+              size={34}
+              defaultValue={0.2}
+              disabled={!fx.delay.enabled}
+              color={trackColor}
+              formatValue={(v) => `${Math.round(v * 100)}%`}
+              onChange={(mix) => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, mix } })}
+            />
+          </div>
+        </div>
+      );
+    }
+    return (
+      <DetailedReverbModule
+        key="reverb"
+        title="Room Reverb"
+        target="track"
+        trackId={track.id}
+        reverb={fx.reverb}
+        accentColor={trackColor}
+        onChange={(patch) => onUpdateTrackEffects(track.id, { ...fx, reverb: { ...fx.reverb, ...patch } })}
+        onRemove={() => removeTrackFx('reverb')}
+      />
+    );
+  };
+
+  const renderMasterSlot = (slot: MasterEffectSlotId) => {
+    if (slot === 'eq') {
+      return (
+        <ParametricEqModule
+          key="eq"
+          title="Master EQ"
+          target="master"
+          trackId={null}
+          eq={master.eq}
+          accentColor="var(--accent)"
+          onChange={(patch) => onUpdateMasterEffects({ eq: { ...master.eq, ...patch } })}
+          onRemove={() => removeMasterFx('eq')}
+        />
+      );
+    }
+    if (slot === 'compressor') {
+      return (
+        <div
+          key="compressor"
+          className={`${cardClass} w-[272px]`}
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: master.compressor.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
+          }}
+        >
+          <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: 'var(--accent)', opacity: master.compressor.enabled ? 0.9 : 0.15 }} />
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Limiter / Glue
+            </span>
+            <div className="flex items-center gap-1">
+              {renderToggle(
+                master.compressor.enabled,
+                () => onUpdateMasterEffects({ compressor: { ...master.compressor, enabled: !master.compressor.enabled } }),
+                'Limiter',
+                'var(--accent)'
+              )}
+              {renderRemoveBtn('Limiter / Glue', () => removeMasterFx('compressor'))}
+            </div>
+          </div>
+          <div className="my-1.5">
+            <CompLiveViz
+              target="master"
+              trackId={null}
+              threshold={master.compressor.threshold}
+              ratio={master.compressor.ratio}
+              color="var(--accent)"
+              enabled={master.compressor.enabled}
+            />
+          </div>
+          <div className="flex items-center justify-around">
+            <Knob
+              label="Thresh"
+              value={master.compressor.threshold}
+              min={-36}
+              max={0}
+              step={0.5}
+              size={34}
+              defaultValue={-12}
+              disabled={!master.compressor.enabled}
+              formatValue={(v) => `${v.toFixed(1)}dB`}
+              onChange={(threshold) => onUpdateMasterEffects({ compressor: { ...master.compressor, threshold } })}
+            />
+            <Knob
+              label="Ratio"
+              value={master.compressor.ratio}
+              min={1}
+              max={12}
+              step={0.5}
+              size={34}
+              defaultValue={2.5}
+              disabled={!master.compressor.enabled}
+              formatValue={(v) => `${v.toFixed(1)}:1`}
+              onChange={(ratio) => onUpdateMasterEffects({ compressor: { ...master.compressor, ratio } })}
+            />
+          </div>
+        </div>
+      );
+    }
+    return (
+      <DetailedReverbModule
+        key="reverb"
+        title="Bus Reverb"
+        target="master"
+        trackId={null}
+        reverb={master.reverb}
+        accentColor="var(--accent)"
+        onChange={(patch) => onUpdateMasterEffects({ reverb: { ...master.reverb, ...patch } })}
+        onRemove={() => removeMasterFx('reverb')}
+      />
+    );
+  };
+
+  const menuItems = activeTarget === 'master' ? MASTER_FX_MENU : TRACK_FX_MENU;
+  const activeChainIds: string[] = activeTarget === 'master' ? masterChain : trackChain;
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
       {/* Header strip */}
       <div
         className="flex items-center justify-between px-3 h-8 shrink-0 border-b text-[11px]"
-        style={{
-          borderColor: 'var(--border-subtle)',
-          backgroundColor: 'var(--bg-elevated)',
-        }}
+        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
       >
         <div className="flex items-center gap-2">
           <div
@@ -93,522 +2431,171 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               Master Bus
             </button>
           </div>
-          <span style={{ color: 'var(--text-muted)' }}>
-            · Drag knobs vertically to adjust, double-click to reset
+          <span className="hidden md:inline" style={{ color: 'var(--text-muted)' }}>
+            · Drag FX from Side bar or right-click empty space to add · Double-click EQ for Big Mode
           </span>
         </div>
 
-        {activeTarget === 'track' && track && (
+        {currentChainLength > 0 && (
           <button
-            onClick={() => onUpdateTrackEffects(track.id, createDefaultEffects())}
+            onClick={handleClearChain}
             className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
             style={{ color: 'var(--text-secondary)' }}
           >
             <RotateCcw size={11} />
-            <span>Reset Chain</span>
+            <span>Clear Chain</span>
           </button>
         )}
       </div>
 
-      {/* Effect Modules Row */}
-      <div className="flex-1 overflow-x-auto overflow-y-hidden p-3">
-        {activeTarget === 'master' ? (
-          <div className="flex items-stretch gap-3 h-full min-w-max">
-            {/* Master EQ */}
-            <div
-              className="flex flex-col justify-between p-3 rounded-md border w-64"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: master.eq.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
-              }}
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  Master EQ
-                </span>
-                {renderToggle(
-                  master.eq.enabled,
-                  () => onUpdateMasterEffects({ eq: { ...master.eq, enabled: !master.eq.enabled } }),
-                  'Master EQ'
-                )}
-              </div>
-              <svg
-                width={156}
-                height={44}
-                viewBox="0 0 156 44"
-                className="w-full rounded border my-1"
-                style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)' }}
-              >
-                <line x1={0} y1={22} x2={156} y2={22} stroke="var(--border-subtle)" strokeWidth={1} />
-                <path
-                  d={buildEqCurvePath(master.eq.low, master.eq.mid, master.eq.high)}
-                  fill="none"
-                  stroke={master.eq.enabled ? 'var(--accent)' : 'var(--text-muted)'}
-                  strokeWidth={2}
-                />
-              </svg>
-              <div className="flex items-center justify-around">
-                <Knob
-                  label="Low"
-                  value={master.eq.low}
-                  min={-12}
-                  max={12}
-                  step={0.5}
-                  defaultValue={0}
-                  bipolar
-                  disabled={!master.eq.enabled}
-                  formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`}
-                  onChange={(low) => onUpdateMasterEffects({ eq: { ...master.eq, low } })}
-                />
-                <Knob
-                  label="Mid"
-                  value={master.eq.mid}
-                  min={-12}
-                  max={12}
-                  step={0.5}
-                  defaultValue={0}
-                  bipolar
-                  disabled={!master.eq.enabled}
-                  formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`}
-                  onChange={(mid) => onUpdateMasterEffects({ eq: { ...master.eq, mid } })}
-                />
-                <Knob
-                  label="High"
-                  value={master.eq.high}
-                  min={-12}
-                  max={12}
-                  step={0.5}
-                  defaultValue={0}
-                  bipolar
-                  disabled={!master.eq.enabled}
-                  formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`}
-                  onChange={(high) => onUpdateMasterEffects({ eq: { ...master.eq, high } })}
-                />
-              </div>
+      {/* Drop Zone & Right-Click Empty Space FX Chain Canvas */}
+      <div
+        className="relative flex-1 overflow-x-auto overflow-y-hidden p-2.5 transition-colors"
+        style={{
+          backgroundColor: isDragOver ? 'color-mix(in srgb, var(--accent) 8%, var(--bg-canvas))' : 'var(--bg-canvas)',
+          boxShadow: isDragOver ? 'inset 0 0 0 2px var(--accent)' : undefined,
+        }}
+        onDragOver={(e) => {
+          const types = e.dataTransfer.types;
+          if (types.includes('application/x-hexa-fx') || types.includes('text/plain')) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+            if (!isDragOver) setIsDragOver(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setIsDragOver(false);
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDragOver(false);
+          let fxId = e.dataTransfer.getData('application/x-hexa-fx');
+          if (!fxId) {
+            const txt = e.dataTransfer.getData('text/plain');
+            if (txt.startsWith('hexa-fx:')) fxId = txt.slice('hexa-fx:'.length);
+          }
+          if (fxId) handleInsertAny(fxId);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const menuW = 220;
+          const menuH = 220;
+          const x = Math.min(window.innerWidth - menuW - 8, Math.max(8, e.clientX));
+          const y = Math.min(window.innerHeight - menuH - 8, Math.max(8, e.clientY));
+          setCtxMenu({ x, y });
+        }}
+      >
+        {currentChainLength === 0 ? (
+          <div
+            className="flex flex-col items-center justify-center gap-2 h-full w-full rounded-lg border border-dashed select-none"
+            style={{
+              borderColor: isDragOver ? 'var(--accent)' : 'var(--border-strong)',
+              backgroundColor: isDragOver ? 'color-mix(in srgb, var(--accent) 6%, transparent)' : 'rgba(255,255,255,0.01)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            <Sliders size={18} style={{ color: isDragOver ? 'var(--accent)' : 'var(--text-muted)', opacity: 0.7 }} />
+            <div className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+              {isDragOver ? 'Drop to insert FX' : `No effects on ${activeTarget === 'master' ? 'Master Bus' : track?.name || 'Track'}`}
             </div>
-
-            {/* Master Glue Compressor / Limiter */}
-            <div
-              className="flex flex-col justify-between p-3 rounded-md border w-56"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: master.compressor.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
-              }}
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  Limiter / Glue
-                </span>
-                {renderToggle(
-                  master.compressor.enabled,
-                  () =>
-                    onUpdateMasterEffects({
-                      compressor: { ...master.compressor, enabled: !master.compressor.enabled },
-                    }),
-                  'Limiter'
-                )}
-              </div>
-              <div className="flex items-center justify-around my-auto">
-                <Knob
-                  label="Thresh"
-                  value={master.compressor.threshold}
-                  min={-36}
-                  max={0}
-                  step={0.5}
-                  defaultValue={-12}
-                  disabled={!master.compressor.enabled}
-                  formatValue={(v) => `${v.toFixed(1)}dB`}
-                  onChange={(threshold) =>
-                    onUpdateMasterEffects({ compressor: { ...master.compressor, threshold } })
-                  }
-                />
-                <Knob
-                  label="Ratio"
-                  value={master.compressor.ratio}
-                  min={1}
-                  max={12}
-                  step={0.5}
-                  defaultValue={2.5}
-                  disabled={!master.compressor.enabled}
-                  formatValue={(v) => `${v.toFixed(1)}:1`}
-                  onChange={(ratio) =>
-                    onUpdateMasterEffects({ compressor: { ...master.compressor, ratio } })
-                  }
-                />
-              </div>
-            </div>
-
-            {/* Master Room Glue Reverb */}
-            <div
-              className="flex flex-col justify-between p-3 rounded-md border w-52"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: master.reverb.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
-              }}
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  Bus Reverb
-                </span>
-                {renderToggle(
-                  master.reverb.enabled,
-                  () =>
-                    onUpdateMasterEffects({
-                      reverb: { ...master.reverb, enabled: !master.reverb.enabled },
-                    }),
-                  'Bus Reverb'
-                )}
-              </div>
-              <div className="flex items-center justify-around my-auto">
-                <Knob
-                  label="Mix"
-                  value={master.reverb.mix}
-                  min={0}
-                  max={0.6}
-                  step={0.01}
-                  defaultValue={0.08}
-                  disabled={!master.reverb.enabled}
-                  formatValue={(v) => `${Math.round(v * 100)}%`}
-                  onChange={(mix) =>
-                    onUpdateMasterEffects({ reverb: { ...master.reverb, mix } })
-                  }
-                />
-              </div>
+            <div className="text-[11px]">
+              Drag an FX from the Side bar or right-click here to add a plugin
             </div>
           </div>
         ) : (
-          fx &&
-          track && (
-            <div className="flex items-stretch gap-3 h-full min-w-max">
-              {/* 1. 3-Band EQ */}
-              <div
-                className="flex flex-col justify-between p-3 rounded-md border w-64"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: fx.eq.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
-                }}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    3-Band EQ
-                  </span>
-                  {renderToggle(
-                    fx.eq.enabled,
-                    () =>
-                      onUpdateTrackEffects(track.id, {
-                        ...fx,
-                        eq: { ...fx.eq, enabled: !fx.eq.enabled },
-                      }),
-                    'EQ'
-                  )}
-                </div>
-                <svg
-                  width={156}
-                  height={40}
-                  viewBox="0 0 156 44"
-                  className="w-full rounded border my-1"
-                  style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)' }}
-                >
-                  <line x1={0} y1={22} x2={156} y2={22} stroke="var(--border-subtle)" strokeWidth={1} />
-                  <path
-                    d={buildEqCurvePath(fx.eq.low, fx.eq.mid, fx.eq.high)}
-                    fill="none"
-                    stroke={fx.eq.enabled ? track.color : 'var(--text-muted)'}
-                    strokeWidth={2}
-                  />
-                </svg>
-                <div className="flex items-center justify-around">
-                  <Knob
-                    label="Low"
-                    value={fx.eq.low}
-                    min={-12}
-                    max={12}
-                    step={0.5}
-                    defaultValue={0}
-                    bipolar
-                    disabled={!fx.eq.enabled}
-                    color={track.color}
-                    formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`}
-                    onChange={(low) =>
-                      onUpdateTrackEffects(track.id, { ...fx, eq: { ...fx.eq, low } })
-                    }
-                  />
-                  <Knob
-                    label="Mid"
-                    value={fx.eq.mid}
-                    min={-12}
-                    max={12}
-                    step={0.5}
-                    defaultValue={0}
-                    bipolar
-                    disabled={!fx.eq.enabled}
-                    color={track.color}
-                    formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`}
-                    onChange={(mid) =>
-                      onUpdateTrackEffects(track.id, { ...fx, eq: { ...fx.eq, mid } })
-                    }
-                  />
-                  <Knob
-                    label="High"
-                    value={fx.eq.high}
-                    min={-12}
-                    max={12}
-                    step={0.5}
-                    defaultValue={0}
-                    bipolar
-                    disabled={!fx.eq.enabled}
-                    color={track.color}
-                    formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`}
-                    onChange={(high) =>
-                      onUpdateTrackEffects(track.id, { ...fx, eq: { ...fx.eq, high } })
-                    }
-                  />
-                </div>
-              </div>
+          <div className="flex items-stretch gap-2.5 h-full min-w-max pr-16">
+            {activeTarget === 'master'
+              ? masterChain.map((slot) => renderMasterSlot(slot))
+              : trackChain.map((slot) => renderTrackSlot(slot))}
 
-              {/* 2. Drive / Saturation */}
-              <div
-                className="flex flex-col justify-between p-3 rounded-md border w-36"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: fx.drive.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
-                }}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    Drive
-                  </span>
-                  {renderToggle(
-                    fx.drive.enabled,
-                    () =>
-                      onUpdateTrackEffects(track.id, {
-                        ...fx,
-                        drive: { ...fx.drive, enabled: !fx.drive.enabled },
-                      }),
-                    'Drive'
-                  )}
-                </div>
-                <div className="flex items-center justify-center my-auto">
-                  <Knob
-                    label="Warmth"
-                    value={fx.drive.amount}
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    defaultValue={0.2}
-                    size={50}
-                    disabled={!fx.drive.enabled}
-                    color={track.color}
-                    formatValue={(v) => `${Math.round(v * 100)}%`}
-                    onChange={(amount) =>
-                      onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, amount } })
-                    }
-                  />
-                </div>
-              </div>
-
-              {/* 3. Compressor */}
-              <div
-                className="flex flex-col justify-between p-3 rounded-md border w-56"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: fx.compressor.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
-                }}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    Compressor
-                  </span>
-                  {renderToggle(
-                    fx.compressor.enabled,
-                    () =>
-                      onUpdateTrackEffects(track.id, {
-                        ...fx,
-                        compressor: { ...fx.compressor, enabled: !fx.compressor.enabled },
-                      }),
-                    'Compressor'
-                  )}
-                </div>
-                <div className="flex items-center justify-around my-auto">
-                  <Knob
-                    label="Thresh"
-                    value={fx.compressor.threshold}
-                    min={-48}
-                    max={0}
-                    step={0.5}
-                    defaultValue={-18}
-                    disabled={!fx.compressor.enabled}
-                    color={track.color}
-                    formatValue={(v) => `${v.toFixed(0)}dB`}
-                    onChange={(threshold) =>
-                      onUpdateTrackEffects(track.id, {
-                        ...fx,
-                        compressor: { ...fx.compressor, threshold },
-                      })
-                    }
-                  />
-                  <Knob
-                    label="Ratio"
-                    value={fx.compressor.ratio}
-                    min={1}
-                    max={12}
-                    step={0.5}
-                    defaultValue={3}
-                    disabled={!fx.compressor.enabled}
-                    color={track.color}
-                    formatValue={(v) => `${v.toFixed(1)}:1`}
-                    onChange={(ratio) =>
-                      onUpdateTrackEffects(track.id, {
-                        ...fx,
-                        compressor: { ...fx.compressor, ratio },
-                      })
-                    }
-                  />
-                  <Knob
-                    label="Gain"
-                    value={fx.compressor.makeup}
-                    min={0}
-                    max={12}
-                    step={0.5}
-                    defaultValue={2}
-                    disabled={!fx.compressor.enabled}
-                    color={track.color}
-                    formatValue={(v) => `+${v.toFixed(1)}dB`}
-                    onChange={(makeup) =>
-                      onUpdateTrackEffects(track.id, {
-                        ...fx,
-                        compressor: { ...fx.compressor, makeup },
-                      })
-                    }
-                  />
-                </div>
-              </div>
-
-              {/* 4. Delay */}
-              <div
-                className="flex flex-col justify-between p-3 rounded-md border w-56"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: fx.delay.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
-                }}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    Echo Delay
-                  </span>
-                  {renderToggle(
-                    fx.delay.enabled,
-                    () =>
-                      onUpdateTrackEffects(track.id, {
-                        ...fx,
-                        delay: { ...fx.delay, enabled: !fx.delay.enabled },
-                      }),
-                    'Delay'
-                  )}
-                </div>
-                <div className="flex items-center justify-around my-auto">
-                  <Knob
-                    label="Time"
-                    value={fx.delay.time}
-                    min={0.05}
-                    max={1.0}
-                    step={0.01}
-                    defaultValue={0.375}
-                    disabled={!fx.delay.enabled}
-                    color={track.color}
-                    formatValue={(v) => `${Math.round(v * 1000)}ms`}
-                    onChange={(time) =>
-                      onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, time } })
-                    }
-                  />
-                  <Knob
-                    label="Feedbk"
-                    value={fx.delay.feedback}
-                    min={0}
-                    max={0.82}
-                    step={0.01}
-                    defaultValue={0.32}
-                    disabled={!fx.delay.enabled}
-                    color={track.color}
-                    formatValue={(v) => `${Math.round(v * 100)}%`}
-                    onChange={(feedback) =>
-                      onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, feedback } })
-                    }
-                  />
-                  <Knob
-                    label="Mix"
-                    value={fx.delay.mix}
-                    min={0}
-                    max={0.9}
-                    step={0.01}
-                    defaultValue={0.2}
-                    disabled={!fx.delay.enabled}
-                    color={track.color}
-                    formatValue={(v) => `${Math.round(v * 100)}%`}
-                    onChange={(mix) =>
-                      onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, mix } })
-                    }
-                  />
-                </div>
-              </div>
-
-              {/* 5. Reverb */}
-              <div
-                className="flex flex-col justify-between p-3 rounded-md border w-48"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: fx.reverb.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
-                }}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    Room Reverb
-                  </span>
-                  {renderToggle(
-                    fx.reverb.enabled,
-                    () =>
-                      onUpdateTrackEffects(track.id, {
-                        ...fx,
-                        reverb: { ...fx.reverb, enabled: !fx.reverb.enabled },
-                      }),
-                    'Reverb'
-                  )}
-                </div>
-                <div className="flex items-center justify-around my-auto">
-                  <Knob
-                    label="Decay"
-                    value={fx.reverb.decay}
-                    min={0.5}
-                    max={4.0}
-                    step={0.1}
-                    defaultValue={1.8}
-                    disabled={!fx.reverb.enabled}
-                    color={track.color}
-                    formatValue={(v) => `${v.toFixed(1)}s`}
-                    onChange={(decay) =>
-                      onUpdateTrackEffects(track.id, { ...fx, reverb: { ...fx.reverb, decay } })
-                    }
-                  />
-                  <Knob
-                    label="Mix"
-                    value={fx.reverb.mix}
-                    min={0}
-                    max={0.9}
-                    step={0.01}
-                    defaultValue={0.22}
-                    disabled={!fx.reverb.enabled}
-                    color={track.color}
-                    formatValue={(v) => `${Math.round(v * 100)}%`}
-                    onChange={(mix) =>
-                      onUpdateTrackEffects(track.id, { ...fx, reverb: { ...fx.reverb, mix } })
-                    }
-                  />
-                </div>
-              </div>
+            {/* Trailing compact right-click / drop slot */}
+            <div
+              onClick={(e) => {
+                e.stopPropagation();
+                const rect = e.currentTarget.getBoundingClientRect();
+                const x = Math.min(window.innerWidth - 228, Math.max(8, rect.left));
+                const y = Math.min(window.innerHeight - 228, Math.max(8, rect.top));
+                setCtxMenu({ x, y });
+              }}
+              className="flex flex-col items-center justify-center gap-1 w-24 shrink-0 rounded-lg border border-dashed cursor-pointer hover:bg-[var(--bg-hover)] transition-colors select-none"
+              style={{ borderColor: isDragOver ? 'var(--accent)' : 'var(--border-subtle)', color: 'var(--text-muted)' }}
+              title="Add another effect"
+            >
+              <Plus size={14} />
+              <span className="text-[10px]">Add FX</span>
             </div>
-          )
+          </div>
         )}
       </div>
+
+      {/* macOS-style Context Menu for inserting FX */}
+      {ctxMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed z-50 w-[216px] p-1.5 rounded-xl border shadow-2xl backdrop-blur-md"
+            style={{
+              left: ctxMenu.x,
+              top: ctxMenu.y,
+              backgroundColor: 'color-mix(in srgb, var(--bg-elevated) 92%, transparent)',
+              borderColor: 'var(--border-strong)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em]" style={{ color: 'var(--text-muted)' }}>
+              Add {activeTarget === 'master' ? 'Master' : 'Track'} FX
+            </div>
+            <div className="flex flex-col gap-0.5">
+              {menuItems.map((item) => {
+                const inserted = activeChainIds.includes(item.id);
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => {
+                      handleInsertAny(item.id);
+                      setCtxMenu(null);
+                    }}
+                    className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md text-left hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: item.color }} />
+                      <div className="flex flex-col min-w-0">
+                        <span className="text-[11.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                          {item.label}
+                        </span>
+                        <span className="text-[9.5px] truncate" style={{ color: 'var(--text-muted)' }}>
+                          {item.desc}
+                        </span>
+                      </div>
+                    </div>
+                    {inserted && <Check size={12} style={{ color: item.color }} className="shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+            {currentChainLength > 0 && (
+              <>
+                <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+                <button
+                  onClick={() => {
+                    handleClearChain();
+                    setCtxMenu(null);
+                  }}
+                  className="flex items-center gap-2 w-full px-2 py-1 rounded-md text-[11px] hover:bg-rose-500/15 hover:text-rose-400 cursor-pointer"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <Trash2 size={11} />
+                  <span>Clear All Effects</span>
+                </button>
+              </>
+            )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

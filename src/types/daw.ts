@@ -24,11 +24,33 @@ export interface InstrumentParams {
   tone: number; // 0..1 (FM mod / drum pitch brightness)
 }
 
+export type EQExtraBandType = 'peaking' | 'lowshelf' | 'highshelf' | 'highpass' | 'lowpass';
+
+export interface EQExtraBand {
+  id: string;
+  enabled: boolean;
+  type: EQExtraBandType;
+  freq: number; // Hz 25..18000
+  gain: number; // dB -12..12
+  q: number; // 0.3..10.0
+}
+
+export const MAX_EXTRA_EQ_BANDS = 5;
+
 export interface EQEffect {
   enabled: boolean;
   low: number; // dB -12..12
   mid: number; // dB -12..12
   high: number; // dB -12..12
+  lowFreq?: number; // Hz 30..450
+  lowType?: 'lowshelf' | 'highpass';
+  midFreq?: number; // Hz 180..7500
+  midQ?: number; // 0.3..8.0
+  highFreq?: number; // Hz 1800..16000
+  highType?: 'highshelf' | 'lowpass';
+  outputGain?: number; // dB -12..12 trim
+  presetName?: string;
+  extraBands?: EQExtraBand[];
 }
 
 export interface DriveEffect {
@@ -50,10 +72,20 @@ export interface DelayEffect {
   mix: number; // 0..1
 }
 
+export type EffectSlotId = 'eq' | 'drive' | 'compressor' | 'delay' | 'reverb';
+export type MasterEffectSlotId = 'eq' | 'compressor' | 'reverb';
+
 export interface ReverbEffect {
   enabled: boolean;
-  decay: number; // seconds 0.4..4.0 (UI control)
+  decay: number; // seconds 0.3..6.0
   mix: number; // 0..1
+  preDelay?: number; // ms 0..120
+  damping?: number; // Hz 1200..18000 (wet low-pass damping)
+  lowCut?: number; // Hz 20..600 (wet high-pass mud cut)
+  size?: number; // 0.2..1.0 (room size / early reflection spacing)
+  width?: number; // 0..1.0 (stereo decorrelation width)
+  earlyLevel?: number; // 0..1.0 (early reflection density)
+  presetName?: string;
 }
 
 export interface TrackEffects {
@@ -62,6 +94,7 @@ export interface TrackEffects {
   compressor: CompressorEffect;
   delay: DelayEffect;
   reverb: ReverbEffect;
+  chain?: EffectSlotId[]; // ordered list of inserted FX slots (empty = 0 FX)
 }
 
 export interface MidiNote {
@@ -160,6 +193,7 @@ export interface MasterEffects {
   compressor: CompressorEffect;
   reverb: ReverbEffect;
   volume: number; // 0..1.25
+  chain?: MasterEffectSlotId[]; // ordered list of inserted master FX slots
 }
 
 export interface SendBuses {
@@ -208,10 +242,16 @@ export interface WorkspacePreferences {
   showBrowser: boolean;
   bottomDockHeight: number;
   zoomX: number; // pixels per beat
-  snapBeats: number; // 0 = off, 4, 2, 1, 0.5, 0.25
+  snapBeats: number; // 0 = off, 4, 2, 1, 0.5, 0.25, 0.125, 0.0625, 0.03125 (1/128)
   metronomeEnabled: boolean;
   countInBars: number;
   showWaveformGrid: boolean;
+  gridLineOpacity: number; // 0..1 visibility for timeline grid lines
+  highlightTrackToArm: boolean; // automatically arm a track when selected/highlighted
+  audioInputDeviceId: string;
+  audioOutputDeviceId: string;
+  audioInputBus: string;
+  audioOutputBus: string;
   followPlayhead: boolean;
 }
 

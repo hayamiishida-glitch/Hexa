@@ -301,10 +301,10 @@ export async function exportDawProjectBlob(project: ProjectData): Promise<Blob> 
   zip.file('metadata.xml', buildMetadataXml(project));
   zip.file('project.xml', buildProjectXml(project, audioPathMap));
 
-  // Lossless Cadence companion state inside the container for exact preset/FX/automation round-tripping
+  // Lossless Hexa companion state inside the container for exact preset/FX/automation round-tripping
   zip.file(
-    'cadence/session.json',
-    JSON.stringify({ format: 'cadence-dawproject-companion', version: 1, project, audioMeta }, null, 2)
+    'hexa/session.json',
+    JSON.stringify({ format: 'hexa-dawproject-companion', version: 1, project, audioMeta }, null, 2)
   );
 
   return zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
@@ -332,7 +332,7 @@ function normalizeProject(parsed: ProjectData): ProjectData {
   };
 }
 
-function parseProjectXmlToCadence(
+function parseProjectXmlToHexa(
   xmlText: string,
   metadataTitle: string | null,
   audioIdByPath: Map<string, { audioId: string; durationSec: number; peaks: number[] }>
@@ -554,7 +554,7 @@ export async function importDawProjectFile(file: File): Promise<ProjectData> {
 
   // Restore embedded audio files into IndexedDB & engine memory
   const audioIdByPath = new Map<string, { audioId: string; durationSec: number; peaks: number[] }>();
-  const companionEntry = zip.file('cadence/session.json');
+  const companionEntry = zip.file('hexa/session.json');
 
   if (companionEntry) {
     const raw = await companionEntry.async('string');
@@ -615,5 +615,5 @@ export async function importDawProjectFile(file: File): Promise<ProjectData> {
   }
 
   const projectXml = await projectXmlFile.async('string');
-  return parseProjectXmlToCadence(projectXml, title, audioIdByPath);
+  return parseProjectXmlToHexa(projectXml, title, audioIdByPath);
 }

@@ -8,11 +8,37 @@ import {
 } from '../types/daw';
 
 export const createDefaultEffects = (): TrackEffects => ({
-  eq: { enabled: true, low: 0, mid: 0, high: 0 },
+  eq: {
+    enabled: false,
+    low: 0,
+    mid: 0,
+    high: 0,
+    lowFreq: 120,
+    lowType: 'lowshelf',
+    midFreq: 1000,
+    midQ: 0.9,
+    highFreq: 6000,
+    highType: 'highshelf',
+    outputGain: 0,
+    presetName: 'Flat',
+    extraBands: [],
+  },
   drive: { enabled: false, amount: 0.2 },
   compressor: { enabled: false, threshold: -18, ratio: 3, makeup: 2 },
   delay: { enabled: false, time: 0.375, feedback: 0.32, mix: 0.2 },
-  reverb: { enabled: false, decay: 1.8, mix: 0.22 },
+  reverb: {
+    enabled: false,
+    decay: 1.8,
+    mix: 0.24,
+    preDelay: 18,
+    damping: 6800,
+    lowCut: 160,
+    size: 0.55,
+    width: 0.85,
+    earlyLevel: 0.45,
+    presetName: 'Room',
+  },
+  chain: [],
 });
 
 export const createDefaultTrackSends = (): TrackSends => ({
@@ -26,10 +52,36 @@ export const createDefaultSendBuses = (): SendBuses => ({
 });
 
 export const createDefaultMasterEffects = (): MasterEffects => ({
-  eq: { enabled: true, low: 0, mid: 0, high: 0 },
-  compressor: { enabled: true, threshold: -12, ratio: 2.5, makeup: 1 },
-  reverb: { enabled: false, decay: 1.6, mix: 0.08 },
+  eq: {
+    enabled: false,
+    low: 0,
+    mid: 0,
+    high: 0,
+    lowFreq: 110,
+    lowType: 'lowshelf',
+    midFreq: 1000,
+    midQ: 0.85,
+    highFreq: 6500,
+    highType: 'highshelf',
+    outputGain: 0,
+    presetName: 'Flat',
+    extraBands: [],
+  },
+  compressor: { enabled: false, threshold: -12, ratio: 2.5, makeup: 1 },
+  reverb: {
+    enabled: false,
+    decay: 1.6,
+    mix: 0.08,
+    preDelay: 14,
+    damping: 7200,
+    lowCut: 200,
+    size: 0.5,
+    width: 0.9,
+    earlyLevel: 0.35,
+    presetName: 'Room',
+  },
   volume: 0.88,
+  chain: [],
 });
 
 export const INSTRUMENT_PRESETS: Record<InstrumentKind, InstrumentParams[]> = {

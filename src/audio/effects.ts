@@ -1,13 +1,55 @@
-import { TrackEffects } from '../types/daw';
+import { EQEffect, MAX_EXTRA_EQ_BANDS, TrackEffects } from '../types/daw';
+
+export function createExtraEqPool(ctx: BaseAudioContext): BiquadFilterNode[] {
+  const pool: BiquadFilterNode[] = [];
+  for (let i = 0; i < MAX_EXTRA_EQ_BANDS; i++) {
+    const f = ctx.createBiquadFilter();
+    f.type = 'peaking';
+    f.frequency.value = 1000;
+    f.Q.value = 1.2;
+    f.gain.value = 0;
+    pool.push(f);
+  }
+  return pool;
+}
+
+export function applyExtraEqPool(
+  ctx: BaseAudioContext,
+  pool: BiquadFilterNode[],
+  eq: EQEffect,
+  smooth = 0.025
+): void {
+  const t = ctx.currentTime;
+  const extras = eq.extraBands ?? [];
+  for (let i = 0; i < pool.length; i++) {
+    const node = pool[i];
+    const band = extras[i];
+    if (eq.enabled && band && band.enabled) {
+      const targetType = band.type;
+      if (node.type !== targetType) node.type = targetType;
+      node.frequency.setTargetAtTime(Math.max(25, Math.min(18000, band.freq)), t, smooth);
+      node.Q.setTargetAtTime(Math.max(0.3, Math.min(10, band.q)), t, smooth);
+      const usesGain = targetType === 'peaking' || targetType === 'lowshelf' || targetType === 'highshelf';
+      node.gain.setTargetAtTime(usesGain ? Math.max(-12, Math.min(12, band.gain)) : 0, t, smooth);
+    } else {
+      if (node.type !== 'peaking') node.type = 'peaking';
+      node.gain.setTargetAtTime(0, t, smooth);
+    }
+  }
+}
 
 const irCache = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>();
 
 export function createImpulseResponse(
   ctx: BaseAudioContext,
   duration = 1.8,
-  decay = 2.6
+  decay = 2.6,
+  options?: { size?: number; earlyLevel?: number; width?: number }
 ): AudioBuffer {
-  const key = `${duration.toFixed(1)}_${decay.toFixed(1)}`;
+  const size = Math.max(0.2, Math.min(1.0, options?.size ?? 0.55));
+  const earlyLevel = Math.max(0, Math.min(1.0, options?.earlyLevel ?? 0.45));
+  const width = Math.max(0, Math.min(1.0, options?.width ?? 0.85));
+  const key = `${duration.toFixed(1)}_${decay.toFixed(1)}_${size.toFixed(1)}_${earlyLevel.toFixed(1)}_${width.toFixed(1)}`;
   let map = irCache.get(ctx);
   if (!map) {
     map = new Map();
@@ -17,22 +59,55 @@ export function createImpulseResponse(
   if (existing) return existing;
 
   const sampleRate = ctx.sampleRate;
-  const length = Math.max(1024, Math.floor(sampleRate * duration));
+  const effDur = Math.max(0.35, duration * (0.72 + size * 0.45));
+  const length = Math.max(1024, Math.floor(sampleRate * effDur));
   const buffer = ctx.createBuffer(2, length, sampleRate);
 
-  for (let ch = 0; ch < 2; ch++) {
-    const channelData = buffer.getChannelData(ch);
-    let last = 0;
-    for (let i = 0; i < length; i++) {
-      const t = i / length;
-      const env = Math.pow(1 - t, decay);
-      // Slight low-pass smoothing for natural studio room reverb
-      const white = Math.random() * 2 - 1;
-      last = last * 0.58 + white * 0.42;
-      // Subtle early reflection tap
-      const early = i < sampleRate * 0.04 ? (1 - i / (sampleRate * 0.04)) * 0.25 : 0;
-      channelData[i] = last * env * (0.7 + early);
-    }
+  // Build deterministic pseudo-random early reflection taps scaled by room size
+  const tapCount = 6;
+  const tapsL: { idx: number; gain: number }[] = [];
+  const tapsR: { idx: number; gain: number }[] = [];
+  for (let tIdx = 0; tIdx < tapCount; tIdx++) {
+    const baseMs = (6 + tIdx * 11.5) * (0.45 + size * 0.95);
+    const offsetRMs = baseMs + (tIdx % 2 === 0 ? 1 : -1) * (1.8 + width * 4.5);
+    const gain = earlyLevel * (0.55 - tIdx * 0.065);
+    tapsL.push({ idx: Math.min(length - 1, Math.floor((baseMs / 1000) * sampleRate)), gain });
+    tapsR.push({ idx: Math.min(length - 1, Math.floor((Math.max(1, offsetRMs) / 1000) * sampleRate)), gain });
+  }
+
+  const rawL = new Float32Array(length);
+  const rawR = new Float32Array(length);
+  const smoothCoeff = 0.45 + (1 - size) * 0.22;
+
+  let lastL = 0;
+  let lastR = 0;
+  for (let i = 0; i < length; i++) {
+    const t = i / length;
+    const env = Math.pow(1 - t, decay * (1.25 - size * 0.35));
+    const wL = Math.random() * 2 - 1;
+    const wR = Math.random() * 2 - 1;
+    lastL = lastL * smoothCoeff + wL * (1 - smoothCoeff);
+    lastR = lastR * smoothCoeff + wR * (1 - smoothCoeff);
+    rawL[i] = lastL * env * 0.72;
+    rawR[i] = lastR * env * 0.72;
+  }
+
+  for (const tap of tapsL) {
+    rawL[tap.idx] += tap.gain;
+    if (tap.idx + 1 < length) rawL[tap.idx + 1] += tap.gain * 0.4;
+  }
+  for (const tap of tapsR) {
+    rawR[tap.idx] += tap.gain;
+    if (tap.idx + 1 < length) rawR[tap.idx + 1] += tap.gain * 0.4;
+  }
+
+  const outL = buffer.getChannelData(0);
+  const outR = buffer.getChannelData(1);
+  const midMix = (1 - width) * 0.5;
+  for (let i = 0; i < length; i++) {
+    const mono = (rawL[i] + rawR[i]) * 0.5;
+    outL[i] = rawL[i] * (1 - midMix) + mono * midMix;
+    outR[i] = rawR[i] * (1 - midMix) + mono * midMix;
   }
 
   map.set(key, buffer);
@@ -56,6 +131,8 @@ export interface TrackChannelNodes {
   eqLow: BiquadFilterNode;
   eqMid: BiquadFilterNode;
   eqHigh: BiquadFilterNode;
+  eqExtras: BiquadFilterNode[];
+  eqTrim: GainNode;
   driveShaper: WaveShaperNode;
   driveDry: GainNode;
   driveWet: GainNode;
@@ -71,7 +148,10 @@ export interface TrackChannelNodes {
   delayDry: GainNode;
   delayWet: GainNode;
   delayOut: GainNode;
+  reverbPreDelay: DelayNode;
   reverbNode: ConvolverNode;
+  reverbLowCut: BiquadFilterNode;
+  reverbDamp: BiquadFilterNode;
   reverbDry: GainNode;
   reverbWet: GainNode;
   reverbOut: GainNode;
@@ -83,9 +163,13 @@ export interface TrackChannelNodes {
   splitter: ChannelSplitterNode | null;
   analyserL: AnalyserNode | null;
   analyserR: AnalyserNode | null;
+  spectrumAnalyser: AnalyserNode | null;
+  reverbWetAnalyser: AnalyserNode | null;
   lastReverbDecay: number;
+  lastReverbSig: string;
   meterBufferL: Float32Array<ArrayBuffer>;
   meterBufferR: Float32Array<ArrayBuffer>;
+  reverbMeterBuf: Float32Array<ArrayBuffer>;
 }
 
 export function buildTrackChannel(
@@ -112,9 +196,20 @@ export function buildTrackChannel(
   eqHigh.type = 'highshelf';
   eqHigh.frequency.value = 6000;
 
+  const eqExtras = createExtraEqPool(ctx);
+
+  const eqTrim = ctx.createGain();
+  eqTrim.gain.value = 1;
+
   input.connect(eqLow);
   eqLow.connect(eqMid);
   eqMid.connect(eqHigh);
+  let lastEqNode: AudioNode = eqHigh;
+  for (const extra of eqExtras) {
+    lastEqNode.connect(extra);
+    lastEqNode = extra;
+  }
+  lastEqNode.connect(eqTrim);
 
   // Soft Drive / Saturation with parallel dry/wet bypass
   const driveShaper = ctx.createWaveShaper();
@@ -123,8 +218,8 @@ export function buildTrackChannel(
   const driveWet = ctx.createGain();
   const driveOut = ctx.createGain();
 
-  eqHigh.connect(driveDry);
-  eqHigh.connect(driveShaper);
+  eqTrim.connect(driveDry);
+  eqTrim.connect(driveShaper);
   driveShaper.connect(driveWet);
   driveDry.connect(driveOut);
   driveWet.connect(driveOut);
@@ -165,16 +260,35 @@ export function buildTrackChannel(
   delayDry.connect(delayOut);
   delayWet.connect(delayOut);
 
-  // Reverb with impulse response
+  // Detailed Reverb with Pre-Delay, Stereo IR, Low-Cut, and High Damping
+  const reverbPreDelay = ctx.createDelay(0.25);
+  reverbPreDelay.delayTime.value = (effects.reverb.preDelay ?? 18) / 1000;
+  const initSize = effects.reverb.size ?? 0.55;
+  const initEarly = effects.reverb.earlyLevel ?? 0.45;
+  const initWidth = effects.reverb.width ?? 0.85;
+  const initDecay = effects.reverb.decay || 1.8;
   const reverbNode = ctx.createConvolver();
-  reverbNode.buffer = createImpulseResponse(ctx, effects.reverb.decay || 1.8);
+  reverbNode.buffer = createImpulseResponse(ctx, initDecay, 2.6, {
+    size: initSize,
+    earlyLevel: initEarly,
+    width: initWidth,
+  });
+  const reverbLowCut = ctx.createBiquadFilter();
+  reverbLowCut.type = 'highpass';
+  reverbLowCut.frequency.value = Math.max(20, Math.min(600, effects.reverb.lowCut ?? 160));
+  const reverbDamp = ctx.createBiquadFilter();
+  reverbDamp.type = 'lowpass';
+  reverbDamp.frequency.value = Math.max(1200, Math.min(18000, effects.reverb.damping ?? 6800));
   const reverbDry = ctx.createGain();
   const reverbWet = ctx.createGain();
   const reverbOut = ctx.createGain();
 
   delayOut.connect(reverbDry);
-  delayOut.connect(reverbNode);
-  reverbNode.connect(reverbWet);
+  delayOut.connect(reverbPreDelay);
+  reverbPreDelay.connect(reverbNode);
+  reverbNode.connect(reverbLowCut);
+  reverbLowCut.connect(reverbDamp);
+  reverbDamp.connect(reverbWet);
   reverbDry.connect(reverbOut);
   reverbWet.connect(reverbOut);
 
@@ -194,11 +308,25 @@ export function buildTrackChannel(
   const splitter = hasAnalyser ? (ctx as AudioContext).createChannelSplitter(2) : null;
   const analyserL = hasAnalyser ? (ctx as AudioContext).createAnalyser() : null;
   const analyserR = hasAnalyser ? (ctx as AudioContext).createAnalyser() : null;
+  const spectrumAnalyser = hasAnalyser ? (ctx as AudioContext).createAnalyser() : null;
+  const reverbWetAnalyser = hasAnalyser ? (ctx as AudioContext).createAnalyser() : null;
   if (analyserL && analyserR) {
     analyserL.fftSize = 1024;
     analyserL.smoothingTimeConstant = 0;
     analyserR.fftSize = 1024;
     analyserR.smoothingTimeConstant = 0;
+  }
+  if (spectrumAnalyser) {
+    spectrumAnalyser.fftSize = 1024;
+    spectrumAnalyser.smoothingTimeConstant = 0.78;
+    spectrumAnalyser.minDecibels = -86;
+    spectrumAnalyser.maxDecibels = -10;
+    eqTrim.connect(spectrumAnalyser);
+  }
+  if (reverbWetAnalyser) {
+    reverbWetAnalyser.fftSize = 512;
+    reverbWetAnalyser.smoothingTimeConstant = 0.4;
+    reverbWet.connect(reverbWetAnalyser);
   }
 
   reverbOut.connect(autoFilter);
@@ -223,6 +351,8 @@ export function buildTrackChannel(
     eqLow,
     eqMid,
     eqHigh,
+    eqExtras,
+    eqTrim,
     driveShaper,
     driveDry,
     driveWet,
@@ -238,7 +368,10 @@ export function buildTrackChannel(
     delayDry,
     delayWet,
     delayOut,
+    reverbPreDelay,
     reverbNode,
+    reverbLowCut,
+    reverbDamp,
     reverbDry,
     reverbWet,
     reverbOut,
@@ -250,9 +383,13 @@ export function buildTrackChannel(
     splitter,
     analyserL,
     analyserR,
-    lastReverbDecay: effects.reverb.decay || 1.8,
+    spectrumAnalyser,
+    reverbWetAnalyser,
+    lastReverbDecay: initDecay,
+    lastReverbSig: `${initDecay.toFixed(1)}_${initSize.toFixed(1)}_${initEarly.toFixed(1)}_${initWidth.toFixed(1)}`,
     meterBufferL: new Float32Array(new ArrayBuffer(1024 * 4)),
     meterBufferR: new Float32Array(new ArrayBuffer(1024 * 4)),
+    reverbMeterBuf: new Float32Array(new ArrayBuffer(512 * 4)),
   };
 
   applyTrackEffects(ctx, nodes, effects);
@@ -267,16 +404,35 @@ export function applyTrackEffects(
   const t = ctx.currentTime;
   const smooth = 0.025;
 
-  // EQ
+  // Parametric EQ
+  const lowFreq = Math.max(30, Math.min(450, effects.eq.lowFreq ?? 120));
+  const midFreq = Math.max(180, Math.min(7500, effects.eq.midFreq ?? 1000));
+  const midQ = Math.max(0.3, Math.min(8, effects.eq.midQ ?? 0.9));
+  const highFreq = Math.max(1800, Math.min(16000, effects.eq.highFreq ?? 6000));
+  const lowType = effects.eq.enabled ? (effects.eq.lowType ?? 'lowshelf') : 'lowshelf';
+  const highType = effects.eq.enabled ? (effects.eq.highType ?? 'highshelf') : 'highshelf';
+  const trimLinear = effects.eq.enabled ? Math.pow(10, (effects.eq.outputGain ?? 0) / 20) : 1;
+
+  if (nodes.eqLow.type !== lowType) nodes.eqLow.type = lowType;
+  if (nodes.eqHigh.type !== highType) nodes.eqHigh.type = highType;
+  nodes.eqLow.frequency.setTargetAtTime(lowFreq, t, smooth);
+  nodes.eqLow.Q.setTargetAtTime(lowType === 'highpass' ? 0.707 : 0.7, t, smooth);
+  nodes.eqMid.frequency.setTargetAtTime(midFreq, t, smooth);
+  nodes.eqMid.Q.setTargetAtTime(midQ, t, smooth);
+  nodes.eqHigh.frequency.setTargetAtTime(highFreq, t, smooth);
+  nodes.eqHigh.Q.setTargetAtTime(highType === 'lowpass' ? 0.707 : 0.7, t, smooth);
+  nodes.eqTrim.gain.setTargetAtTime(trimLinear, t, smooth);
+
   if (effects.eq.enabled) {
-    nodes.eqLow.gain.setTargetAtTime(effects.eq.low, t, smooth);
+    nodes.eqLow.gain.setTargetAtTime(lowType === 'lowshelf' ? effects.eq.low : 0, t, smooth);
     nodes.eqMid.gain.setTargetAtTime(effects.eq.mid, t, smooth);
-    nodes.eqHigh.gain.setTargetAtTime(effects.eq.high, t, smooth);
+    nodes.eqHigh.gain.setTargetAtTime(highType === 'highshelf' ? effects.eq.high : 0, t, smooth);
   } else {
     nodes.eqLow.gain.setTargetAtTime(0, t, smooth);
     nodes.eqMid.gain.setTargetAtTime(0, t, smooth);
     nodes.eqHigh.gain.setTargetAtTime(0, t, smooth);
   }
+  applyExtraEqPool(ctx, nodes.eqExtras, effects.eq, smooth);
 
   // Drive
   if (effects.drive.enabled && effects.drive.amount > 0.01) {
@@ -321,12 +477,36 @@ export function applyTrackEffects(
     nodes.delayWet.gain.setTargetAtTime(0, t, smooth);
   }
 
-  // Reverb
-  const desiredDecay = Math.max(0.4, Math.min(4.0, effects.reverb.decay || 1.8));
-  if (Math.abs(desiredDecay - nodes.lastReverbDecay) > 0.2) {
-    nodes.reverbNode.buffer = createImpulseResponse(ctx, desiredDecay);
+  // Detailed Reverb
+  const desiredDecay = Math.max(0.3, Math.min(6.0, effects.reverb.decay || 1.8));
+  const desiredSize = Math.max(0.2, Math.min(1.0, effects.reverb.size ?? 0.55));
+  const desiredEarly = Math.max(0, Math.min(1.0, effects.reverb.earlyLevel ?? 0.45));
+  const desiredWidth = Math.max(0, Math.min(1.0, effects.reverb.width ?? 0.85));
+  const revSig = `${desiredDecay.toFixed(1)}_${desiredSize.toFixed(1)}_${desiredEarly.toFixed(1)}_${desiredWidth.toFixed(1)}`;
+  if (revSig !== nodes.lastReverbSig) {
+    nodes.reverbNode.buffer = createImpulseResponse(ctx, desiredDecay, 2.6, {
+      size: desiredSize,
+      earlyLevel: desiredEarly,
+      width: desiredWidth,
+    });
     nodes.lastReverbDecay = desiredDecay;
+    nodes.lastReverbSig = revSig;
   }
+  nodes.reverbPreDelay.delayTime.setTargetAtTime(
+    Math.max(0, Math.min(0.18, (effects.reverb.preDelay ?? 18) / 1000)),
+    t,
+    smooth
+  );
+  nodes.reverbLowCut.frequency.setTargetAtTime(
+    Math.max(20, Math.min(600, effects.reverb.lowCut ?? 160)),
+    t,
+    smooth
+  );
+  nodes.reverbDamp.frequency.setTargetAtTime(
+    Math.max(1200, Math.min(18000, effects.reverb.damping ?? 6800)),
+    t,
+    smooth
+  );
   if (effects.reverb.enabled) {
     nodes.reverbDry.gain.setTargetAtTime(1 - effects.reverb.mix * 0.35, t, smooth);
     nodes.reverbWet.gain.setTargetAtTime(Math.max(0, Math.min(1, effects.reverb.mix)), t, smooth);
@@ -348,7 +528,10 @@ export function disconnectTrackChannel(nodes: TrackChannelNodes): void {
     nodes.analyserR?.disconnect();
     nodes.delayNode.disconnect();
     nodes.delayFeedback.disconnect();
+    nodes.reverbPreDelay.disconnect();
     nodes.reverbNode.disconnect();
+    nodes.spectrumAnalyser?.disconnect();
+    nodes.reverbWetAnalyser?.disconnect();
   } catch {
     // ignore already disconnected nodes
   }

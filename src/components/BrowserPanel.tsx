@@ -10,11 +10,11 @@ import {
   Building2,
   Layers,
 } from 'lucide-react';
-import { InstrumentKind, TrackType } from '../types/daw';
+import { EffectSlotId, InstrumentKind, TrackType } from '../types/daw';
 import { INSTRUMENT_LABELS, INSTRUMENT_PRESETS } from '../data/presets';
 import { FloatingScrollbar } from './FloatingScrollbar';
 
-export type EffectSlotId = 'eq' | 'drive' | 'compressor' | 'delay' | 'reverb';
+export type { EffectSlotId };
 type SidebarGroupMode = 'type' | 'manufacturer';
 
 interface SidebarEntry {
@@ -41,8 +41,8 @@ const FX_CATALOG: Array<{
   productLine: string;
   color: string;
 }> = [
-  { fxId: 'eq', label: '3-Band EQ', sublabel: 'Tonal Shaping', manufacturer: 'HEXA', productLine: 'Tone', color: '#32a8c2' },
-  { fxId: 'drive', label: 'Analog Drive', sublabel: 'Warm Saturation', manufacturer: 'HEXA', productLine: 'Dynamics', color: '#e09f3e' },
+  { fxId: 'eq', label: 'Parametric EQ', sublabel: 'Tonal Shaping', manufacturer: 'HEXA', productLine: 'Tone', color: '#32a8c2' },
+  { fxId: 'drive', label: 'Warm Drive', sublabel: 'Warm Saturation', manufacturer: 'HEXA', productLine: 'Dynamics', color: '#e09f3e' },
   { fxId: 'compressor', label: 'Compressor', sublabel: 'Dynamics Control', manufacturer: 'HEXA', productLine: 'Dynamics', color: '#34b37e' },
   { fxId: 'delay', label: 'Echo Delay', sublabel: 'Time-Based FX', manufacturer: 'HEXA', productLine: 'Space', color: '#5b8af0' },
   { fxId: 'reverb', label: 'Room Reverb', sublabel: 'Algorithmic Space', manufacturer: 'HEXA', productLine: 'Space', color: '#8b7be8' },
@@ -362,14 +362,21 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
                       {items.map((item) => (
                         <div
                           key={item.id}
-                          className="group flex items-center justify-between gap-1 px-1.5 py-1 rounded text-[11px] hover:bg-[var(--bg-hover)] transition-colors"
+                          draggable={item.entryKind === 'fx' && !!item.fxId}
+                          onDragStart={(e) => {
+                            if (item.entryKind !== 'fx' || !item.fxId) return;
+                            e.dataTransfer.setData('application/x-hexa-fx', item.fxId);
+                            e.dataTransfer.setData('text/plain', `hexa-fx:${item.fxId}`);
+                            e.dataTransfer.effectAllowed = 'copy';
+                          }}
+                          className={`group flex items-center justify-between gap-1 px-1.5 py-1 rounded text-[11px] hover:bg-[var(--bg-hover)] transition-colors ${item.entryKind === 'fx' ? 'cursor-grab active:cursor-grabbing' : ''}`}
                         >
                           <button
                             onClick={() => handleActivateEntry(item)}
                             className="flex items-center gap-1.5 text-left min-w-0 flex-1 cursor-pointer"
                             title={
                               item.entryKind === 'fx'
-                                ? `Enable & open ${item.label} on selected track`
+                                ? `Drag into Studio Dock or click to insert ${item.label}`
                                 : selectedTrackType === (item.entryKind === 'drum' ? 'drum' : 'midi')
                                 ? `Load ${item.label} on selected track`
                                 : `Add ${item.label} track`
@@ -505,14 +512,21 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
                                 {items.map((item) => (
                                   <div
                                     key={item.id}
-                                    className="group flex items-center justify-between gap-1 px-1.5 py-1 rounded text-[11px] hover:bg-[var(--bg-hover)] transition-colors"
+                                    draggable={item.entryKind === 'fx' && !!item.fxId}
+                                    onDragStart={(e) => {
+                                      if (item.entryKind !== 'fx' || !item.fxId) return;
+                                      e.dataTransfer.setData('application/x-hexa-fx', item.fxId);
+                                      e.dataTransfer.setData('text/plain', `hexa-fx:${item.fxId}`);
+                                      e.dataTransfer.effectAllowed = 'copy';
+                                    }}
+                                    className={`group flex items-center justify-between gap-1 px-1.5 py-1 rounded text-[11px] hover:bg-[var(--bg-hover)] transition-colors ${item.entryKind === 'fx' ? 'cursor-grab active:cursor-grabbing' : ''}`}
                                   >
                                     <button
                                       onClick={() => handleActivateEntry(item)}
                                       className="flex items-center gap-1.5 text-left min-w-0 flex-1 cursor-pointer"
                                       title={
                                         item.entryKind === 'fx'
-                                          ? `Enable & open ${item.label} on selected track`
+                                          ? `Drag into Studio Dock or click to insert ${item.label}`
                                           : selectedTrackType === (item.entryKind === 'drum' ? 'drum' : 'midi')
                                           ? `Load ${item.label} on selected track`
                                           : `Add ${item.label} track`

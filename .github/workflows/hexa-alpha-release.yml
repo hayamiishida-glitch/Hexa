@@ -1,4 +1,4 @@
-name: Hexa Alpha Windows EXE Build
+name: Hexa Windows Release Build
 
 on:
   push:
@@ -12,43 +12,113 @@ permissions:
   contents: write
 
 jobs:
-  rust-windows-exe:
-    name: Windows EXE (Hexa v0.1.0-alpha.1)
+  windows-release:
+    name: Windows EXE & Installer
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read version from Cargo.toml
+        id: meta
+        shell: pwsh
+        run: |
+          $cargo = Get-Content hexa-desktop/Cargo.toml -Raw
+          if ($cargo -match 'version\s*=\s*"([^"]+)"') {
+            $ver = $matches[1]
+          } else {
+            throw "Could not read version from hexa-desktop/Cargo.toml"
+          }
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "Version: $ver"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
         with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust-cadence
-      - name: Run Rust unit tests & check all targets
-        working-directory: rust-cadence
+          workspaces: hexa-desktop
+
+      - name: Run tests & check targets
+        working-directory: hexa-desktop
         run: |
           cargo test
           cargo check --all-targets
-      - name: Build release executable (hexa.exe with Administrator UAC manifest)
-        working-directory: rust-cadence
+
+      - name: Build release executable (hexa.exe)
+        working-directory: hexa-desktop
         run: cargo build --release
-      - name: Package Alpha Windows Archive
+
+      - name: Package portable ZIP
         shell: pwsh
         run: |
+          $ver = "${{ steps.meta.outputs.version }}"
           New-Item -ItemType Directory -Force -Path dist-exe | Out-Null
-          Copy-Item rust-cadence/target/release/hexa.exe dist-exe/hexa.exe
-          Copy-Item rust-cadence/README.md dist-exe/README.txt
-          Compress-Archive -Path dist-exe/* -DestinationPath Hexa-v0.1.0-alpha.1-windows-x86_64.zip -Force
-      - name: Upload Windows EXE Artifact
+          Copy-Item hexa-desktop/target/release/hexa.exe dist-exe/hexa.exe
+          Copy-Item hexa-desktop/README.md dist-exe/README.txt
+          Copy-Item LICENSE dist-exe/LICENSE.txt
+          $zipName = "Hexa-v$ver-windows-x86_64-portable.zip"
+          Compress-Archive -Path dist-exe/* -DestinationPath $zipName -Force
+          echo "zip_file=$zipName" >> $env:GITHUB_OUTPUT
+        id: portable
+
+      - name: Ensure Inno Setup is installed
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              if (Test-Path $defaultPath) {
+                $iscc = $defaultPath
+              } else {
+                $iscc = (Get-Command iscc -ErrorAction Stop).Source
+              }
+            }
+          }
+          echo "ISCC=$iscc" >> $env:GITHUB_ENV
+          Write-Host "Using Inno Setup compiler: $iscc"
+
+      - name: Build Windows Setup Installer (.exe)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist-installer | Out-Null
+          & "$env:ISCC" "/DMyAppVersion=$ver" "hexa-desktop\installer\hexa.iss"
+          $setupName = "Hexa-v$ver-windows-x86_64-setup.exe"
+          $setupPath = "dist-installer/$setupName"
+          if (-not (Test-Path $setupPath)) {
+            throw "Expected installer not found at $setupPath"
+          }
+          echo "setup_file=$setupPath" >> $env:GITHUB_OUTPUT
+          echo "setup_name=$setupName" >> $env:GITHUB_OUTPUT
+        id: installer
+
+      - name: Upload Portable ZIP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Hexa-v0.1.0-alpha.1-windows-x86_64
-          path: Hexa-v0.1.0-alpha.1-windows-x86_64.zip
+          name: Hexa-v${{ steps.meta.outputs.version }}-windows-x86_64-portable
+          path: ${{ steps.portable.outputs.zip_file }}
           if-no-files-found: error
 
-      - name: Publish GitHub Alpha Pre-Release
+      - name: Upload Full Setup Installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hexa-v${{ steps.meta.outputs.version }}-windows-x86_64-setup
+          path: ${{ steps.installer.outputs.setup_file }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          prerelease: true
-          name: Hexa ${{ github.ref_name }} (Alpha)
-          files: Hexa-v0.1.0-alpha.1-windows-x86_64.zip
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          name: Hexa ${{ github.ref_name }}
+          files: |
+            ${{ steps.installer.outputs.setup_file }}
+            ${{ steps.portable.outputs.zip_file }}
