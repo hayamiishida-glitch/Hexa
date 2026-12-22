@@ -51,7 +51,7 @@ npm run dev
 npm run build
 
 # Build standalone Windows installer (.exe)
-npm install --no-save electron electron-builder
+npm install --no-save --legacy-peer-deps electron electron-builder
 npx electron-builder --win nsis --x64 --publish never
 ```
 

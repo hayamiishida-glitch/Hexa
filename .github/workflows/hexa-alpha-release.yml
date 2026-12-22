@@ -44,7 +44,7 @@ jobs:
 
       - name: Install desktop packager
         shell: pwsh
-        run: npm install --no-save electron electron-builder
+        run: npm install --no-save --legacy-peer-deps electron electron-builder
 
       - name: Build standalone Windows installer (.exe)
         shell: pwsh
