@@ -589,7 +589,7 @@ class DawAudioEngine {
       if (vst.bridgeStatus !== 'unavailable') {
         this.onVstSessionUpdated?.(track.id, {
           bridgeStatus: 'unavailable',
-          bridgeError: 'Native C++ VST host requires Hexa desktop runtime.',
+          bridgeError: 'External plugin hosting requires the Hexa desktop app.',
           instanceId: null,
         });
       }
@@ -624,7 +624,7 @@ class DawAudioEngine {
       if (!res?.ok || !res.instanceId) {
         this.onVstSessionUpdated?.(trackId, {
           bridgeStatus: 'error',
-          bridgeError: res?.error || 'Failed to load C++ VST binary',
+          bridgeError: res?.error || 'Failed to load plugin.',
           instanceId: null,
         });
         return;
@@ -671,7 +671,7 @@ class DawAudioEngine {
     } catch (err) {
       this.onVstSessionUpdated?.(trackId, {
         bridgeStatus: 'error',
-        bridgeError: err instanceof Error ? err.message : 'Unable to initialize native VST plugin',
+        bridgeError: err instanceof Error ? err.message : 'Unable to initialize plugin.',
         instanceId: null,
       });
     }
@@ -694,7 +694,7 @@ class DawAudioEngine {
         enabled: true,
         instanceId: null,
         bridgeStatus: 'unavailable',
-        bridgeError: 'Native C++ VST host runs inside the Hexa desktop build (hexa-vst-bridge).',
+        bridgeError: 'External plugins run inside the Hexa desktop app.',
       };
     }
 
@@ -711,7 +711,7 @@ class DawAudioEngine {
         enabled: false,
         instanceId: null,
         bridgeStatus: 'error',
-        bridgeError: res?.error || 'Could not load native C++ VST plugin.',
+        bridgeError: res?.error || 'Could not load plugin.',
       };
     }
 
@@ -770,9 +770,17 @@ class DawAudioEngine {
   public async openTrackVstEditor(trackId: string): Promise<{ ok: boolean; error?: string }> {
     const session = this.vstSessions.get(trackId);
     if (!session || !window.hexaVst || !session.instanceId) {
-      return { ok: false, error: 'Native C++ VST instance is not active on this track.' };
+      return { ok: false, error: 'Plugin instance is not active on this track.' };
     }
     return window.hexaVst.openEditor(session.instanceId);
+  }
+
+  public async closeTrackVstEditor(trackId: string): Promise<{ ok: boolean; error?: string }> {
+    const session = this.vstSessions.get(trackId);
+    if (!session || !window.hexaVst || !session.instanceId) {
+      return { ok: true };
+    }
+    return window.hexaVst.closeEditor(session.instanceId);
   }
 
   public async getTrackVstState(trackId: string): Promise<string> {

@@ -49,6 +49,7 @@ import {
   INSTRUMENT_LABELS,
   INSTRUMENT_PRESETS,
 } from './data/presets';
+import { AddTrackModal } from './components/AddTrackModal';
 import {
   computeWaveformPeaks,
   PIANO_KEY_BINDINGS,
@@ -180,9 +181,12 @@ export default function App() {
   });
 
   const [showCustomize, setShowCustomize] = useState(false);
+  const [showAddTrackModal, setShowAddTrackModal] = useState(false);
   const [customizeTab, setCustomizeTab] = useState<PrefTab>('general');
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [pluginsState, setPluginsState] = useState<HexaPluginsState | null>(null);
+  const [openingVstEditors, setOpeningVstEditors] = useState<Set<string>>(() => new Set());
+  const [openVstEditors, setOpenVstEditors] = useState<Set<string>>(() => new Set());
   const [midiDevices, setMidiDevices] = useState<DetectedMidiDevice[]>([]);
   const [lastMidiEvent, setLastMidiEvent] = useState<MidiNoteEvent | null>(null);
   const [systemStats, setSystemStats] = useState<{ cpuPercent: number; ramUsedMB: number; ramTotalMB: number }>({
@@ -210,6 +214,8 @@ export default function App() {
   const [isWindowMinimized, setIsWindowMinimized] = useState(false);
   const [isWindowMaximized, setIsWindowMaximized] = useState(false);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
+  const [showUpdateConfirm, setShowUpdateConfirm] = useState(false);
+  const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
   const [showSplash, setShowSplash] = useState(true);
   const [showStartupPage, setShowStartupPage] = useState(false);
   const [hasOpenedWorkspace, setHasOpenedWorkspace] = useState(false);
@@ -2615,6 +2621,28 @@ export default function App() {
       showToast(`Loading ${plugin.name} (${plugin.format})…`);
 
       const loaded = await audioEngine.loadTrackExternalPlugin(targetTrack.id, initialConfig);
+
+      // Instrument VST plugins can only be inserted on MIDI / Drum tracks, never on Audio or Group tracks.
+      if (loaded.bridgeStatus === 'active' && loaded.isInstrument && targetTrack.type !== 'midi' && targetTrack.type !== 'drum') {
+        await audioEngine.unloadTrackExternalPlugin(targetTrack.id);
+        mutateProject(
+          (p) => ({
+            ...p,
+            tracks: p.tracks.map((tr) => (tr.id === targetTrack.id ? { ...tr, vstPlugin: undefined } : tr)),
+          }),
+          false
+        );
+        setOpenVstEditors((prev) => {
+          if (!prev.has(targetTrack.id)) return prev;
+          const next = new Set(prev);
+          next.delete(targetTrack.id);
+          return next;
+        });
+        showToast(`${loaded.name} is an instrument plugin and can only be placed on a MIDI track.`);
+        setShowAddTrackModal(true);
+        return;
+      }
+
       mutateProject(
         (p) => ({
           ...p,
@@ -2650,6 +2678,18 @@ export default function App() {
   const handleRemoveExternalVst = useCallback(
     async (trackId: string) => {
       await audioEngine.unloadTrackExternalPlugin(trackId);
+      setOpeningVstEditors((prev) => {
+        if (!prev.has(trackId)) return prev;
+        const next = new Set(prev);
+        next.delete(trackId);
+        return next;
+      });
+      setOpenVstEditors((prev) => {
+        if (!prev.has(trackId)) return prev;
+        const next = new Set(prev);
+        next.delete(trackId);
+        return next;
+      });
       mutateProject(
         (p) => ({
           ...p,
@@ -2657,7 +2697,7 @@ export default function App() {
         }),
         false
       );
-      showToast('Unloaded external VST plugin.');
+      showToast('Unloaded external plugin.');
     },
     [mutateProject, showToast]
   );
@@ -2684,13 +2724,49 @@ export default function App() {
 
   const handleOpenExternalVstEditor = useCallback(
     async (trackId: string) => {
-      const res = await audioEngine.openTrackVstEditor(trackId);
-      if (!res.ok) {
-        showToast(res.error || 'Could not open native plugin editor window.');
+      let alreadyOpening = false;
+      setOpeningVstEditors((prev) => {
+        if (prev.has(trackId)) {
+          alreadyOpening = true;
+          return prev;
+        }
+        const next = new Set(prev);
+        next.add(trackId);
+        return next;
+      });
+      if (alreadyOpening) return;
+
+      try {
+        const res = await audioEngine.openTrackVstEditor(trackId);
+        if (!res.ok) {
+          showToast(res.error || 'Could not open plugin editor window.');
+          return;
+        }
+        setOpenVstEditors((prev) => {
+          const next = new Set(prev);
+          next.add(trackId);
+          return next;
+        });
+      } finally {
+        setOpeningVstEditors((prev) => {
+          const next = new Set(prev);
+          next.delete(trackId);
+          return next;
+        });
       }
     },
     [showToast]
   );
+
+  const handleCloseExternalVstEditor = useCallback(async (trackId: string) => {
+    await audioEngine.closeTrackVstEditor(trackId);
+    setOpenVstEditors((prev) => {
+      if (!prev.has(trackId)) return prev;
+      const next = new Set(prev);
+      next.delete(trackId);
+      return next;
+    });
+  }, []);
 
   const handleUpdateMasterEffects = useCallback(
     (patch: Partial<MasterEffects>) => {
@@ -3515,6 +3591,7 @@ export default function App() {
               mutateProject((p) => ({ ...p, loopStartBeat, loopEndBeat }), false)
             }
             onAddTrack={(type, kind) => handleAddTrack(type, kind)}
+            onRequestAddTrack={() => setShowAddTrackModal(true)}
             onAddGroupTrack={handleAddGroupTrack}
             onAssignTrackToGroup={handleAssignTrackToGroup}
             onUngroupTrack={handleUngroupTrack}
@@ -3754,6 +3831,11 @@ export default function App() {
                         onOpenExternalVstEditor={(tid) => {
                           void handleOpenExternalVstEditor(tid);
                         }}
+                        onCloseExternalVstEditor={(tid) => {
+                          void handleCloseExternalVstEditor(tid);
+                        }}
+                        openingVstEditorTrackIds={openingVstEditors}
+                        openVstEditorTrackIds={openVstEditors}
                         onAddAutomation={handleRequestAddAutomation}
                         onNotify={showToast}
                       />
@@ -3903,10 +3985,7 @@ export default function App() {
             window.hexaUpdater?.downloadUpdate().catch(() => {});
           }}
           onInstallUpdate={() => {
-            saveProjectToStorage(projectRef.current);
-            window.hexaUpdater?.installUpdate().then((res) => {
-              if (res && !res.ok && res.error) showToast(res.error);
-            }).catch(() => {});
+            setShowUpdateConfirm(true);
           }}
           onOpenReleasePage={() => {
             window.hexaUpdater?.openReleasePage().catch(() => {});
@@ -4293,6 +4372,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
+                  if (updateState.status === 'downloaded') {
+                    setShowUpdateConfirm(true);
+                    return;
+                  }
                   setCustomizeTab('updates');
                   setShowCustomize(true);
                 }}
@@ -4304,6 +4387,112 @@ export default function App() {
             </div>
           </div>
         )}
+      {/* Update Restart Confirmation Dialog (Save & Update / Update Without Saving / Cancel) */}
+      {showUpdateConfirm && (
+        <div
+          className="fixed inset-0 z-[160] flex items-center justify-center p-4 backdrop-blur-sm"
+          style={{ backgroundColor: 'rgba(0, 0, 0, 0.62)' }}
+          onClick={() => {
+            if (!isInstallingUpdate) setShowUpdateConfirm(false);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border p-5 text-center shadow-2xl select-none"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 96%, transparent)',
+              borderColor: 'var(--border-strong)',
+              boxShadow: '0 24px 60px rgba(0, 0, 0, 0.64)',
+            }}
+          >
+            <div className="text-[14.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Save Before Updating?
+            </div>
+            <p className="text-[12px] mt-1.5 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              Hexa will close to install{' '}
+              <span style={{ color: 'var(--text-primary)' }}>
+                {updateState?.latestVersion ? `v${updateState.latestVersion}` : 'the update'}
+              </span>
+              . Do you want to save <span style={{ color: 'var(--text-primary)' }}>“{project.name}”</span> first?
+            </p>
+            <div className="flex flex-col gap-2 mt-4">
+              <button
+                type="button"
+                disabled={isInstallingUpdate}
+                onClick={async () => {
+                  setIsInstallingUpdate(true);
+                  try {
+                    handleStop();
+                    saveProjectToStorage(projectRef.current);
+                    await saveProjectToLibrary(projectRef.current);
+                    const res = await window.hexaUpdater?.installUpdate();
+                    setShowUpdateConfirm(false);
+                    if (res && !res.ok && res.error) {
+                      showToast(res.error);
+                    }
+                  } catch {
+                    showToast('Could not launch the update installer.');
+                  } finally {
+                    setIsInstallingUpdate(false);
+                  }
+                }}
+                className="w-full py-2 rounded-lg text-[12px] font-semibold cursor-pointer disabled:opacity-55 transition-opacity hover:opacity-90"
+                style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}
+              >
+                {isInstallingUpdate ? 'Saving & Launching…' : 'Save & Update'}
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isInstallingUpdate}
+                  onClick={() => setShowUpdateConfirm(false)}
+                  className="flex-1 py-1.5 rounded-lg border text-[12px] font-medium cursor-pointer disabled:opacity-55 hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isInstallingUpdate}
+                  onClick={async () => {
+                    setIsInstallingUpdate(true);
+                    try {
+                      handleStop();
+                      const res = await window.hexaUpdater?.installUpdate();
+                      setShowUpdateConfirm(false);
+                      if (res && !res.ok && res.error) {
+                        showToast(res.error);
+                      }
+                    } catch {
+                      showToast('Could not launch the update installer.');
+                    } finally {
+                      setIsInstallingUpdate(false);
+                    }
+                  }}
+                  className="flex-1 py-1.5 rounded-lg border text-[12px] font-semibold cursor-pointer disabled:opacity-55 hover:opacity-90"
+                  style={{
+                    backgroundColor: 'rgba(239, 75, 83, 0.16)',
+                    borderColor: 'rgba(239, 75, 83, 0.5)',
+                    color: '#ff7b82',
+                  }}
+                >
+                  Don&apos;t Save
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      <AddTrackModal
+        open={showAddTrackModal}
+        onClose={() => setShowAddTrackModal(false)}
+        onCreateTrack={(type, kind) => handleAddTrack(type, kind)}
+        onCreateGroupTrack={handleAddGroupTrack}
+      />
     </div>
   );
 }

@@ -1,5 +1,4 @@
 const { app, shell } = require('electron');
-const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const https = require('https');
@@ -298,7 +297,7 @@ function parseChecksumForFile(checksumText, fileName) {
   return null;
 }
 
-function createUpdater({ getMainWindow }) {
+function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
   const settingsPath = path.join(app.getPath('userData'), 'updater-settings.json');
   const bundledSourcePath = path.join(__dirname, 'release-source.json');
 
@@ -589,15 +588,31 @@ function createUpdater({ getMainWindow }) {
 
     try {
       if (process.platform === 'win32') {
-        const child = spawn(filePath, [], {
-          detached: true,
-          stdio: 'ignore',
-          shell: false,
-        });
-        child.unref();
+        // Use shell.openPath (ShellExecuteExW) so Windows handles UAC elevation for per-machine NSIS installers
+        // instead of child_process.spawn(), which throws EACCES (ERROR_ELEVATION_REQUIRED).
+        const openErr = await shell.openPath(filePath);
+        if (openErr) {
+          try {
+            shell.showItemInFolder(filePath);
+          } catch {
+            // ignore
+          }
+          return {
+            ok: false,
+            error: `Could not launch installer automatically (${openErr}). Opened its folder so you can run it directly.`,
+          };
+        }
+
         setTimeout(() => {
+          try {
+            if (typeof onBeforeQuitForUpdate === 'function') {
+              onBeforeQuitForUpdate();
+            }
+          } catch {
+            // ignore
+          }
           app.quit();
-        }, 400);
+        }, 650);
         return { ok: true, mode: 'installer-launched' };
       }
 
@@ -608,6 +623,11 @@ function createUpdater({ getMainWindow }) {
       }
       return { ok: true, mode: 'dmg-opened' };
     } catch (err) {
+      try {
+        shell.showItemInFolder(filePath);
+      } catch {
+        // ignore
+      }
       return { ok: false, error: err?.message || 'Failed to launch the installer.' };
     }
   }

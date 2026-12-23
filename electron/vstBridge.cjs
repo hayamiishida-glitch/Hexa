@@ -412,7 +412,7 @@ class JuceHostClient {
           const detail = err?.message || String(err);
           this.lastError = detail;
           console.error('[HexaNativeHost] spawn error:', detail);
-          this._rejectAll(new Error(`JUCE native host failed to start: ${detail}`));
+          this._rejectAll(new Error(`Plugin host failed to start: ${detail}`));
           this.proc = null;
           settle(false);
         });
@@ -420,7 +420,7 @@ class JuceHostClient {
           this.lastExitCode = code;
           const why = signal ? `signal ${signal}` : `code ${code}`;
           const extra = this.lastStderr ? ` (${this.lastStderr.slice(0, 160)})` : '';
-          this._rejectAll(new Error(`JUCE native host exited (${why})${extra}`));
+          this._rejectAll(new Error(`Plugin host exited (${why})${extra}`));
           this.proc = null;
           settle(false);
         });
@@ -451,14 +451,14 @@ class JuceHostClient {
   async send(cmd, body = {}, timeoutMs = 20000) {
     const ok = await this.ensureStarted();
     if (!ok || !this.isRunning()) {
-      throw new Error(this.describeFailure('Hexa Native Host (JUCE) could not start'));
+      throw new Error(this.describeFailure('Hexa plugin host could not start'));
     }
     const id = this.nextReqId++;
     const line = JSON.stringify({ id, cmd, ...body }) + '\n';
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(this.describeFailure(`JUCE host request timed out (cmd=${cmd})`)));
+        reject(new Error(this.describeFailure(`Plugin host request timed out (cmd=${cmd})`)));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
@@ -487,7 +487,7 @@ class JuceHostClient {
       this.rl.close();
       this.rl = null;
     }
-    this._rejectAll(new Error('JUCE native host shut down'));
+    this._rejectAll(new Error('Plugin host shut down'));
     setTimeout(() => {
       try {
         if (!p.killed) p.kill();
@@ -507,6 +507,9 @@ function createVstBridgeManager() {
   let nextPublicId = 1;
   // publicId -> { backend: 'juce' | 'binary', nativeId: number, format: string }
   const instanceMap = new Map();
+  // Deduplicate in-flight editor launches so spam clicks never open duplicate plugin windows
+  const inFlightEditorOpens = new Map();
+  const openEditorIds = new Set();
 
   function refreshClients() {
     if (!juceClient) {
@@ -577,7 +580,7 @@ function createVstBridgeManager() {
         capabilities: Array.from(caps),
         reason: available
           ? null
-          : 'No native C++ VST host binary found. Build native-host (JUCE) or native/hexa-vst-bridge.',
+          : 'Plugin host service is not installed in this build.',
       };
     },
 
@@ -611,7 +614,7 @@ function createVstBridgeManager() {
         return {
           ok: false,
           error:
-            'Native C++ VST host binary is not installed in this build. Install the Hexa desktop release or build native-host / native/hexa-vst-bridge.',
+            'Plugin host service is not installed in this build. Please install the latest Hexa desktop release.',
         };
       }
 
@@ -649,9 +652,12 @@ function createVstBridgeManager() {
     },
 
     async unloadPlugin(instanceId) {
-      const ref = instanceMap.get(Number(instanceId));
+      const numericId = Number(instanceId);
+      const ref = instanceMap.get(numericId);
       if (!ref) return { ok: true };
-      instanceMap.delete(Number(instanceId));
+      instanceMap.delete(numericId);
+      openEditorIds.delete(numericId);
+      inFlightEditorOpens.delete(numericId);
       try {
         if (ref.backend === 'juce' && juceClient) {
           return await juceClient.send('unload', { instanceId: ref.nativeId }, 5000);
@@ -705,7 +711,7 @@ function createVstBridgeManager() {
               right: Float32Array.from(res.right),
             };
           }
-          return { ok: false, error: res?.error || 'JUCE process_audio failed' };
+          return { ok: false, error: res?.error || 'Plugin audio processing failed.' };
         }
       } catch (err) {
         return { ok: false, error: err?.message || String(err) };
@@ -771,23 +777,41 @@ function createVstBridgeManager() {
     },
 
     async openEditor(instanceId) {
-      const ref = instanceMap.get(Number(instanceId));
+      const numericId = Number(instanceId);
+      const ref = instanceMap.get(numericId);
       if (!ref) return { ok: false, error: 'Plugin instance not loaded' };
-      try {
-        if (ref.backend === 'juce' && juceClient) {
-          return await juceClient.send('open_editor', { instanceId: ref.nativeId }, 10000);
+      const existingPromise = inFlightEditorOpens.get(numericId);
+      if (existingPromise) return existingPromise;
+
+      const task = (async () => {
+        try {
+          let res;
+          if (ref.backend === 'juce' && juceClient) {
+            res = await juceClient.send('open_editor', { instanceId: ref.nativeId }, 15000);
+          } else if (ref.backend === 'binary' && binaryClient) {
+            res = await binaryClient.sendJson(MSG.OPEN_EDITOR, ref.nativeId, {}, 15000);
+          } else {
+            return { ok: false, error: 'Plugin host unavailable' };
+          }
+          if (res?.ok) {
+            openEditorIds.add(numericId);
+          }
+          return res;
+        } catch (err) {
+          return { ok: false, error: err?.message || String(err) };
+        } finally {
+          inFlightEditorOpens.delete(numericId);
         }
-        if (ref.backend === 'binary' && binaryClient) {
-          return await binaryClient.sendJson(MSG.OPEN_EDITOR, ref.nativeId, {}, 10000);
-        }
-      } catch (err) {
-        return { ok: false, error: err?.message || String(err) };
-      }
-      return { ok: false, error: 'Bridge unavailable' };
+      })();
+
+      inFlightEditorOpens.set(numericId, task);
+      return task;
     },
 
     async closeEditor(instanceId) {
-      const ref = instanceMap.get(Number(instanceId));
+      const numericId = Number(instanceId);
+      const ref = instanceMap.get(numericId);
+      openEditorIds.delete(numericId);
       if (!ref) return { ok: true };
       try {
         if (ref.backend === 'juce' && juceClient) {
@@ -846,7 +870,7 @@ function createVstBridgeManager() {
     async scanNativePlugins(folders = []) {
       refreshClients();
       if (!juceClient) {
-        return { ok: false, plugins: [], error: 'JUCE native host is not installed in this build.' };
+        return { ok: false, plugins: [], error: 'Plugin scanner host is not installed in this build.' };
       }
       try {
         return await juceClient.send('scan', { folders }, 60000);
@@ -858,7 +882,7 @@ function createVstBridgeManager() {
     async listAudioDevices() {
       refreshClients();
       if (!juceClient) {
-        return { ok: false, deviceTypes: [], error: 'JUCE native audio engine is not installed.' };
+        return { ok: false, deviceTypes: [], error: 'Audio device engine is not installed.' };
       }
       try {
         return await juceClient.send('list_audio_devices', {}, 8000);
@@ -870,7 +894,7 @@ function createVstBridgeManager() {
     async setAudioDevice(opts = {}) {
       refreshClients();
       if (!juceClient) {
-        return { ok: false, error: 'JUCE native audio engine is not installed.' };
+        return { ok: false, error: 'Audio device engine is not installed.' };
       }
       try {
         return await juceClient.send('set_audio_device', opts, 8000);
@@ -895,6 +919,8 @@ function createVstBridgeManager() {
 
     shutdown() {
       instanceMap.clear();
+      openEditorIds.clear();
+      inFlightEditorOpens.clear();
       if (juceClient) {
         juceClient.shutdown();
         juceClient = null;

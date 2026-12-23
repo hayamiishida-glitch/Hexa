@@ -166,7 +166,7 @@ export async function queryVstBridgeStatus(): Promise<VstBridgeStatusSnapshot> {
       platform: 'web',
       arch: 'wasm',
       capabilities: [],
-      reason: 'Native C++ VST2/VST3/AU bridging runs inside the Hexa desktop application.',
+      reason: 'External VST2/VST3/AU plugins run inside the Hexa desktop app.',
     };
   }
   try {
@@ -186,7 +186,7 @@ export async function queryVstBridgeStatus(): Promise<VstBridgeStatusSnapshot> {
       platform: 'desktop',
       arch: 'x64',
       capabilities: [],
-      reason: err instanceof Error ? err.message : 'Unable to reach C++ VST bridge',
+      reason: err instanceof Error ? err.message : 'Unable to reach plugin host.',
     };
   }
 }

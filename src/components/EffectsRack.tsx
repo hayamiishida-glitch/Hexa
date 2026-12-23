@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ExternalLink, Minimize2, Plus, Power, RotateCcw, Sliders, Trash2, X } from 'lucide-react';
+import { Check, ExternalLink, Loader2, Minimize2, Plus, Power, RotateCcw, Sliders, Trash2, X } from 'lucide-react';
 import {
   AutomationParamId,
   EQEffect,
@@ -33,6 +33,9 @@ interface EffectsRackProps {
   onRemoveExternalVst?: (trackId: string) => void;
   onSetExternalVstParam?: (trackId: string, paramId: number, value: number) => void;
   onOpenExternalVstEditor?: (trackId: string) => void;
+  onCloseExternalVstEditor?: (trackId: string) => void;
+  openingVstEditorTrackIds?: Set<string>;
+  openVstEditorTrackIds?: Set<string>;
   onAddAutomation?: (trackId: string, param: AutomationParamId, currentNorm: number) => void;
   onNotify?: (msg: string) => void;
 }
@@ -2352,6 +2355,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   onRemoveExternalVst,
   onSetExternalVstParam,
   onOpenExternalVstEditor,
+  onCloseExternalVstEditor,
+  openingVstEditorTrackIds,
+  openVstEditorTrackIds,
   onAddAutomation,
 }) => {
   const activeTarget = target === 'master' || !track ? 'master' : 'track';
@@ -3047,7 +3053,15 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                       </span>
                     </div>
                     <div className="text-[10px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                      {externalVst.vendor} · {externalVst.bridgeStatus === 'active' ? 'Native C++ Active' : externalVst.bridgeStatus === 'loading' ? 'Loading…' : externalVst.bridgeStatus === 'error' ? 'Load Error' : 'Desktop Required'}
+                      {externalVst.vendor} ·{' '}
+                      {externalVst.isInstrument ? 'Instrument · ' : 'FX · '}
+                      {externalVst.bridgeStatus === 'active'
+                        ? 'Active'
+                        : externalVst.bridgeStatus === 'loading'
+                        ? 'Loading…'
+                        : externalVst.bridgeStatus === 'error'
+                        ? 'Load Error'
+                        : 'Desktop Required'}
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
@@ -3072,22 +3086,60 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={externalVst.bridgeStatus !== 'active'}
-                    onClick={() => onOpenExternalVstEditor?.(track.id)}
-                    className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-semibold cursor-pointer disabled:opacity-45 hover:bg-[var(--bg-hover)] transition-colors"
-                    style={{
-                      backgroundColor: 'var(--bg-surface)',
-                      borderColor: 'var(--border-strong)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    <ExternalLink size={12} style={{ color: 'var(--accent)' }} />
-                    <span>Open Plugin UI</span>
-                  </button>
-                </div>
+                {(() => {
+                  const isOpeningUi = Boolean(openingVstEditorTrackIds?.has(track.id));
+                  const isUiOpen = Boolean(openVstEditorTrackIds?.has(track.id));
+                  return (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={externalVst.bridgeStatus !== 'active' || isOpeningUi}
+                        onClick={() => {
+                          if (isOpeningUi) return;
+                          onOpenExternalVstEditor?.(track.id);
+                        }}
+                        className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-semibold cursor-pointer disabled:opacity-55 disabled:cursor-wait hover:bg-[var(--bg-hover)] transition-colors"
+                        style={{
+                          backgroundColor: isUiOpen ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                          borderColor: isUiOpen ? 'var(--accent)' : 'var(--border-strong)',
+                          color: isUiOpen ? 'var(--accent)' : 'var(--text-primary)',
+                        }}
+                        title={
+                          isOpeningUi
+                            ? 'Opening plugin editor window…'
+                            : isUiOpen
+                            ? 'Bring the open plugin window to front'
+                            : 'Open plugin editor window'
+                        }
+                      >
+                        {isOpeningUi ? (
+                          <Loader2 size={12} className="animate-spin" style={{ color: 'var(--accent)' }} />
+                        ) : (
+                          <ExternalLink size={12} style={{ color: 'var(--accent)' }} />
+                        )}
+                        <span>
+                          {isOpeningUi ? 'Opening Plugin UI…' : isUiOpen ? 'Plugin UI Open' : 'Open Plugin UI'}
+                        </span>
+                      </button>
+                      {isUiOpen && !isOpeningUi && onCloseExternalVstEditor && (
+                        <button
+                          type="button"
+                          onClick={() => onCloseExternalVstEditor(track.id)}
+                          className="p-1.5 rounded-md border hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-muted)',
+                          }}
+                          title="Close plugin UI window"
+                          aria-label="Close plugin UI window"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {externalVst.bridgeError && (
                   <div
@@ -3106,8 +3158,8 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                   {(externalVst.params ?? []).length === 0 ? (
                     <div className="text-[10px] py-2" style={{ color: 'var(--text-muted)' }}>
                       {externalVst.bridgeStatus === 'active'
-                        ? 'No exposed automation parameters. Use “Open Plugin UI” to control the native plugin window.'
-                        : 'Parameters populate automatically when the native C++ plugin loads.'}
+                        ? 'No exposed automation parameters. Use “Open Plugin UI” to control the plugin window.'
+                        : 'Parameters populate automatically when the plugin loads.'}
                     </div>
                   ) : (
                     (externalVst.params ?? []).slice(0, 16).map((param) => (

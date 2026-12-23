@@ -67,7 +67,7 @@ import {
 import { FloatingScrollbar } from './FloatingScrollbar';
 import { LevelMeter } from './LevelMeter';
 import { AutomationLaneView } from './AutomationLaneView';
-import { audioEngine } from '../audio/engine';
+import { audioEngine, getTrackPrimaryOutputTarget, wouldCreateRoutingCycle } from '../audio/engine';
 
 interface LiveTakeInfo {
   trackId: string;
@@ -140,6 +140,7 @@ interface ArrangementViewProps {
   onSeek: (beat: number) => void;
   onUpdateLoop: (startBeat: number, endBeat: number) => void;
   onAddTrack: (type: TrackType, instrument?: InstrumentKind) => void;
+  onRequestAddTrack?: () => void;
   onAddGroupTrack?: (memberTrackIds?: string[]) => void;
   onAssignTrackToGroup?: (trackId: string, groupId: string | null) => void;
   onUngroupTrack?: (groupTrackId: string) => void;
@@ -197,6 +198,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   onSeek,
   onUpdateLoop,
   onAddTrack,
+  onRequestAddTrack,
   onAddGroupTrack,
   onAssignTrackToGroup,
   onUngroupTrack,
@@ -949,7 +951,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
 
   const rowHeight =
     prefs.density === 'compact' ? 54 : prefs.density === 'spacious' ? 84 : 68;
-  const expandedExtraHeight = 96;
+  const expandedExtraHeight = 122;
   const getMainTrackHeight = (trackId: string) =>
     expandedTrackIds[trackId] ? rowHeight + expandedExtraHeight : rowHeight;
   const getTrackHeight = (trackId: string) =>
@@ -2403,7 +2405,76 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                         </div>
                       </div>
 
-                      {/* Row 3: Track Color Swatches + Quick Action */}
+                      {/* Row 3: Bus Input & Output Audio Routing */}
+                      <div className="flex items-center gap-1">
+                        {!isGroup && (
+                          <select
+                            value={track.inputBus || 'default'}
+                            onChange={(e) => onUpdateTrack(track.id, { inputBus: e.target.value })}
+                            className="flex-1 min-w-0 rounded-[3px] border px-1 py-0.5 font-mono text-[8.5px] outline-none cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-secondary)',
+                            }}
+                            title="Track input bus"
+                            aria-label={`Input bus for ${track.name}`}
+                          >
+                            <option value="default" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                              In: {track.type === 'audio' ? 'Default Mic' : 'All MIDI'}
+                            </option>
+                            {track.type === 'audio' ? (
+                              <>
+                                <option value="in-1" style={{ backgroundColor: 'var(--bg-surface)' }}>In 1 (Mono)</option>
+                                <option value="in-2" style={{ backgroundColor: 'var(--bg-surface)' }}>In 2 (Mono)</option>
+                                <option value="in-1-2" style={{ backgroundColor: 'var(--bg-surface)' }}>In 1-2 (Stereo)</option>
+                              </>
+                            ) : (
+                              <option value="midi-all" style={{ backgroundColor: 'var(--bg-surface)' }}>In: USB MIDI</option>
+                            )}
+                            {project.tracks
+                              .filter((tr) => tr.id !== track.id)
+                              .map((tr) => (
+                                <option key={tr.id} value={`track:${tr.id}`} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                                  Rec: {tr.name}
+                                </option>
+                              ))}
+                          </select>
+                        )}
+                        <select
+                          value={getTrackPrimaryOutputTarget(track)}
+                          onChange={(e) => {
+                            const nextVal = e.target.value || 'master';
+                            const destTrack = project.tracks.find((tr) => tr.id === nextVal);
+                            onUpdateTrack(track.id, {
+                              outputTarget: nextVal,
+                              groupId: destTrack?.type === 'group' ? destTrack.id : null,
+                            });
+                          }}
+                          className="flex-1 min-w-0 rounded-[3px] border px-1 py-0.5 font-mono text-[8.5px] outline-none cursor-pointer"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                          title="Track output destination"
+                          aria-label={`Output routing for ${track.name}`}
+                        >
+                          <option value="master" style={{ backgroundColor: 'var(--bg-surface)' }}>Out: Master</option>
+                          {project.tracks
+                            .filter(
+                              (dest) =>
+                                dest.id !== track.id && !wouldCreateRoutingCycle(project.tracks, track.id, dest.id)
+                            )
+                            .map((dest) => (
+                              <option key={dest.id} value={dest.id} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                                → {dest.name}{dest.type === 'group' ? ' (Bus)' : ''}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+
+                      {/* Row 4: Track Color Swatches + Quick Action */}
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1">
                           {TRACK_COLORS.slice(0, 6).map((c) => (
@@ -2634,7 +2705,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               }}
             >
               <button
-                onClick={() => onAddTrack('midi', 'poly-synth')}
+                onClick={() => (onRequestAddTrack ? onRequestAddTrack() : onAddTrack('midi', 'poly-synth'))}
                 className="flex-1 flex items-center justify-center gap-1 h-10 text-[11.5px] font-medium hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
                 style={{ color: 'var(--text-muted)' }}
               >

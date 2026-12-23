@@ -814,7 +814,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             borderColor: 'var(--border-subtle)',
             color: 'var(--text-secondary)',
           }}
-          title={`CPU / DSP load: ${cpuPercent.toFixed(0)}%${ramUsedMB > 0 ? ` · RAM: ${ramUsedMB >= 1024 ? `${(ramUsedMB / 1024).toFixed(1)} GB` : `${ramUsedMB} MB`}${ramTotalMB > 0 ? ` / ${(ramTotalMB / 1024).toFixed(0)} GB` : ''}` : ''}`}
+          title={`Hexa CPU: ${cpuPercent.toFixed(0)}%${ramUsedMB > 0 ? ` · Hexa RAM: ${ramUsedMB >= 1024 ? `${(ramUsedMB / 1024).toFixed(2)} GB` : `${ramUsedMB} MB`}` : ''}`}
         >
           <span className="flex items-center gap-1" style={{ color: cpuPercent > 75 ? '#f06a71' : 'var(--text-secondary)' }}>
             <Cpu size={11} style={{ color: cpuPercent > 75 ? '#f06a71' : 'var(--accent)' }} />

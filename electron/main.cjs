@@ -19,42 +19,36 @@ let vstBridgeManager = null;
 let allowForceClose = false;
 const isMac = process.platform === 'darwin';
 
-let prevCpuTotals = null;
-function sampleCpuTotals() {
-  const cpus = os.cpus();
-  let idle = 0;
-  let total = 0;
-  for (const cpu of cpus) {
-    const t = cpu.times;
-    idle += t.idle;
-    total += t.user + t.nice + t.sys + t.idle + t.irq;
-  }
-  return { idle, total };
-}
-
 function getSystemStats() {
-  const now = sampleCpuTotals();
-  let systemCpuPercent = 0;
-  if (prevCpuTotals) {
-    const idleDelta = Math.max(0, now.idle - prevCpuTotals.idle);
-    const totalDelta = Math.max(1, now.total - prevCpuTotals.total);
-    systemCpuPercent = Math.round(((totalDelta - idleDelta) / totalDelta) * 100);
-  } else {
-    systemCpuPercent = Math.min(100, Math.round(process.getCPUUsage().percentCPUUsage * 10));
-  }
-  prevCpuTotals = now;
+  const cpuCount = Math.max(1, os.cpus().length);
+  let hexaCpuSum = 0;
+  let hexaWorkingSetKB = 0;
 
-  const totalMemBytes = os.totalmem();
-  const freeMemBytes = os.freemem();
-  const usedMemBytes = Math.max(0, totalMemBytes - freeMemBytes);
-  const appRssBytes = process.memoryUsage().rss;
+  try {
+    const metrics = app.getAppMetrics();
+    for (const proc of metrics) {
+      if (proc && proc.cpu && Number.isFinite(proc.cpu.percentCPUUsage)) {
+        hexaCpuSum += Math.max(0, proc.cpu.percentCPUUsage);
+      }
+      if (proc && proc.memory && Number.isFinite(proc.memory.workingSetSize)) {
+        hexaWorkingSetKB += Math.max(0, proc.memory.workingSetSize);
+      }
+    }
+  } catch {
+    hexaCpuSum = Math.max(0, process.getCPUUsage().percentCPUUsage || 0);
+    hexaWorkingSetKB = Math.round(process.memoryUsage().rss / 1024);
+  }
+
+  const appMemoryMB = Math.round(hexaWorkingSetKB / 1024);
+  const totalMemMB = Math.round(os.totalmem() / (1024 * 1024));
+  const hexaCpuPercent = Math.round(hexaCpuSum / cpuCount);
 
   return {
-    cpuPercent: Math.max(0, Math.min(100, systemCpuPercent)),
-    ramUsedMB: Math.round(usedMemBytes / (1024 * 1024)),
-    ramTotalMB: Math.round(totalMemBytes / (1024 * 1024)),
-    ramPercent: totalMemBytes > 0 ? Math.round((usedMemBytes / totalMemBytes) * 100) : 0,
-    appMemoryMB: Math.round(appRssBytes / (1024 * 1024)),
+    cpuPercent: Math.max(0, Math.min(100, hexaCpuPercent)),
+    ramUsedMB: appMemoryMB,
+    ramTotalMB: totalMemMB,
+    ramPercent: totalMemMB > 0 ? Math.min(100, Math.round((appMemoryMB / totalMemMB) * 100)) : 0,
+    appMemoryMB,
   };
 }
 
@@ -354,7 +348,14 @@ if (hasSingleInstanceLock) {
     ipcMain.handle('hexa-vst:list-audio-devices', () => vstBridgeManager.listAudioDevices());
     ipcMain.handle('hexa-vst:set-audio-device', (_e, opts) => vstBridgeManager.setAudioDevice(opts));
 
-    updater = createUpdater({ getMainWindow: () => mainWindow });
+    updater = createUpdater({
+      getMainWindow: () => mainWindow,
+      onBeforeQuitForUpdate: () => {
+        allowForceClose = true;
+        if (updater && updater.stopScheduledChecks) updater.stopScheduledChecks();
+        if (vstBridgeManager) vstBridgeManager.shutdown();
+      },
+    });
 
     ipcMain.handle('hexa-updater:get-state', () => updater.getState());
     ipcMain.handle('hexa-updater:check', () => updater.checkForUpdates({ silent: false }));

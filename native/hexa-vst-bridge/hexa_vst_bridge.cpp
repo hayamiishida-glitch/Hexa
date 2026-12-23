@@ -993,13 +993,15 @@ public:
     }
 #if defined(_WIN32)
     if (editorThread_.joinable()) {
-      outW = editorW_;
-      outH = editorH_;
-      if (editorHwnd_) {
+      if (editorHwnd_ && IsWindow(editorHwnd_)) {
+        outW = editorW_;
+        outH = editorH_;
         ShowWindow(editorHwnd_, SW_SHOW);
         SetForegroundWindow(editorHwnd_);
+        return true;
       }
-      return true;
+      editorStop_.store(true);
+      editorThread_.join();
     }
     editorReady_.store(false);
     editorStop_.store(false);
@@ -1516,13 +1518,15 @@ public:
     }
 #if defined(_WIN32)
     if (editorThread_.joinable()) {
-      outW = plugFrame_.width;
-      outH = plugFrame_.height;
-      if (plugFrame_.hwnd) {
+      if (plugFrame_.hwnd && IsWindow(plugFrame_.hwnd)) {
+        outW = plugFrame_.width;
+        outH = plugFrame_.height;
         ShowWindow(plugFrame_.hwnd, SW_SHOW);
         SetForegroundWindow(plugFrame_.hwnd);
+        return true;
       }
-      return true;
+      editorStop_.store(true);
+      editorThread_.join();
     }
     editorReady_.store(false);
     editorStop_.store(false);
