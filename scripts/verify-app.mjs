@@ -56,6 +56,7 @@ const requiredFiles = [
   'vite.config.ts',
   'electron/main.cjs',
   'electron/preload.cjs',
+  'electron/updater.cjs',
   'electron/icons/icon.ico',
   'electron/icons/icon.png',
   'electron-builder.yml',
@@ -237,6 +238,8 @@ if (exists('electron/main.cjs')) {
     ['did-fail-load', 'did-fail-load error handler present'],
     ['render-process-gone', 'render-process-gone recovery handler present'],
     ['process.resourcesPath', 'Packaged extraResources icon fallback present'],
+    ['hexa-updater:check', 'GitHub Releases update check IPC handler registered'],
+    ['scheduleStartupCheck', 'Automatic startup update check scheduled'],
   ];
   for (const [token, desc] of requiredTokens) {
     if (mainCjs.includes(token)) {
@@ -244,6 +247,24 @@ if (exists('electron/main.cjs')) {
     } else {
       fail(`electron/main.cjs missing: ${token} (${desc})`);
     }
+  }
+}
+
+if (exists('electron/preload.cjs')) {
+  const preloadCjs = readText('electron/preload.cjs');
+  if (preloadCjs.includes('hexaUpdater') && preloadCjs.includes('hexa-updater:download')) {
+    pass('Preload script exposes window.hexaUpdater bridge');
+  } else {
+    fail('electron/preload.cjs missing window.hexaUpdater bridge');
+  }
+}
+
+if (exists('electron/updater.cjs')) {
+  const updaterCjs = readText('electron/updater.cjs');
+  if (updaterCjs.includes('ALLOWED_HOSTS') && updaterCjs.includes('SHA256SUMS.TXT') && updaterCjs.includes('compareSemver')) {
+    pass('Updater validates HTTPS hosts, compares SemVer/prereleases, and verifies SHA-256');
+  } else {
+    fail('electron/updater.cjs missing host allowlist, SemVer comparison, or SHA-256 verification');
   }
 }
 

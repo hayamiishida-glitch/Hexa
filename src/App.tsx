@@ -63,7 +63,7 @@ import { InstrumentPanel } from './components/InstrumentPanel';
 import { EffectsRack } from './components/EffectsRack';
 import { MixerView } from './components/MixerView';
 import { MasterOutputBar } from './components/MasterOutputBar';
-import { CustomizeModal } from './components/CustomizeModal';
+import { CustomizeModal, PrefTab } from './components/CustomizeModal';
 import { ExportModal } from './components/ExportModal';
 import { ProjectModal } from './components/ProjectModal';
 
@@ -115,6 +115,9 @@ export default function App() {
   });
 
   const [showCustomize, setShowCustomize] = useState(false);
+  const [customizeTab, setCustomizeTab] = useState<PrefTab>('general');
+  const [updateState, setUpdateState] = useState<HexaUpdateState | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [showProject, setShowProject] = useState(false);
   const [isWindowMinimized, setIsWindowMinimized] = useState(false);
@@ -184,6 +187,22 @@ export default function App() {
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  // Subscribe to GitHub Releases desktop updater when running inside Electron
+  useEffect(() => {
+    const bridge = window.hexaUpdater;
+    if (!bridge) return;
+    bridge.getState().then((s) => setUpdateState(s)).catch(() => {});
+    const offState = bridge.onStateChange((s) => setUpdateState(s));
+    const offOpen = bridge.onOpenUpdates(() => {
+      setCustomizeTab('updates');
+      setShowCustomize(true);
+    });
+    return () => {
+      offState();
+      offOpen();
+    };
   }, []);
 
   // Apply theme & accent onto root element
@@ -1783,7 +1802,22 @@ export default function App() {
           setPrefs((p) => ({ ...p, showBottomDock: !p.showBottomDock }))
         }
         onToggleBrowser={() => setPrefs((p) => ({ ...p, showBrowser: !p.showBrowser }))}
-        onOpenCustomize={() => setShowCustomize(true)}
+        onOpenCustomize={() => {
+          setCustomizeTab('general');
+          setShowCustomize(true);
+        }}
+        onOpenUpdates={
+          window.hexaUpdater
+            ? () => {
+                setCustomizeTab('updates');
+                setShowCustomize(true);
+              }
+            : undefined
+        }
+        updateAvailable={
+          updateState?.status === 'available' || updateState?.status === 'downloaded'
+        }
+        appVersion={updateState?.currentVersion}
         onOpenExport={() => setShowExport(true)}
         onOpenProjectMenu={() => setShowProject(true)}
         onImportAudio={() => globalAudioFileRef.current?.click()}
@@ -2209,6 +2243,29 @@ export default function App() {
       {showCustomize && (
         <CustomizeModal
           prefs={prefs}
+          initialTab={customizeTab}
+          updateState={updateState}
+          onCheckUpdates={() => {
+            window.hexaUpdater?.checkForUpdates().catch(() => {});
+          }}
+          onDownloadUpdate={() => {
+            window.hexaUpdater?.downloadUpdate().catch(() => {});
+          }}
+          onInstallUpdate={() => {
+            saveProjectToStorage(projectRef.current);
+            window.hexaUpdater?.installUpdate().then((res) => {
+              if (res && !res.ok && res.error) showToast(res.error);
+            }).catch(() => {});
+          }}
+          onOpenReleasePage={() => {
+            window.hexaUpdater?.openReleasePage().catch(() => {});
+          }}
+          onUpdateConfig={async (cfg) => {
+            if (!window.hexaUpdater) return { ok: false, error: 'Updater unavailable' };
+            const res = await window.hexaUpdater.updateConfig(cfg);
+            if (res?.state) setUpdateState(res.state);
+            return { ok: Boolean(res?.ok), error: res?.error };
+          }}
           onChange={(patch) => setPrefs((p) => ({ ...p, ...patch }))}
           onClose={() => setShowCustomize(false)}
         />
@@ -2386,6 +2443,57 @@ export default function App() {
           </div>
         </div>
       )}
+      {updateState &&
+        (updateState.status === 'available' || updateState.status === 'downloaded') &&
+        updateState.latestVersion &&
+        dismissedUpdateVersion !== updateState.latestVersion &&
+        !showCustomize && (
+          <div
+            className="fixed bottom-4 right-4 z-[90] w-72 p-3 rounded-xl border shadow-2xl"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--accent)',
+              boxShadow: '0 14px 36px rgba(0, 0, 0, 0.5)',
+            }}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  {updateState.status === 'downloaded'
+                    ? `Hexa v${updateState.latestVersion} ready`
+                    : `Hexa v${updateState.latestVersion} available`}
+                </div>
+                <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                  {updateState.status === 'downloaded'
+                    ? 'Save your session and launch the installer.'
+                    : `Current version: v${updateState.currentVersion}`}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDismissedUpdateVersion(updateState.latestVersion)}
+                className="text-[11px] px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                style={{ color: 'var(--text-muted)' }}
+                aria-label="Dismiss update notice"
+              >
+                Later
+              </button>
+            </div>
+            <div className="flex items-center gap-2 mt-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomizeTab('updates');
+                  setShowCustomize(true);
+                }}
+                className="flex-1 py-1.5 rounded-md text-[11.5px] font-semibold cursor-pointer"
+                style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}
+              >
+                {updateState.status === 'downloaded' ? 'Install Update' : 'Review & Update'}
+              </button>
+            </div>
+          </div>
+        )}
     </div>
   );
 }

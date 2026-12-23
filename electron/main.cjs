@@ -1,12 +1,14 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, systemPreferences } = require('electron');
 const fs = require('fs');
 const path = require('path');
+const { createUpdater } = require('./updater.cjs');
 
 app.setName('Hexa');
 // Allow Web Audio playback and previews without gesture blocks in the desktop app.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 let mainWindow = null;
+let updater = null;
 const isMac = process.platform === 'darwin';
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -57,6 +59,17 @@ function setupAppMenu() {
       label: app.name,
       submenu: [
         { role: 'about' },
+        {
+          label: 'Check for Updates…',
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('hexa-updater:open-updates');
+            }
+            if (updater) {
+              updater.checkForUpdates({ silent: false }).catch(() => {});
+            }
+          },
+        },
         { type: 'separator' },
         { role: 'hide' },
         { role: 'hideOthers' },
@@ -228,8 +241,18 @@ if (hasSingleInstanceLock) {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
     });
 
+    updater = createUpdater({ getMainWindow: () => mainWindow });
+
+    ipcMain.handle('hexa-updater:get-state', () => updater.getState());
+    ipcMain.handle('hexa-updater:check', () => updater.checkForUpdates({ silent: false }));
+    ipcMain.handle('hexa-updater:download', () => updater.downloadUpdate());
+    ipcMain.handle('hexa-updater:install', () => updater.installUpdate());
+    ipcMain.handle('hexa-updater:open-release', () => updater.openReleasePage());
+    ipcMain.handle('hexa-updater:update-config', (_event, cfg) => updater.updateConfig(cfg));
+
     setupAppMenu();
     createWindow();
+    updater.scheduleStartupCheck();
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {

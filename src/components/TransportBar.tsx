@@ -14,6 +14,7 @@ import {
   Music2,
   Plus,
   ChevronDown,
+  RefreshCw,
 } from 'lucide-react';
 import { ProjectData, ScaleId, WorkspacePreferences } from '../types/daw';
 import { beatsToSeconds, formatBarBeatTick, formatTimeMMSS, NOTE_NAMES } from '../utils/music';
@@ -70,6 +71,9 @@ interface TransportBarProps {
   onToggleBottomDock: () => void;
   onToggleBrowser: () => void;
   onOpenCustomize: () => void;
+  onOpenUpdates?: () => void;
+  updateAvailable?: boolean;
+  appVersion?: string;
   onOpenExport: () => void;
   onOpenProjectMenu: () => void;
   onImportAudio?: () => void;
@@ -98,6 +102,9 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onToggleBottomDock,
   onToggleBrowser,
   onOpenCustomize,
+  onOpenUpdates,
+  updateAvailable = false,
+  appVersion,
   onOpenExport,
   onOpenProjectMenu,
   onImportAudio,
@@ -281,6 +288,14 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             >
               Hexa
             </span>
+            {updateAvailable && (
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ backgroundColor: 'var(--accent)' }}
+                title="Update available"
+                aria-label="Update available"
+              />
+            )}
             <ChevronDown
               size={12}
               style={{
@@ -311,7 +326,9 @@ export const TransportBar: React.FC<TransportBarProps> = ({
                   style={{ color: 'var(--text-muted)' }}
                 >
                   <span>Hexa Studio</span>
-                  <span className="font-mono text-[9px] opacity-75">v0.1 Alpha</span>
+                  <span className="font-mono text-[9px] opacity-75">
+                    {appVersion ? `v${appVersion}` : 'v0.1 Alpha'}
+                  </span>
                 </div>
                 <button
                   role="menuitem"
@@ -367,6 +384,28 @@ export const TransportBar: React.FC<TransportBarProps> = ({
                   </div>
                 </button>
                 <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+                {onOpenUpdates && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setShowHexaMenu(false);
+                      onOpenUpdates();
+                    }}
+                    className="flex items-center justify-between gap-2 w-full px-2.5 py-1.5 rounded-md text-[12px] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors text-left"
+                    style={{ color: updateAvailable ? 'var(--accent)' : 'var(--text-secondary)' }}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <RefreshCw size={13} />
+                      <span>{updateAvailable ? 'Update Available…' : 'Check for Updates…'}</span>
+                    </span>
+                    {updateAvailable && (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: 'var(--accent)' }}
+                      />
+                    )}
+                  </button>
+                )}
                 <button
                   role="menuitem"
                   onClick={() => {

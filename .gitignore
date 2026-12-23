@@ -16,3 +16,4 @@ coverage/
 !.env.example
 .aistudio/
 public/assets/aistudio/
+electron/release-source.json

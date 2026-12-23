@@ -42,7 +42,14 @@ jobs:
           npm run build
           node --check electron/main.cjs
           node --check electron/preload.cjs
+          node --check electron/updater.cjs
           npm run verify
+
+      - name: Embed release update source
+        shell: pwsh
+        run: |
+          $json = @{ githubRepo = "${{ github.repository }}" } | ConvertTo-Json -Compress
+          Set-Content -Path "electron/release-source.json" -Value $json -Encoding utf8NoBOM
 
       - name: Install Electron packager
         shell: pwsh
@@ -109,7 +116,11 @@ jobs:
           npm run build
           node --check electron/main.cjs
           node --check electron/preload.cjs
+          node --check electron/updater.cjs
           npm run verify
+
+      - name: Embed release update source
+        run: node -e "require('fs').writeFileSync('electron/release-source.json', JSON.stringify({ githubRepo: process.env.GITHUB_REPOSITORY }))"
 
       - name: Install Electron packager
         run: npm install --no-save --legacy-peer-deps electron electron-builder
@@ -169,6 +180,12 @@ jobs:
           path: release-files
           merge-multiple: true
 
+      - name: Generate SHA-256 checksums
+        run: |
+          cd release-files
+          sha256sum *.exe *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -178,3 +195,4 @@ jobs:
           files: |
             release-files/*.exe
             release-files/*.dmg
+            release-files/SHA256SUMS.txt

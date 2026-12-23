@@ -8,18 +8,32 @@ import {
   Mic,
   RefreshCw,
   AlertCircle,
+  Download,
+  CheckCircle2,
+  ExternalLink,
+  ShieldCheck,
 } from 'lucide-react';
 import { AccentId, DensityId, ThemeId, WorkspacePreferences } from '../types/daw';
 import { DEFAULT_PREFERENCES } from '../data/starterProject';
 import { audioEngine, AudioHardwareInfo } from '../audio/engine';
 
+export type PrefTab = 'general' | 'appearance' | 'audio' | 'updates';
+
 interface CustomizeModalProps {
   prefs: WorkspacePreferences;
+  initialTab?: PrefTab;
+  updateState?: HexaUpdateState | null;
+  onCheckUpdates?: () => void;
+  onDownloadUpdate?: () => void;
+  onInstallUpdate?: () => void;
+  onOpenReleasePage?: () => void;
+  onUpdateConfig?: (cfg: {
+    githubRepo?: string;
+    autoCheck?: boolean;
+  }) => Promise<{ ok: boolean; error?: string }>;
   onChange: (patch: Partial<WorkspacePreferences>) => void;
   onClose: () => void;
 }
-
-type PrefTab = 'general' | 'appearance' | 'audio';
 
 const THEMES: { id: ThemeId; name: string; bg: string; panel: string; border: string }[] = [
   { id: 'graphite', name: 'Graphite', bg: '#121418', panel: '#181b21', border: '#373d4a' },
@@ -71,11 +85,35 @@ function buildOutputBuses(maxChannels: number): { id: string; label: string }[] 
   return buses;
 }
 
-export const CustomizeModal: React.FC<CustomizeModalProps> = ({ prefs, onChange, onClose }) => {
-  const [tab, setTab] = useState<PrefTab>('general');
+function formatBytesMB(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 MB';
+  return `${(bytes / 1048576).toFixed(1)} MB`;
+}
+
+export const CustomizeModal: React.FC<CustomizeModalProps> = ({
+  prefs,
+  initialTab = 'general',
+  updateState = null,
+  onCheckUpdates,
+  onDownloadUpdate,
+  onInstallUpdate,
+  onOpenReleasePage,
+  onUpdateConfig,
+  onChange,
+  onClose,
+}) => {
+  const [tab, setTab] = useState<PrefTab>(initialTab);
   const [hwInfo, setHwInfo] = useState<AudioHardwareInfo | null>(null);
   const [hwLoading, setHwLoading] = useState(false);
   const [hwMessage, setHwMessage] = useState<string | null>(null);
+  const [repoDraft, setRepoDraft] = useState(updateState?.githubRepo ?? '');
+  const [repoFeedback, setRepoFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (updateState?.githubRepo !== undefined) {
+      setRepoDraft(updateState.githubRepo);
+    }
+  }, [updateState?.githubRepo]);
 
   const refreshDevices = useCallback(async (requestPermission = false) => {
     setHwLoading(true);
@@ -157,15 +195,19 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({ prefs, onChange,
               { id: 'general', label: 'General', icon: Sliders },
               { id: 'appearance', label: 'Appearance', icon: Palette },
               { id: 'audio', label: 'Audio', icon: Volume2 },
+              { id: 'updates', label: 'Updates', icon: Download },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
+            const showDot =
+              item.id === 'updates' &&
+              (updateState?.status === 'available' || updateState?.status === 'downloaded');
             return (
               <button
                 key={item.id}
                 onClick={() => setTab(item.id)}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium cursor-pointer transition-colors"
+                className="relative flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium cursor-pointer transition-colors"
                 style={{
                   backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
                   color: active ? 'var(--text-primary)' : 'var(--text-muted)',
@@ -174,6 +216,13 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({ prefs, onChange,
               >
                 <Icon size={13} style={{ color: active ? 'var(--accent)' : undefined }} />
                 <span>{item.label}</span>
+                {showDot && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ backgroundColor: 'var(--accent)' }}
+                    aria-label="Update available"
+                  />
+                )}
               </button>
             );
           })}
@@ -562,6 +611,284 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({ prefs, onChange,
                   </select>
                 </label>
               </div>
+            </div>
+          )}
+
+          {tab === 'updates' && (
+            <div className="space-y-4">
+              {!updateState ? (
+                <div
+                  className="p-4 rounded-lg border text-[12px] leading-relaxed"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  Automatic release updates are active in the installed Windows and macOS Hexa desktop app.
+                </div>
+              ) : (
+                <>
+                  {/* Status Card */}
+                  <div
+                    className="p-3.5 rounded-lg border space-y-3"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor:
+                        updateState.status === 'available' || updateState.status === 'downloaded'
+                          ? 'var(--accent)'
+                          : 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          {updateState.status === 'checking' && (
+                            <RefreshCw size={14} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                          )}
+                          {updateState.status === 'not-available' && (
+                            <CheckCircle2 size={14} className="shrink-0" style={{ color: '#34b37e' }} />
+                          )}
+                          {(updateState.status === 'available' || updateState.status === 'downloaded') && (
+                            <Download size={14} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                          )}
+                          {(updateState.status === 'error' || updateState.status === 'unconfigured') && (
+                            <AlertCircle size={14} className="shrink-0" style={{ color: '#e09f3e' }} />
+                          )}
+                          <span>
+                            {updateState.status === 'checking' && 'Checking for updates…'}
+                            {updateState.status === 'not-available' && 'Hexa is up to date'}
+                            {updateState.status === 'available' && `Update available: v${updateState.latestVersion}`}
+                            {updateState.status === 'downloading' && `Downloading v${updateState.latestVersion}…`}
+                            {updateState.status === 'downloaded' && `Ready to install v${updateState.latestVersion}`}
+                            {updateState.status === 'unconfigured' && 'Release source not set'}
+                            {updateState.status === 'error' && 'Update check failed'}
+                            {updateState.status === 'idle' && 'Check for new Hexa releases'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono mt-1" style={{ color: 'var(--text-muted)' }}>
+                          Installed: v{updateState.currentVersion}
+                          {updateState.latestVersion && updateState.latestVersion !== updateState.currentVersion
+                            ? `  →  Latest: v${updateState.latestVersion}`
+                            : ''}
+                          {`  (${updateState.platform === 'win32' ? 'Windows' : updateState.platform === 'darwin' ? 'macOS' : updateState.platform} ${updateState.arch})`}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={onCheckUpdates}
+                        disabled={updateState.status === 'checking' || updateState.status === 'downloading'}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50 shrink-0"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        <RefreshCw size={12} className={updateState.status === 'checking' ? 'animate-spin' : ''} />
+                        <span>Check Now</span>
+                      </button>
+                    </div>
+
+                    {updateState.error && (
+                      <div
+                        className="text-[11.5px] px-2.5 py-2 rounded-md border"
+                        style={{
+                          backgroundColor: 'rgba(224,159,62,0.1)',
+                          borderColor: 'rgba(224,159,62,0.35)',
+                          color: '#e09f3e',
+                        }}
+                      >
+                        {updateState.error}
+                      </div>
+                    )}
+
+                    {updateState.status === 'downloading' && (
+                      <div className="space-y-1.5">
+                        <div className="flex justify-between text-[11px] font-mono" style={{ color: 'var(--text-secondary)' }}>
+                          <span>
+                            {formatBytesMB(updateState.transferredBytes)}
+                            {updateState.totalBytes > 0 ? ` / ${formatBytesMB(updateState.totalBytes)}` : ''}
+                          </span>
+                          <span>{updateState.downloadPercent}%</span>
+                        </div>
+                        <div
+                          className="w-full h-2 rounded-full overflow-hidden"
+                          style={{ backgroundColor: 'var(--bg-sunken)' }}
+                        >
+                          <div
+                            className="h-full transition-all duration-150"
+                            style={{
+                              width: `${Math.max(4, updateState.downloadPercent)}%`,
+                              backgroundColor: 'var(--accent)',
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {updateState.status === 'downloaded' && (
+                      <div className="flex items-center justify-between gap-2 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                        <span className="flex items-center gap-1.5">
+                          {updateState.checksumVerified && (
+                            <ShieldCheck size={13} style={{ color: '#34b37e' }} />
+                          )}
+                          <span>
+                            {updateState.platform === 'darwin'
+                              ? 'Installer ready. Opening it mounts the DMG so you can drag Hexa to Applications.'
+                              : 'Installer ready. Launching it will close Hexa and install the update.'}
+                            {updateState.checksumVerified ? ' (SHA-256 verified)' : ''}
+                          </span>
+                        </span>
+                      </div>
+                    )}
+
+                    {updateState.releaseNotes && (updateState.status === 'available' || updateState.status === 'downloading' || updateState.status === 'downloaded') && (
+                      <div
+                        className="text-[11px] leading-relaxed whitespace-pre-wrap max-h-28 overflow-y-auto px-2.5 py-2 rounded-md border"
+                        style={{
+                          backgroundColor: 'var(--bg-sunken)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        {updateState.releaseNotes.slice(0, 1200)}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {updateState.status === 'available' && updateState.assetName && (
+                        <button
+                          type="button"
+                          onClick={onDownloadUpdate}
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-semibold cursor-pointer"
+                          style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}
+                        >
+                          <Download size={13} />
+                          <span>
+                            Download Update
+                            {updateState.assetSize ? ` (${formatBytesMB(updateState.assetSize)})` : ''}
+                          </span>
+                        </button>
+                      )}
+                      {updateState.status === 'downloaded' && (
+                        <button
+                          type="button"
+                          onClick={onInstallUpdate}
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-semibold cursor-pointer"
+                          style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}
+                        >
+                          <Download size={13} />
+                          <span>
+                            {updateState.platform === 'darwin' ? 'Open Installer (.dmg)' : 'Install & Restart'}
+                          </span>
+                        </button>
+                      )}
+                      {(updateState.releaseUrl || updateState.githubRepo) && (
+                        <button
+                          type="button"
+                          onClick={onOpenReleasePage}
+                          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          <ExternalLink size={12} />
+                          <span>View on GitHub</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Auto-check toggle */}
+                  <label
+                    className="flex items-start justify-between gap-3 px-3 py-2.5 rounded-md border cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: updateState.autoCheck ? 'var(--accent)' : 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                        Check for updates automatically
+                      </div>
+                      <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                        Quietly checks GitHub Releases shortly after launching Hexa.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(updateState.autoCheck)}
+                      onChange={(e) => {
+                        void onUpdateConfig?.({ autoCheck: e.target.checked });
+                      }}
+                      className="accent-[var(--accent)] mt-1 shrink-0 w-4 h-4"
+                    />
+                  </label>
+
+                  {/* GitHub Repo Source */}
+                  <div
+                    className="p-3 rounded-lg border space-y-2"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                      GitHub Release Source
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={repoDraft}
+                        onChange={(e) => {
+                          setRepoDraft(e.target.value);
+                          setRepoFeedback(null);
+                        }}
+                        placeholder="owner/repository"
+                        className="flex-1 rounded-md border px-2.5 py-1.5 text-[12px] font-mono outline-none"
+                        style={{
+                          backgroundColor: 'var(--bg-sunken)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!onUpdateConfig) return;
+                          const res = await onUpdateConfig({ githubRepo: repoDraft });
+                          if (res.ok) {
+                            setRepoFeedback({ kind: 'ok', text: 'Saved.' });
+                          } else {
+                            setRepoFeedback({ kind: 'err', text: res.error || 'Invalid repository.' });
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        Save
+                      </button>
+                    </div>
+                    {repoFeedback ? (
+                      <div
+                        className="text-[11px]"
+                        style={{ color: repoFeedback.kind === 'ok' ? '#34b37e' : '#e09f3e' }}
+                      >
+                        {repoFeedback.text}
+                      </div>
+                    ) : (
+                      <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                        Filled automatically when built on GitHub Actions. Override only if using a fork.
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           )}
         </div>
