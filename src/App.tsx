@@ -3939,6 +3939,10 @@ export default function App() {
                         onCopyNotes={handleCopyNotes}
                         onCutNotes={handleCutNotes}
                         onPasteNotes={handlePasteNotes}
+                        onSeekPlayhead={(beat) => {
+                          audioEngine.setPlayheadBeat(beat);
+                          setPlayheadBeat(beat);
+                        }}
                         onFocusEditor={() => {
                           editorFocusedRef.current = true;
                         }}

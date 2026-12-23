@@ -477,3 +477,151 @@ export function formatMidiClipAutomationValue(
   }
 }
 
+export type ChordVoicingKind = 'triad' | '7th' | '9th' | 'sus4';
+
+export interface SuggestedChord {
+  degree: number; // 1-based scale degree (1..7)
+  roman: string;
+  symbol: string;
+  quality: string;
+  functionRole: 'tonic' | 'subdominant' | 'dominant' | 'color';
+  pitches: number[];
+}
+
+const ROMAN_UPPER = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
+const ROMAN_LOWER = ['i', 'ii', 'iii', 'iv', 'v', 'vi', 'vii'];
+
+function getParentDiatonicIntervals(scale: ScaleId): number[] {
+  switch (scale) {
+    case 'pentatonic-major':
+      return [0, 2, 4, 5, 7, 9, 11];
+    case 'pentatonic-minor':
+      return [0, 2, 3, 5, 7, 8, 10];
+    case 'chromatic':
+      return [0, 2, 4, 5, 7, 9, 11];
+    default:
+      return getScaleDefinition(scale).intervals;
+  }
+}
+
+export function applyChordInversion(pitches: number[], inversion: 0 | 1 | 2): number[] {
+  if (pitches.length <= 1 || inversion === 0) return pitches;
+  const sorted = [...pitches].sort((a, b) => a - b);
+  const count = Math.min(inversion, sorted.length - 1);
+  for (let i = 0; i < count; i++) {
+    const lowest = sorted.shift();
+    if (lowest !== undefined) sorted.push(Math.min(108, lowest + 12));
+  }
+  return sorted;
+}
+
+export function getScaleDiatonicChords(
+  root: number,
+  scale: ScaleId,
+  voicing: ChordVoicingKind = 'triad',
+  inversion: 0 | 1 | 2 = 0,
+  baseOctaveMidi = 60
+): SuggestedChord[] {
+  const intervals = getParentDiatonicIntervals(scale);
+  const len = intervals.length;
+  const baseAnchor = baseOctaveMidi - ((baseOctaveMidi - root) % 12) + (root % 12);
+  const normalizedBase =
+    baseAnchor < 48 ? baseAnchor + 12 : baseAnchor > 67 ? baseAnchor - 12 : baseAnchor;
+
+  const getScaleMidiAtStep = (step: number): number => {
+    const oct = Math.floor(step / len);
+    const deg = ((step % len) + len) % len;
+    return normalizedBase + intervals[deg] + oct * 12;
+  };
+
+  return intervals.map((degInterval, idx) => {
+    const rootMidi = getScaleMidiAtStep(idx);
+    const thirdMidi = getScaleMidiAtStep(idx + 2);
+    const fifthMidi = getScaleMidiAtStep(idx + 4);
+    const seventhMidi = getScaleMidiAtStep(idx + 6);
+    const ninthMidi = getScaleMidiAtStep(idx + 8);
+    const fourthMidi = getScaleMidiAtStep(idx + 3);
+
+    const i3 = (thirdMidi - rootMidi + 12) % 12;
+    const i5 = (fifthMidi - rootMidi + 12) % 12;
+    const i7 = (seventhMidi - rootMidi + 12) % 12;
+
+    let quality = '';
+    let romanBase = ROMAN_UPPER[idx] || `${idx + 1}`;
+    if (i3 === 3 && i5 === 6) {
+      quality = voicing === '7th' || voicing === '9th' ? 'm7b5' : 'dim';
+      romanBase = `${ROMAN_LOWER[idx] || `${idx + 1}`}°`;
+    } else if (i3 === 4 && i5 === 8) {
+      quality = 'aug';
+      romanBase = `${ROMAN_UPPER[idx] || `${idx + 1}`}+`;
+    } else if (i3 === 3) {
+      romanBase = ROMAN_LOWER[idx] || `${idx + 1}`;
+      if (voicing === '7th') quality = i7 === 11 ? 'mMaj7' : 'm7';
+      else if (voicing === '9th') quality = 'm9';
+      else if (voicing === 'sus4') quality = 'sus4';
+      else quality = 'm';
+    } else {
+      romanBase = ROMAN_UPPER[idx] || `${idx + 1}`;
+      if (voicing === '7th') quality = i7 === 11 ? 'maj7' : '7';
+      else if (voicing === '9th') quality = i7 === 11 ? 'maj9' : '9';
+      else if (voicing === 'sus4') quality = 'sus4';
+      else quality = '';
+    }
+
+    let rawPitches: number[];
+    if (voicing === 'sus4') {
+      rawPitches = [rootMidi, fourthMidi, fifthMidi];
+    } else if (voicing === '7th') {
+      rawPitches = [rootMidi, thirdMidi, fifthMidi, seventhMidi];
+    } else if (voicing === '9th') {
+      rawPitches = [rootMidi, thirdMidi, fifthMidi, seventhMidi, ninthMidi];
+    } else {
+      rawPitches = [rootMidi, thirdMidi, fifthMidi];
+    }
+
+    const chordRootName = getKeyRootName(root + degInterval);
+    const romanSuffix =
+      voicing === '7th'
+        ? quality === 'm7b5'
+          ? 'ø7'
+          : '7'
+        : voicing === '9th'
+        ? '9'
+        : voicing === 'sus4'
+        ? 'sus4'
+        : '';
+
+    const functionRole: SuggestedChord['functionRole'] =
+      idx === 0 || idx === 5 || idx === 2
+        ? 'tonic'
+        : idx === 1 || idx === 3
+        ? 'subdominant'
+        : idx === 4 || idx === 6
+        ? 'dominant'
+        : 'color';
+
+    return {
+      degree: idx + 1,
+      roman: `${romanBase}${romanSuffix}`,
+      symbol: `${chordRootName}${quality}`,
+      quality,
+      functionRole,
+      pitches: applyChordInversion(rawPitches, inversion),
+    };
+  });
+}
+
+export interface ChordProgressionTemplate {
+  id: string;
+  label: string;
+  degrees: number[]; // 1-based scale degrees
+}
+
+export const CHORD_PROGRESSION_TEMPLATES: ChordProgressionTemplate[] = [
+  { id: 'pop', label: 'I – V – vi – IV', degrees: [1, 5, 6, 4] },
+  { id: 'jazz', label: 'ii – V – I – vi', degrees: [2, 5, 1, 6] },
+  { id: 'emotional', label: 'vi – IV – I – V', degrees: [6, 4, 1, 5] },
+  { id: 'minor-epic', label: 'i – VI – III – VII', degrees: [1, 6, 3, 7] },
+];
+
+
