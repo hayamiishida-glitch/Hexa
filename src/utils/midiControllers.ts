@@ -141,8 +141,17 @@ export class HexaMidiManager {
     }
     if (this.initPromise) return this.initPromise;
 
-    this.initPromise = navigator
-      .requestMIDIAccess({ sysex: false })
+    const requestWithRetry = async (retries = 3, delayMs = 600): Promise<MIDIAccess> => {
+      try {
+        return await navigator.requestMIDIAccess({ sysex: false });
+      } catch (err) {
+        if (retries <= 0) throw err;
+        await new Promise((r) => setTimeout(r, delayMs));
+        return requestWithRetry(retries - 1, delayMs * 1.5);
+      }
+    };
+
+    this.initPromise = requestWithRetry(3, 500)
       .then((access) => {
         this.access = access;
         this.errorMessage = null;
@@ -161,6 +170,12 @@ export class HexaMidiManager {
       });
 
     return this.initPromise;
+  }
+
+  public async reconnect(): Promise<DetectedMidiDevice[]> {
+    this.access = null;
+    this.initPromise = null;
+    return this.init();
   }
 
   public getDevices(): DetectedMidiDevice[] {

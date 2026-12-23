@@ -1333,21 +1333,39 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                       Plug in any class-compliant USB MIDI keyboard or pad controller to play &amp; record live.
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      midiManager.init().then(() => setLocalMidiDevices(midiManager.getDevices())).catch(() => {});
-                    }}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
-                    style={{
-                      backgroundColor: 'var(--bg-surface)',
-                      borderColor: 'var(--border-strong)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    <RefreshCw size={11} />
-                    <span>Refresh</span>
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        midiManager.reconnect().then(() => setLocalMidiDevices(midiManager.getDevices())).catch(() => {});
+                      }}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                      style={{
+                        backgroundColor: 'var(--accent-soft)',
+                        borderColor: 'var(--accent)',
+                        color: 'var(--accent)',
+                      }}
+                      title="Request MIDI permission & reconnect USB controllers"
+                    >
+                      <RefreshCw size={11} />
+                      <span>Connect MIDI</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        midiManager.init().then(() => setLocalMidiDevices(midiManager.getDevices())).catch(() => {});
+                      }}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                      style={{
+                        backgroundColor: 'var(--bg-surface)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <RefreshCw size={11} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
                 </div>
 
                 {lastMidiEvent && (
