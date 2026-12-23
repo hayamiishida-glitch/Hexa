@@ -58,7 +58,6 @@ const requiredFiles = [
   'electron/preload.cjs',
   'electron/updater.cjs',
   'electron/vstBridge.cjs',
-  'electron/release-source.json',
   'electron/icons/icon.ico',
   'electron/icons/icon.png',
   'native/hexa-vst-bridge/CMakeLists.txt',

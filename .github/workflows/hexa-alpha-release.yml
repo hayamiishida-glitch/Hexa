@@ -55,6 +55,7 @@ jobs:
         shell: pwsh
         continue-on-error: true
         run: |
+          New-Item -ItemType Directory -Force -Path "native-host/dist" | Out-Null
           cmake -S native-host -B native-host/build-win -A x64
           cmake --build native-host/build-win --config Release --parallel
           if (Test-Path "native-host/dist/Hexa Native Host.exe") {
