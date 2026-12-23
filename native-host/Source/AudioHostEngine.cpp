@@ -21,7 +21,15 @@ PluginEditorWindow::PluginEditorWindow(const juce::String& title,
     setResizable(editor != nullptr && editor->isResizable(), false);
     centreWithSize(getWidth(), getHeight());
     setVisible(true);
+    setAlwaysOnTop(true);
     toFront(true);
+    juce::Component::SafePointer<PluginEditorWindow> safeThis(this);
+    juce::Timer::callAfterDelay(150, [safeThis]() {
+        if (safeThis != nullptr) {
+            safeThis->setAlwaysOnTop(false);
+            safeThis->toFront(true);
+        }
+    });
 }
 
 PluginEditorWindow::~PluginEditorWindow() {
@@ -313,8 +321,8 @@ nlohmann::json AudioHostEngine::loadPlugin(const std::string& filePath,
         return {
             { "ok", false },
             { "error",
-              "No compatible plugin format found for \"" + filePath +
-                  "\". Note: VST3 is natively enabled in HexaNativeHost; VST2 (.dll) requires Steinberg VST2 SDK or hexa-vst-bridge." }
+              "Could not open \"" + filePath +
+                  "\" — make sure this plugin is a valid 64-bit VST3 or VST2 plugin." }
         };
     }
 
@@ -503,7 +511,15 @@ nlohmann::json AudioHostEngine::openEditor(int instanceId) {
     auto* entry = it->second.get();
     if (entry->editorWindow) {
         entry->editorWindow->setVisible(true);
+        entry->editorWindow->setAlwaysOnTop(true);
         entry->editorWindow->toFront(true);
+        juce::Component::SafePointer<PluginEditorWindow> safeWin(entry->editorWindow.get());
+        juce::Timer::callAfterDelay(150, [safeWin]() {
+            if (safeWin != nullptr) {
+                safeWin->setAlwaysOnTop(false);
+                safeWin->toFront(true);
+            }
+        });
         return {
             { "ok", true },
             { "width", entry->editorWindow->getWidth() },

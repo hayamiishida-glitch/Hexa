@@ -11,6 +11,9 @@ add_executable(hexa-vst-bridge
 )
 
 if(WIN32)
+  if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  endif()
   target_compile_definitions(hexa-vst-bridge PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(hexa-vst-bridge PRIVATE user32 gdi32 ole32)
 elseif(APPLE)

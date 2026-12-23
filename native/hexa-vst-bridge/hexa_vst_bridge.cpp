@@ -752,6 +752,31 @@ private:
   double phase_ = 0.0;
 };
 
+#if defined(_WIN32)
+static void bringWindowToFront(HWND hwnd) {
+  if (!hwnd || !IsWindow(hwnd)) return;
+  if (IsIconic(hwnd)) {
+    ShowWindow(hwnd, SW_RESTORE);
+  } else {
+    ShowWindow(hwnd, SW_SHOW);
+  }
+  SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  BringWindowToTop(hwnd);
+  DWORD fgThread = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+  DWORD curThread = GetCurrentThreadId();
+  if (fgThread && fgThread != curThread) {
+    AttachThreadInput(fgThread, curThread, TRUE);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+    AttachThreadInput(fgThread, curThread, FALSE);
+  } else {
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+  }
+}
+#endif
+
 // ============================================================================
 // VST2 Plugin Instance
 // ============================================================================
@@ -996,8 +1021,7 @@ public:
       if (editorHwnd_ && IsWindow(editorHwnd_)) {
         outW = editorW_;
         outH = editorH_;
-        ShowWindow(editorHwnd_, SW_SHOW);
-        SetForegroundWindow(editorHwnd_);
+        bringWindowToFront(editorHwnd_);
         return true;
       }
       editorStop_.store(true);
@@ -1044,6 +1068,7 @@ public:
           AdjustWindowRect(&adj, WS_OVERLAPPEDWINDOW, FALSE);
           SetWindowPos(editorHwnd_, nullptr, 0, 0, adj.right - adj.left, adj.bottom - adj.top, SWP_NOMOVE | SWP_NOZORDER);
         }
+        bringWindowToFront(editorHwnd_);
         editorOk_ = true;
       }
       {
@@ -1521,8 +1546,7 @@ public:
       if (plugFrame_.hwnd && IsWindow(plugFrame_.hwnd)) {
         outW = plugFrame_.width;
         outH = plugFrame_.height;
-        ShowWindow(plugFrame_.hwnd, SW_SHOW);
-        SetForegroundWindow(plugFrame_.hwnd);
+        bringWindowToFront(plugFrame_.hwnd);
         return true;
       }
       editorStop_.store(true);
@@ -1562,6 +1586,7 @@ public:
         if (plugFrame_.hwnd) {
           plugView_->setFrame(&plugFrame_);
           if (plugView_->attached(plugFrame_.hwnd, "HWND") == kResultOk) {
+            bringWindowToFront(plugFrame_.hwnd);
             editorOk_ = true;
           }
         }
@@ -1914,11 +1939,51 @@ static std::string serializeParamsJson(const std::vector<ParamDescriptor>& param
 static bool readExact(FILE* fp, void* dst, size_t len) {
   uint8_t* ptr = static_cast<uint8_t*>(dst);
   size_t total = 0;
+#if defined(_WIN32)
+  if (fp == stdin) {
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (hIn && hIn != INVALID_HANDLE_VALUE) {
+      while (total < len) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - total, 1u << 20));
+        DWORD readBytes = 0;
+        if (!ReadFile(hIn, ptr + total, chunk, &readBytes, nullptr) || readBytes == 0) {
+          return false;
+        }
+        total += readBytes;
+      }
+      return true;
+    }
+  }
+#endif
   while (total < len) {
     size_t r = std::fread(ptr + total, 1, len - total, fp);
     if (r == 0) return false;
     total += r;
   }
+  return true;
+}
+
+static bool writeAll(FILE* fp, const void* src, size_t len) {
+  const uint8_t* ptr = static_cast<const uint8_t*>(src);
+  size_t total = 0;
+#if defined(_WIN32)
+  if (fp == stdout) {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut && hOut != INVALID_HANDLE_VALUE) {
+      while (total < len) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - total, 1u << 20));
+        DWORD written = 0;
+        if (!WriteFile(hOut, ptr + total, chunk, &written, nullptr) || written == 0) {
+          return false;
+        }
+        total += written;
+      }
+      return true;
+    }
+  }
+#endif
+  if (len > 0 && std::fwrite(ptr, 1, len, fp) != len) return false;
+  std::fflush(fp);
   return true;
 }
 
@@ -1930,11 +1995,10 @@ static bool writePacket(FILE* fp, uint16_t msgType, uint16_t flags, uint32_t req
   hdr.reqId = reqId;
   hdr.instanceId = instanceId;
   hdr.payloadLen = payloadLen;
-  if (std::fwrite(&hdr, sizeof(hdr), 1, fp) != 1) return false;
+  if (!writeAll(fp, &hdr, sizeof(hdr))) return false;
   if (payloadLen > 0 && payload) {
-    if (std::fwrite(payload, 1, payloadLen, fp) != payloadLen) return false;
+    if (!writeAll(fp, payload, payloadLen)) return false;
   }
-  std::fflush(fp);
   return true;
 }
 

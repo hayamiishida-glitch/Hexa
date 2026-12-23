@@ -92,6 +92,9 @@ class BinaryBridgeClient {
     this.nextReqId = 1;
     this.pending = new Map();
     this.starting = null;
+    this.lastError = null;
+    this.lastStderr = '';
+    this.lastExitCode = null;
   }
 
   isRunning() {
@@ -104,11 +107,38 @@ class BinaryBridgeClient {
     );
   }
 
-  ensureStarted() {
+  describeFailure(fallback) {
+    const parts = [fallback];
+    if (this.lastExitCode !== null && this.lastExitCode !== undefined) {
+      parts.push(`exit code ${this.lastExitCode}`);
+    }
+    if (this.lastError) parts.push(this.lastError);
+    if (this.lastStderr) parts.push(this.lastStderr.slice(0, 180));
+    return parts.join(' — ');
+  }
+
+  ensureStarted(settleMs = 80) {
     if (this.isRunning()) return Promise.resolve(true);
     if (this.starting) return this.starting;
 
+    this.lastError = null;
+    this.lastStderr = '';
+    this.lastExitCode = null;
+
     this.starting = new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        this.starting = null;
+        resolve(ok);
+      };
+
       try {
         const proc = spawn(this.exePath, [], {
           cwd: path.dirname(this.exePath),
@@ -121,25 +151,37 @@ class BinaryBridgeClient {
         proc.stdout.on('data', (chunk) => this._onData(chunk));
         proc.stderr.on('data', (chunk) => {
           const msg = chunk.toString('utf8').trim();
-          if (msg) console.error(`[hexa-vst-bridge] ${msg}`);
+          if (msg) {
+            this.lastStderr = this.lastStderr ? `${this.lastStderr} ${msg}` : msg;
+            console.error(`[hexa-vst-bridge] ${msg}`);
+          }
         });
         proc.on('error', (err) => {
-          console.error('[hexa-vst-bridge] spawn error:', err?.message || err);
-          this._rejectAll(new Error(`VST bridge failed to start: ${err?.message || err}`));
+          const detail = err?.message || String(err);
+          this.lastError = detail;
+          console.error('[hexa-vst-bridge] spawn error:', detail);
+          this._rejectAll(new Error(`Plugin host failed to start: ${detail}`));
           this.proc = null;
+          finish(false);
         });
-        proc.on('exit', (code) => {
-          this._rejectAll(new Error(`VST bridge exited (code ${code})`));
+        proc.on('exit', (code, signal) => {
+          this.lastExitCode = code;
+          const why = signal ? `signal ${signal}` : `code ${code}`;
+          console.error(`[hexa-vst-bridge] exited (${why})`);
+          this._rejectAll(new Error(`Plugin host exited (${why})`));
           this.proc = null;
+          finish(false);
         });
 
-        resolve(true);
+        // Wait briefly so immediate startup failures (e.g., missing DLL / bad arch) are caught accurately
+        timer = setTimeout(() => {
+          finish(this.isRunning());
+        }, settleMs);
       } catch (err) {
-        console.error('[hexa-vst-bridge] start exception:', err?.message || err);
+        this.lastError = err?.message || String(err);
+        console.error('[hexa-vst-bridge] start exception:', this.lastError);
         this.proc = null;
-        resolve(false);
-      } finally {
-        this.starting = null;
+        finish(false);
       }
     });
     return this.starting;
@@ -188,9 +230,13 @@ class BinaryBridgeClient {
   }
 
   async send(msgType, instanceId, payloadBuf, timeoutMs = 10000) {
-    const ok = await this.ensureStarted();
-    if (!ok || !this.proc || !this.proc.stdin) {
-      throw new Error('hexa-vst-bridge executable is not running');
+    let ok = await this.ensureStarted();
+    if (!ok || !this.isRunning()) {
+      // One clean restart attempt in case the previous plugin host process exited unexpectedly
+      ok = await this.ensureStarted(150);
+    }
+    if (!ok || !this.isRunning()) {
+      throw new Error(this.describeFailure('Plugin host process could not start'));
     }
     const reqId = this.nextReqId++;
     const body = payloadBuf ? Buffer.from(payloadBuf) : Buffer.alloc(0);
@@ -618,7 +664,8 @@ function createVstBridgeManager() {
         };
       }
 
-      const errors = [];
+      const rawErrors = [];
+      let userError = null;
       for (const backend of attempts) {
         try {
           let res;
@@ -642,13 +689,24 @@ function createVstBridgeManager() {
               backend,
             };
           }
-          errors.push(`[${backend}] ${res?.error || `Could not load ${path.basename(filePath)}`}`);
+          const msg = String(res?.error || `Could not load ${path.basename(filePath)}`);
+          rawErrors.push(`[${backend}] ${msg}`);
+          if (!userError && !/hexa-vst-bridge|HexaNativeHost|\[binary\]|\[juce\]|VST2 SDK/i.test(msg)) {
+            userError = msg;
+          }
         } catch (err) {
-          errors.push(`[${backend}] ${err?.message || String(err)}`);
+          const msg = String(err?.message || err);
+          rawErrors.push(`[${backend}] ${msg}`);
         }
       }
 
-      return { ok: false, error: errors.join(' | ') || 'Failed to load plugin.' };
+      console.error('[Hexa VST] Plugin load failed:', rawErrors.join(' | '));
+      const baseName = path.basename(filePath);
+      const fallbackMsg =
+        format === 'VST2'
+          ? `Could not load "${baseName}" (VST2). Make sure it is a valid 64-bit VST2 plugin and restart Hexa if a previous plugin crashed.`
+          : `Could not load "${baseName}" (${format}). Make sure it is a valid 64-bit plugin and installed properly.`;
+      return { ok: false, error: userError || fallbackMsg };
     },
 
     async unloadPlugin(instanceId) {

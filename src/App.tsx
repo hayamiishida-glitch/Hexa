@@ -1177,7 +1177,13 @@ export default function App() {
 
   // Track & Clip Operations
   const handleAddTrack = useCallback(
-    (type: TrackType, instrumentKind: InstrumentKind = 'poly-synth', presetIndex = 0) => {
+    (
+      type: TrackType,
+      instrumentKind: InstrumentKind = 'poly-synth',
+      presetIndex = 0,
+      options?: { clean?: boolean }
+    ) => {
+      const isClean = Boolean(options?.clean);
       const color = TRACK_COLORS[projectRef.current.tracks.length % TRACK_COLORS.length];
       const trackId = uid('trk');
       const preset =
@@ -1185,13 +1191,23 @@ export default function App() {
           ? getDefaultInstrument('poly-synth')
           : { ...(INSTRUMENT_PRESETS[instrumentKind]?.[presetIndex] || getDefaultInstrument(instrumentKind)) };
 
+      const trackCountOfType = projectRef.current.tracks.filter((t) => t.type === type).length + 1;
+      const defaultName =
+        type === 'audio'
+          ? `Audio ${trackCountOfType}`
+          : type === 'drum'
+            ? isClean
+              ? `Drums ${trackCountOfType}`
+              : preset.presetName || INSTRUMENT_LABELS[instrumentKind]
+            : isClean
+              ? `MIDI ${trackCountOfType}`
+              : preset.presetName || INSTRUMENT_LABELS[instrumentKind];
+
       const clipId = uid('clip');
+      const shouldStartWithClip = !isClean && type !== 'audio';
       const newTrack: Track = {
         id: trackId,
-        name:
-          type === 'audio'
-            ? `Audio ${projectRef.current.tracks.filter((t) => t.type === 'audio').length + 1}`
-            : preset.presetName || INSTRUMENT_LABELS[instrumentKind],
+        name: defaultName,
         type,
         channelMode: type === 'audio' ? 'mono' : 'stereo',
         color,
@@ -1204,26 +1220,26 @@ export default function App() {
         instrument: preset,
         effects: createDefaultEffects(),
         sends: createDefaultTrackSends(),
-        clips:
-          type === 'audio'
-            ? []
-            : [
-                {
-                  id: clipId,
-                  trackId,
-                  name: type === 'drum' ? 'Pattern 1' : 'Clip 1',
-                  type: type === 'drum' ? 'drum' : 'midi',
-                  startBeat: 0,
-                  durationBeats: projectRef.current.timeSignature[0],
-                  notes: [],
-                },
-              ],
+        vstPlugin: undefined,
+        clips: shouldStartWithClip
+          ? [
+              {
+                id: clipId,
+                trackId,
+                name: type === 'drum' ? 'Pattern 1' : 'Clip 1',
+                type: type === 'drum' ? 'drum' : 'midi',
+                startBeat: 0,
+                durationBeats: projectRef.current.timeSignature[0],
+                notes: [],
+              },
+            ]
+          : [],
       };
 
       mutateProject((p) => ({ ...p, tracks: [...p.tracks, newTrack] }));
       setSelectedTrackId(trackId);
-      setSelectedClipId(type === 'audio' ? null : clipId);
-      if (type !== 'audio') {
+      setSelectedClipId(shouldStartWithClip ? clipId : null);
+      if (type !== 'audio' && !isClean) {
         setDockTab('editor');
       }
     },
@@ -2639,6 +2655,23 @@ export default function App() {
         return;
       }
 
+      // Cleanly replace any currently active VST on this track (closing its editor window first)
+      if (targetTrack.vstPlugin) {
+        setOpeningVstEditors((prev) => {
+          if (!prev.has(targetTrack.id)) return prev;
+          const next = new Set(prev);
+          next.delete(targetTrack.id);
+          return next;
+        });
+        setOpenVstEditors((prev) => {
+          if (!prev.has(targetTrack.id)) return prev;
+          const next = new Set(prev);
+          next.delete(targetTrack.id);
+          return next;
+        });
+        await audioEngine.unloadTrackExternalPlugin(targetTrack.id);
+      }
+
       const initialConfig: TrackExternalVstConfig = {
         pluginId: plugin.id,
         name: plugin.name,
@@ -3471,6 +3504,30 @@ export default function App() {
                 if (!selectedTrack) return;
                 const preset = INSTRUMENT_PRESETS[kind]?.[presetIdx];
                 if (preset) {
+                  if (selectedTrack.vstPlugin) {
+                    void audioEngine.unloadTrackExternalPlugin(selectedTrack.id);
+                    setOpeningVstEditors((prev) => {
+                      if (!prev.has(selectedTrack.id)) return prev;
+                      const next = new Set(prev);
+                      next.delete(selectedTrack.id);
+                      return next;
+                    });
+                    setOpenVstEditors((prev) => {
+                      if (!prev.has(selectedTrack.id)) return prev;
+                      const next = new Set(prev);
+                      next.delete(selectedTrack.id);
+                      return next;
+                    });
+                    mutateProject(
+                      (p) => ({
+                        ...p,
+                        tracks: p.tracks.map((tr) =>
+                          tr.id === selectedTrack.id ? { ...tr, vstPlugin: undefined } : tr
+                        ),
+                      }),
+                      false
+                    );
+                  }
                   handleUpdateInstrument(selectedTrack.id, preset);
                   setDockTab('instrument');
                   setPrefs((p) => ({ ...p, showBottomDock: true }));
@@ -3646,7 +3703,7 @@ export default function App() {
             onUpdateLoop={(loopStartBeat, loopEndBeat) =>
               mutateProject((p) => ({ ...p, loopStartBeat, loopEndBeat }), false)
             }
-            onAddTrack={(type, kind) => handleAddTrack(type, kind)}
+            onAddTrack={(type, kind) => handleAddTrack(type, kind, 0, { clean: true })}
             onRequestAddTrack={() => setShowAddTrackModal(true)}
             onAddGroupTrack={handleAddGroupTrack}
             onAssignTrackToGroup={handleAssignTrackToGroup}
@@ -4562,7 +4619,7 @@ export default function App() {
       <AddTrackModal
         open={showAddTrackModal}
         onClose={() => setShowAddTrackModal(false)}
-        onCreateTrack={(type, kind) => handleAddTrack(type, kind)}
+        onCreateTrack={(type, kind) => handleAddTrack(type, kind, 0, { clean: true })}
         onCreateGroupTrack={handleAddGroupTrack}
       />
       <DrumPackModal
