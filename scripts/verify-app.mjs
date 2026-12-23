@@ -71,6 +71,7 @@ const requiredFiles = [
   'public/favicon.ico',
   'electron-builder.yml',
   'LICENSE',
+  'scripts/resolve-release-version.mjs',
   'dist/index.html',
 ];
 for (const file of requiredFiles) {
@@ -290,6 +291,11 @@ if (exists('electron/updater.cjs')) {
     pass('Updater validates HTTPS hosts, compares SemVer/prereleases, and verifies SHA-256');
   } else {
     fail('electron/updater.cjs missing host allowlist, SemVer comparison, or SHA-256 verification');
+  }
+  if (updaterCjs.includes('selectAssetForPlatform(r.assets)') && updaterCjs.includes('stopScheduledChecks')) {
+    pass('Updater filters releases by platform installer and cleans up poll timers');
+  } else {
+    fail('electron/updater.cjs missing platform asset filtering or poll timer cleanup');
   }
 }
 

@@ -327,6 +327,8 @@ function createUpdater({ getMainWindow }) {
   let downloadInFlight = false;
   let selectedAsset = null;
   let checksumAsset = null;
+  let startupTimer = null;
+  let pollTimer = null;
 
   function loadBundledRepo() {
     try {
@@ -397,7 +399,7 @@ function createUpdater({ getMainWindow }) {
   loadSettings();
 
   async function checkForUpdates({ silent = false } = {}) {
-    if (downloadInFlight) return getSnapshot();
+    if (downloadInFlight || (silent && state.status === 'downloaded')) return getSnapshot();
     const repo = state.githubRepo;
     if (!repo) {
       return patchState({
@@ -416,14 +418,17 @@ function createUpdater({ getMainWindow }) {
     });
 
     try {
-      const url = `https://api.github.com/repos/${repo}/releases?per_page=10`;
+      const url = `https://api.github.com/repos/${repo}/releases?per_page=30`;
       const raw = await httpsGetText(url);
       const releases = JSON.parse(raw);
       if (!Array.isArray(releases)) {
         throw new Error('Unexpected response from GitHub Releases API');
       }
 
-      const published = releases.filter((r) => r && !r.draft && typeof r.tag_name === 'string');
+      // Only consider published releases that ship a matching installer asset for this OS.
+      const published = releases.filter(
+        (r) => r && !r.draft && typeof r.tag_name === 'string' && Boolean(selectAssetForPlatform(r.assets))
+      );
       if (published.length === 0) {
         selectedAsset = null;
         checksumAsset = null;
@@ -435,7 +440,7 @@ function createUpdater({ getMainWindow }) {
         });
       }
 
-      // Pick the highest SemVer published release (includes pre-releases like v0.1.0-alpha.2).
+      // Pick the highest SemVer published release (includes pre-releases like v0.2.0-alpha.2).
       published.sort((a, b) => compareSemver(b.tag_name, a.tag_name));
       const latest = published[0];
       const latestVersion = latest.tag_name.trim().replace(/^v/i, '');
@@ -636,11 +641,32 @@ function createUpdater({ getMainWindow }) {
     return { ok: true, state: getSnapshot() };
   }
 
+  function stopScheduledChecks() {
+    if (startupTimer) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
   function scheduleStartupCheck() {
+    stopScheduledChecks();
     if (!state.autoCheck || !state.githubRepo) return;
-    setTimeout(() => {
+    startupTimer = setTimeout(() => {
+      startupTimer = null;
       checkForUpdates({ silent: true }).catch(() => {});
     }, 6000);
+    if (typeof startupTimer.unref === 'function') startupTimer.unref();
+
+    // Silently re-check every 30 minutes while Hexa stays open; never auto-download or restart.
+    pollTimer = setInterval(() => {
+      if (!state.autoCheck || !state.githubRepo) return;
+      checkForUpdates({ silent: true }).catch(() => {});
+    }, 30 * 60 * 1000);
+    if (typeof pollTimer.unref === 'function') pollTimer.unref();
   }
 
   return {
@@ -651,6 +677,7 @@ function createUpdater({ getMainWindow }) {
     openReleasePage,
     updateConfig,
     scheduleStartupCheck,
+    stopScheduledChecks,
   };
 }
 

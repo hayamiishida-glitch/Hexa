@@ -364,6 +364,13 @@ if (hasSingleInstanceLock) {
     ipcMain.handle('hexa-updater:update-config', (_event, cfg) => updater.updateConfig(cfg));
 
     setupAppMenu();
+    // Ensure native C++ VST hosts (JUCE Hexa Native Host & hexa-vst-bridge) are running before the UI starts
+    try {
+      const hostStatus = await vstBridgeManager.prestart();
+      console.log('[Hexa VST] Startup hosts:', hostStatus);
+    } catch (err) {
+      console.warn('[Hexa VST] Prestart warning:', err?.message || err);
+    }
     createWindow();
     updater.scheduleStartupCheck();
 
@@ -375,10 +382,12 @@ if (hasSingleInstanceLock) {
   });
 
   app.on('before-quit', () => {
+    if (updater && updater.stopScheduledChecks) updater.stopScheduledChecks();
     if (vstBridgeManager) vstBridgeManager.shutdown();
   });
 
   app.on('will-quit', () => {
+    if (updater && updater.stopScheduledChecks) updater.stopScheduledChecks();
     if (vstBridgeManager) vstBridgeManager.shutdown();
   });
 

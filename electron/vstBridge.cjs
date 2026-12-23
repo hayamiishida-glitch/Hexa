@@ -348,7 +348,7 @@ class JuceHostClient {
     return parts.join(' — ');
   }
 
-  ensureStarted() {
+  ensureStarted(readyTimeoutMs = 4500) {
     if (this.isRunning()) return Promise.resolve(true);
     if (this.starting) return this.starting;
 
@@ -357,6 +357,19 @@ class JuceHostClient {
     this.lastExitCode = null;
 
     this.starting = new Promise((resolve) => {
+      let settled = false;
+      let readyTimer = null;
+      const settle = (ok) => {
+        if (settled) return;
+        settled = true;
+        if (readyTimer) {
+          clearTimeout(readyTimer);
+          readyTimer = null;
+        }
+        this.starting = null;
+        resolve(ok);
+      };
+
       try {
         const proc = spawn(this.exePath, [], {
           cwd: path.dirname(this.exePath),
@@ -373,6 +386,10 @@ class JuceHostClient {
           try {
             msg = JSON.parse(trimmed);
           } catch {
+            return;
+          }
+          if (msg && msg.event === 'ready') {
+            settle(true);
             return;
           }
           const reqId = msg && typeof msg.id === 'number' ? msg.id : null;
@@ -397,6 +414,7 @@ class JuceHostClient {
           console.error('[HexaNativeHost] spawn error:', detail);
           this._rejectAll(new Error(`JUCE native host failed to start: ${detail}`));
           this.proc = null;
+          settle(false);
         });
         proc.on('exit', (code, signal) => {
           this.lastExitCode = code;
@@ -404,16 +422,19 @@ class JuceHostClient {
           const extra = this.lastStderr ? ` (${this.lastStderr.slice(0, 160)})` : '';
           this._rejectAll(new Error(`JUCE native host exited (${why})${extra}`));
           this.proc = null;
+          settle(false);
         });
 
-        resolve(true);
+        // Bounded fallback: if the binary stays alive without emitting ready within timeout,
+        // proceed if the process is still running so app startup never hangs.
+        readyTimer = setTimeout(() => {
+          settle(this.isRunning());
+        }, readyTimeoutMs);
       } catch (err) {
         this.lastError = err?.message || String(err);
         console.error('[HexaNativeHost] start exception:', this.lastError);
         this.proc = null;
-        resolve(false);
-      } finally {
-        this.starting = null;
+        settle(false);
       }
     });
     return this.starting;
@@ -856,6 +877,20 @@ function createVstBridgeManager() {
       } catch (err) {
         return { ok: false, error: err?.message || String(err) };
       }
+    },
+
+    async prestart() {
+      refreshClients();
+      const [juceRunning, binaryRunning] = await Promise.all([
+        juceClient ? juceClient.ensureStarted(4500).catch(() => false) : Promise.resolve(false),
+        binaryClient ? binaryClient.ensureStarted().catch(() => false) : Promise.resolve(false),
+      ]);
+      return {
+        juceRunning: Boolean(juceRunning),
+        binaryRunning: Boolean(binaryRunning),
+        jucePath: juceClient ? juceClient.exePath : null,
+        binaryPath: binaryClient ? binaryClient.exePath : null,
+      };
     },
 
     shutdown() {
