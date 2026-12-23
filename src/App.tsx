@@ -103,6 +103,7 @@ const APP_VERSION_FALLBACK = '1.0.0-beta.1';
 const MIN_BOTTOM_DOCK_HEIGHT = 348;
 const MAX_BOTTOM_DOCK_HEIGHT = 600;
 const USER_SAMPLES_STORAGE_KEY = 'hexa_user_samples_v1';
+const EDGE_ARROWS_HINT_KEY = 'hexa_edge_arrows_hint_seen_v1';
 
 function inferSampleCategory(name: string): SampleCategory {
   const lower = name.toLowerCase();
@@ -218,6 +219,7 @@ export default function App() {
   const [showUpdateConfirm, setShowUpdateConfirm] = useState(false);
   const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
   const [showDrumPacks, setShowDrumPacks] = useState(false);
+  const [showArrowPulse, setShowArrowPulse] = useState(false);
   const [showSplash, setShowSplash] = useState(true);
   const [showStartupPage, setShowStartupPage] = useState(false);
   const [hasOpenedWorkspace, setHasOpenedWorkspace] = useState(false);
@@ -555,6 +557,30 @@ export default function App() {
     }, intervalMin * 60 * 1000);
     return () => window.clearInterval(timer);
   }, [prefs.autoSaveIntervalMinutes, hasOpenedWorkspace, showSplash]);
+
+  // One-time gentle pulse on first workspace open so new users spot the Side Bar & Studio Bar toggles
+  const dismissArrowPulse = useCallback(() => {
+    setShowArrowPulse(false);
+    try {
+      localStorage.setItem(EDGE_ARROWS_HINT_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hasOpenedWorkspace || showSplash || showStartupPage) return;
+    try {
+      if (localStorage.getItem(EDGE_ARROWS_HINT_KEY) === '1') return;
+    } catch {
+      return;
+    }
+    setShowArrowPulse(true);
+    const timer = window.setTimeout(() => {
+      dismissArrowPulse();
+    }, 2600);
+    return () => window.clearTimeout(timer);
+  }, [hasOpenedWorkspace, showSplash, showStartupPage, dismissArrowPulse]);
 
   // Sync metronome flag
   useEffect(() => {
@@ -3480,16 +3506,28 @@ export default function App() {
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
           }}
+          onMouseEnter={() => {
+            if (showArrowPulse) dismissArrowPulse();
+          }}
         >
-          {/* Expanded invisible proximity hover zone around Side Bar arrow */}
+          {/* Side Bar arrow: clearly visible when closed, softly faded when open, brightens on proximity */}
           <button
             type="button"
-            onClick={() => setPrefs((p) => ({ ...p, showBrowser: !p.showBrowser }))}
-            className="flex items-center justify-center w-full h-12 rounded-r-md border border-l-0 shadow-sm cursor-pointer opacity-15 group-hover:opacity-100 focus-within:opacity-100 focus-visible:opacity-100 hover:bg-[var(--bg-hover)] transition-opacity duration-200"
+            onClick={() => {
+              if (showArrowPulse) dismissArrowPulse();
+              setPrefs((p) => ({ ...p, showBrowser: !p.showBrowser }));
+            }}
+            className={`flex items-center justify-center w-full h-12 rounded-r-md border border-l-0 shadow-sm cursor-pointer group-hover:opacity-100 focus-within:opacity-100 focus-visible:opacity-100 hover:bg-[var(--bg-hover)] transition-opacity duration-200 ${
+              showArrowPulse
+                ? 'opacity-100 hexa-edge-arrow-pulse'
+                : prefs.showBrowser
+                  ? 'opacity-25'
+                  : 'opacity-90'
+            }`}
             style={{
               backgroundColor: 'var(--bg-elevated)',
               borderColor: 'var(--border-strong)',
-              color: prefs.showBrowser ? 'var(--text-secondary)' : 'var(--accent)',
+              color: prefs.showBrowser && !showArrowPulse ? 'var(--text-secondary)' : 'var(--accent)',
             }}
             title={prefs.showBrowser ? 'Collapse Side Bar' : 'Expand Side Bar'}
             aria-label={prefs.showBrowser ? 'Collapse Side Bar' : 'Expand Side Bar'}
@@ -3651,17 +3689,31 @@ export default function App() {
             automationRevealRequest={automationRevealRequest}
           />
 
-          {/* Sleek Edge Arrow Handle to Collapse / Expand Studio Dock (proximity fade) */}
+          {/* Sleek Edge Arrow Handle to Collapse / Expand Studio Dock (state-aware visibility + proximity fade) */}
           <div className="relative h-0 z-40 shrink-0 flex justify-center pointer-events-none">
-            <div className="group pointer-events-auto -translate-y-full flex items-end justify-center w-36 h-10 pb-0">
+            <div
+              className="group pointer-events-auto -translate-y-full flex items-end justify-center w-36 h-10 pb-0"
+              onMouseEnter={() => {
+                if (showArrowPulse) dismissArrowPulse();
+              }}
+            >
               <button
                 type="button"
-                onClick={() => setPrefs((p) => ({ ...p, showBottomDock: !p.showBottomDock }))}
-                className="flex items-center justify-center w-14 h-4 rounded-t-md border border-b-0 shadow-md cursor-pointer opacity-15 group-hover:opacity-100 focus-within:opacity-100 focus-visible:opacity-100 hover:bg-[var(--bg-hover)] transition-opacity duration-200"
+                onClick={() => {
+                  if (showArrowPulse) dismissArrowPulse();
+                  setPrefs((p) => ({ ...p, showBottomDock: !p.showBottomDock }));
+                }}
+                className={`flex items-center justify-center w-14 h-4 rounded-t-md border border-b-0 shadow-md cursor-pointer group-hover:opacity-100 focus-within:opacity-100 focus-visible:opacity-100 hover:bg-[var(--bg-hover)] transition-opacity duration-200 ${
+                  showArrowPulse
+                    ? 'opacity-100 hexa-edge-arrow-pulse'
+                    : prefs.showBottomDock
+                      ? 'opacity-25'
+                      : 'opacity-90'
+                }`}
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
                   borderColor: 'var(--border-strong)',
-                  color: prefs.showBottomDock ? 'var(--text-secondary)' : 'var(--accent)',
+                  color: prefs.showBottomDock && !showArrowPulse ? 'var(--text-secondary)' : 'var(--accent)',
                 }}
                 title={prefs.showBottomDock ? 'Collapse Studio Dock' : 'Expand Studio Dock (Tab for Mixer)'}
                 aria-label={prefs.showBottomDock ? 'Collapse Studio Dock' : 'Expand Studio Dock'}

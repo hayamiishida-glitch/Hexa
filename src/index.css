@@ -329,3 +329,27 @@ input[type="range"].daw-fader::-moz-range-thumb {
   border: 1px solid var(--border-strong);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
+
+/* One-time gentle accent pulse to help first-time users spot panel edge arrows */
+@keyframes hexa-edge-arrow-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 var(--accent-soft);
+    border-color: var(--border-strong);
+  }
+  50% {
+    box-shadow: 0 0 0 6px var(--accent-soft), 0 0 14px var(--accent-soft);
+    border-color: var(--accent);
+  }
+}
+
+.hexa-edge-arrow-pulse {
+  animation: hexa-edge-arrow-pulse 1.2s ease-in-out 2;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hexa-edge-arrow-pulse {
+    animation: none;
+    border-color: var(--accent);
+  }
+}
+
