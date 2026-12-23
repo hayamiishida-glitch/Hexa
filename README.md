@@ -1,15 +1,15 @@
 # Hexa
 
-Hexa is a lightweight, customizable Digital Audio Workstation with multi-track recording, built-in virtual instruments, live audio effects, a piano roll, drum sequencer, mixer console, and offline WAV export.
+Hexa is a lightweight, customizable Digital Audio Workstation built on a single clean **TypeScript + React + Electron** codebase so the exact same app ships seamlessly as standalone offline installers for **Windows** and **macOS**.
 
-## Download & Install (Windows)
+## Download & Install
 
-Hexa ships as a **single standalone all-in-one Windows installer** (`Hexa-v0.1.0-alpha.1-windows-x64-setup.exe`). Everything—app interface, audio engine, bundled fonts, runtime, and icons—is installed directly to your PC (`C:\Program Files\Hexa` by default) with zero internet connection required afterward.
+Pre-built standalone installers are generated automatically by GitHub Actions (all assets, audio engine, and fonts are bundled inside—no internet required after install):
 
-- Installs with a classic setup wizard (License, custom install directory, Start Menu & Desktop shortcuts, `.dawproject` file association, and Add/Remove Programs uninstaller).
-- Uninstalling or updating keeps your saved projects intact.
+- **Windows (x64)** — `Hexa-v0.1.0-alpha.1-windows-x64-setup.exe` (wizard installer for `C:\Program Files\Hexa`, Start Menu & Desktop shortcuts, `.dawproject` association, uninstaller)
+- **macOS (Apple Silicon & Intel)** — `Hexa-v0.1.0-alpha.1-mac-arm64.dmg` / `Hexa-v0.1.0-alpha.1-mac-x64.dmg` (drag Hexa to Applications)
 
-Download from the **Actions** tab (latest **Hexa Windows Release Build** → **Artifacts**) or from the **Releases** page after pushing a `v*` tag:
+Download from **Actions** → latest **Hexa Desktop Release Build** → **Artifacts**, or from **Releases** after pushing a version tag:
 
 ```bash
 git tag v0.1.0-alpha.1
@@ -27,32 +27,33 @@ git push origin v0.1.0-alpha.1
   - **Echo Delay** with filtered feedback.
   - **Detailed Reverb** with room presets, pre-delay, decay, size, damping, low-cut, early reflections, stereo width, mix, and live wet-tail visualizer.
 - **Empty FX Chain by Default**: starts clean with 0 effects; drag FX from the sidebar or right-click empty space in the Studio Dock to insert them.
-- **Recording & I/O**: microphone recording, audio input/output hardware & bus selection, `.wav` / `.mid` / `.dawproject` import, `.hexa.json` / `.dawproject` save & load, and 16-bit 44.1 kHz stereo WAV export.
-- **Customizable Workspace**: multiple themes, accent colors, grid line visibility, and shortcuts (`Ctrl+C`, `Ctrl+P`, `Ctrl+E`, `Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+S`).
+- **Recording & I/O**: microphone recording, audio hardware & bus selection, `.wav` / `.mid` / `.dawproject` import, `.hexa.json` / `.dawproject` save & load, and 16-bit 44.1 kHz stereo WAV export.
+- **Cross-Platform Shortcuts**: works with `Ctrl` on Windows and `Cmd` on macOS (`C`, `P`, `E`, `Z`, `Shift+Z`, `S`).
 
 ## Repository Layout
 
-- `src/` — Complete Hexa studio interface, DSP engine, instruments, and effects (React, TypeScript, Vite, Tailwind CSS, Web Audio API)
-- `electron/` — Native frameless Windows desktop shell with single-instance lock and working close, minimize, and maximize controls
-- `build/icon.ico` — Multi-resolution application icon
-- `electron-builder.yml` — Standalone Windows NSIS installer configuration
-- `.github/workflows/hexa-alpha-release.yml` — Automated Windows standalone installer build workflow
+- `src/` — Complete Hexa UI, audio engine, instruments, effects, and offline bundled fonts
+- `electron/` — Minimal native desktop wrapper (single-instance lock, window controls, macOS menu, mic permissions)
+- `build/` — App icons (`icon.ico` for Windows, `icon.png` for macOS)
+- `electron-builder.yml` — Unified Windows + macOS standalone installer config
+- `.github/workflows/hexa-alpha-release.yml` — Automated parallel Windows + macOS release pipeline
 
-## Building from Source
+## Local Development & Building
 
 Requires [Node.js](https://nodejs.org) 20+.
 
 ```bash
-# Install dependencies and run in development
+# Install dependencies and launch dev server
 npm install
 npm run dev
 
-# Build offline production bundle
-npm run build
+# Install desktop packager (once)
+npm install --no-save electron electron-builder
 
-# Build standalone Windows installer (.exe)
-npm install --no-save --legacy-peer-deps electron electron-builder
-npx electron-builder --win nsis --x64 --publish never
+# Build standalone installers
+npm run dist:win   # Windows .exe setup installer
+npm run dist:mac   # macOS .dmg installers (arm64 + x64)
+npm run dist:all   # Both platforms
 ```
 
 ## License

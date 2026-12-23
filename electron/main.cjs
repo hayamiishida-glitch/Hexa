@@ -1,9 +1,10 @@
-const { app, BrowserWindow, ipcMain, session, shell } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, session, shell, systemPreferences } = require('electron');
 const path = require('path');
 
 app.setName('Hexa');
 
 let mainWindow = null;
+const isMac = process.platform === 'darwin';
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) {
@@ -17,6 +18,60 @@ if (!hasSingleInstanceLock) {
   });
 }
 
+function getAppIcon() {
+  const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  return path.join(__dirname, '..', 'build', iconFile);
+}
+
+function setupAppMenu() {
+  if (!isMac) {
+    Menu.setApplicationMenu(null);
+    return;
+  }
+
+  app.setAboutPanelOptions({
+    applicationName: 'Hexa',
+    applicationVersion: app.getVersion(),
+    copyright: 'Copyright © 2026 Hexa Studio',
+  });
+
+  const template = [
+    {
+      label: app.name,
+      submenu: [
+        { role: 'about' },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
+      ],
+    },
+    {
+      label: 'Window',
+      submenu: [
+        { role: 'minimize' },
+        { role: 'zoom' },
+        { role: 'close' },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -24,9 +79,8 @@ function createWindow() {
     minWidth: 1024,
     minHeight: 680,
     frame: false,
-    titleBarStyle: 'hidden',
     backgroundColor: '#0b0d10',
-    icon: path.join(__dirname, '..', 'build', 'icon.ico'),
+    icon: getAppIcon(),
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -37,7 +91,9 @@ function createWindow() {
     },
   });
 
-  mainWindow.removeMenu();
+  if (!isMac) {
+    mainWindow.removeMenu();
+  }
 
   mainWindow.once('ready-to-show', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -77,55 +133,59 @@ function createWindow() {
 }
 
 if (hasSingleInstanceLock) {
-app.whenReady().then(() => {
-  // Allow microphone recording & audio device enumeration cleanly inside the desktop app.
-  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-    if (permission === 'media' || permission === 'audioCapture' || permission === 'clipboard-sanitized-write') {
-      callback(true);
-    } else {
-      callback(false);
+  app.whenReady().then(async () => {
+    if (isMac && systemPreferences.askForMediaAccess) {
+      systemPreferences.askForMediaAccess('microphone').catch(() => {});
+    }
+
+    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      if (permission === 'media' || permission === 'audioCapture' || permission === 'clipboard-sanitized-write') {
+        callback(true);
+      } else {
+        callback(false);
+      }
+    });
+
+    session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+      return permission === 'media' || permission === 'audioCapture';
+    });
+
+    ipcMain.handle('hexa-window:minimize', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
+    });
+
+    ipcMain.handle('hexa-window:toggle-maximize', () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return false;
+      if (mainWindow.isMaximized()) {
+        mainWindow.unmaximize();
+        return false;
+      }
+      mainWindow.maximize();
+      return true;
+    });
+
+    ipcMain.handle('hexa-window:is-maximized', () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return false;
+      return mainWindow.isMaximized();
+    });
+
+    ipcMain.handle('hexa-window:close', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+    });
+
+    setupAppMenu();
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (!isMac) {
+      app.quit();
     }
   });
-
-  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
-    return permission === 'media' || permission === 'audioCapture';
-  });
-
-  ipcMain.handle('hexa-window:minimize', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
-  });
-
-  ipcMain.handle('hexa-window:toggle-maximize', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return false;
-    if (mainWindow.isMaximized()) {
-      mainWindow.unmaximize();
-      return false;
-    }
-    mainWindow.maximize();
-    return true;
-  });
-
-  ipcMain.handle('hexa-window:is-maximized', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return false;
-    return mainWindow.isMaximized();
-  });
-
-  ipcMain.handle('hexa-window:close', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
-  });
-
-  createWindow();
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
-  });
-});
-
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
 }

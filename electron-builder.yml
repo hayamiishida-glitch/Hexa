@@ -39,8 +39,24 @@ nsis:
   license: LICENSE
   artifactName: Hexa-v${version}-windows-x64-setup.${ext}
 
+mac:
+  icon: build/icon.png
+  category: public.app-category.music
+  hardenedRuntime: false
+  identity: null
+  extendInfo:
+    NSMicrophoneUsageDescription: Hexa needs microphone access to record audio tracks.
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+
+dmg:
+  artifactName: Hexa-v${version}-mac-${arch}.${ext}
+  title: Hexa ${version}
+
 fileAssociations:
   - ext: dawproject
     name: Hexa DAWProject Session
     role: Editor
-    icon: build/icon.ico
