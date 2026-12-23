@@ -44,10 +44,16 @@ function mapAutoParamToDawProjectTarget(trackId: string, param: AutomationParamI
       return { parameter: `${trackId}_send_rev`, unit: 'linear' };
     case 'delaySend':
       return { parameter: `${trackId}_send_dly`, unit: 'linear' };
+    default:
+      return { parameter: `${trackId}_param_${param}`, unit: 'normalized' };
   }
 }
 
 function inferAutoParamFromTarget(paramAttr: string): AutomationParamId {
+  const markerIdx = paramAttr.indexOf('_param_');
+  if (markerIdx >= 0) {
+    return paramAttr.slice(markerIdx + '_param_'.length) as AutomationParamId;
+  }
   const low = paramAttr.toLowerCase();
   if (low.includes('pan')) return 'pan';
   if (low.includes('cutoff') || low.includes('filter')) return 'cutoff';

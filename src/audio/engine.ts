@@ -1,11 +1,13 @@
-import { ProjectData, Track } from '../types/daw';
+import { AutomationParamId, InstrumentParams, ProjectData, Track } from '../types/daw';
 import {
   applyExtraEqPool,
   applyTrackEffects,
   buildTrackChannel,
+  createDriveCurve,
   createExtraEqPool,
   createImpulseResponse,
   disconnectTrackChannel,
+  rerouteTrackChannel,
   TrackChannelNodes,
 } from './effects';
 import {
@@ -417,7 +419,12 @@ class DawAudioEngine {
 
     const anySolo = project.tracks.some((tr) => tr.solo);
     const activeIds = new Set<string>();
+    const groupTrackMap = new Map<string, Track>();
+    project.tracks.forEach((tr) => {
+      if (tr.type === 'group') groupTrackMap.set(tr.id, tr);
+    });
 
+    // Pass 1: Ensure every track channel exists (so group inputs exist before routing children)
     project.tracks.forEach((track) => {
       activeIds.add(track.id);
       let ch = this.channels.get(track.id);
@@ -434,8 +441,18 @@ class DawAudioEngine {
       } else {
         applyTrackEffects(this.ctx!, ch, track.effects);
       }
+    });
 
-      this.applyTrackAutomationAtBeat(track, ch, anySolo, this.playheadBeat, t, 0.02);
+    // Pass 2: Route child tracks into their parent group track's FX input (or master bus)
+    project.tracks.forEach((track) => {
+      const ch = this.channels.get(track.id);
+      if (!ch) return;
+      const parentGroup =
+        track.type !== 'group' && track.groupId ? groupTrackMap.get(track.groupId) : undefined;
+      const parentCh = parentGroup ? this.channels.get(parentGroup.id) : undefined;
+      rerouteTrackChannel(ch, parentCh ? parentCh.input : this.masterEqLow!);
+
+      this.applyTrackAutomationAtBeat(track, ch, anySolo, this.playheadBeat, t, 0.02, parentGroup);
     });
 
     // Clean up deleted tracks
@@ -453,29 +470,31 @@ class DawAudioEngine {
     anySolo: boolean,
     beat: number,
     audioTime: number,
-    smooth = 0.018
+    smooth = 0.018,
+    parentGroup?: Track
   ): void {
-    const audible = !track.muted && (!anySolo || track.solo);
+    const hasSoloedChild =
+      track.type === 'group' &&
+      Boolean(this.project?.tracks.some((tr) => tr.groupId === track.id && tr.solo));
+    const childAudibleBySolo = !anySolo || track.solo || Boolean(parentGroup?.solo) || hasSoloedChild;
+    const audible = !track.muted && childAudibleBySolo;
     const lanes = track.automation || [];
-    const volLane = lanes.find((l) => l.param === 'volume');
-    const panLane = lanes.find((l) => l.param === 'pan');
-    const cutLane = lanes.find((l) => l.param === 'cutoff');
-    const revLane = lanes.find((l) => l.param === 'reverbSend');
-    const dlyLane = lanes.find((l) => l.param === 'delaySend');
+    const evalParam = (p: AutomationParamId): number | null =>
+      evaluateAutomationLane(lanes.find((l) => l.param === p), beat);
 
-    const volNorm = evaluateAutomationLane(volLane, beat);
+    const volNorm = evalParam('volume');
     const targetVol = volNorm !== null ? normToAutoValue('volume', volNorm) : track.volume;
     ch.fader.gain.setTargetAtTime(audible ? targetVol : 0, audioTime, smooth);
 
-    const panNorm = evaluateAutomationLane(panLane, beat);
+    const panNorm = evalParam('pan');
     const targetPan = panNorm !== null ? normToAutoValue('pan', panNorm) : track.pan;
     ch.panner.pan.setTargetAtTime(targetPan, audioTime, smooth);
 
-    const cutNorm = evaluateAutomationLane(cutLane, beat);
+    const cutNorm = evalParam('cutoff');
     const targetCut = cutNorm !== null ? normToAutoValue('cutoff', cutNorm) : 20000;
     ch.autoFilter.frequency.setTargetAtTime(Math.max(80, Math.min(20000, targetCut)), audioTime, smooth);
 
-    const revNorm = evaluateAutomationLane(revLane, beat);
+    const revNorm = evalParam('reverbSend');
     const targetRev =
       revNorm !== null
         ? normToAutoValue('reverbSend', revNorm)
@@ -484,7 +503,7 @@ class DawAudioEngine {
         : 0;
     ch.sendReverb.gain.setTargetAtTime(targetRev, audioTime, smooth);
 
-    const dlyNorm = evaluateAutomationLane(dlyLane, beat);
+    const dlyNorm = evalParam('delaySend');
     const targetDly =
       dlyNorm !== null
         ? normToAutoValue('delaySend', dlyNorm)
@@ -492,6 +511,158 @@ class DawAudioEngine {
         ? Math.max(0, Math.min(1, track.sends.delay.amount))
         : 0;
     ch.sendDelay.gain.setTargetAtTime(targetDly, audioTime, smooth);
+
+    // Parametric EQ automation
+    if (track.effects.eq.enabled) {
+      const lowType = track.effects.eq.lowType ?? 'lowshelf';
+      const highType = track.effects.eq.highType ?? 'highshelf';
+      const eqLow = evalParam('fx.eq.low');
+      if (eqLow !== null && lowType === 'lowshelf') {
+        ch.eqLow.gain.setTargetAtTime(normToAutoValue('fx.eq.low', eqLow), audioTime, smooth);
+      }
+      const eqMid = evalParam('fx.eq.mid');
+      if (eqMid !== null) {
+        ch.eqMid.gain.setTargetAtTime(normToAutoValue('fx.eq.mid', eqMid), audioTime, smooth);
+      }
+      const eqHigh = evalParam('fx.eq.high');
+      if (eqHigh !== null && highType === 'highshelf') {
+        ch.eqHigh.gain.setTargetAtTime(normToAutoValue('fx.eq.high', eqHigh), audioTime, smooth);
+      }
+      const eqLowF = evalParam('fx.eq.lowFreq');
+      if (eqLowF !== null) {
+        ch.eqLow.frequency.setTargetAtTime(normToAutoValue('fx.eq.lowFreq', eqLowF), audioTime, smooth);
+      }
+      const eqMidF = evalParam('fx.eq.midFreq');
+      if (eqMidF !== null) {
+        ch.eqMid.frequency.setTargetAtTime(normToAutoValue('fx.eq.midFreq', eqMidF), audioTime, smooth);
+      }
+      const eqMidQ = evalParam('fx.eq.midQ');
+      if (eqMidQ !== null) {
+        ch.eqMid.Q.setTargetAtTime(normToAutoValue('fx.eq.midQ', eqMidQ), audioTime, smooth);
+      }
+      const eqHighF = evalParam('fx.eq.highFreq');
+      if (eqHighF !== null) {
+        ch.eqHigh.frequency.setTargetAtTime(normToAutoValue('fx.eq.highFreq', eqHighF), audioTime, smooth);
+      }
+      const eqTrim = evalParam('fx.eq.outputGain');
+      if (eqTrim !== null) {
+        ch.eqTrim.gain.setTargetAtTime(Math.pow(10, normToAutoValue('fx.eq.outputGain', eqTrim) / 20), audioTime, smooth);
+      }
+    }
+
+    // Drive automation
+    if (track.effects.drive.enabled) {
+      const drvAmt = evalParam('fx.drive.amount');
+      if (drvAmt !== null) {
+        const amt = normToAutoValue('fx.drive.amount', drvAmt);
+        ch.driveShaper.curve = createDriveCurve(amt);
+        ch.driveDry.gain.setTargetAtTime(amt > 0.01 ? 0.35 : 1, audioTime, smooth);
+        ch.driveWet.gain.setTargetAtTime(amt > 0.01 ? 0.65 : 0, audioTime, smooth);
+      }
+    }
+
+    // Compressor automation
+    if (track.effects.compressor.enabled) {
+      const thr = evalParam('fx.comp.threshold');
+      if (thr !== null) {
+        ch.comp.threshold.setTargetAtTime(normToAutoValue('fx.comp.threshold', thr), audioTime, smooth);
+      }
+      const rat = evalParam('fx.comp.ratio');
+      if (rat !== null) {
+        ch.comp.ratio.setTargetAtTime(normToAutoValue('fx.comp.ratio', rat), audioTime, smooth);
+      }
+      const mk = evalParam('fx.comp.makeup');
+      if (mk !== null) {
+        ch.compMakeup.gain.setTargetAtTime(Math.pow(10, normToAutoValue('fx.comp.makeup', mk) / 20), audioTime, smooth);
+      }
+    }
+
+    // Delay automation
+    if (track.effects.delay.enabled) {
+      const dTime = evalParam('fx.delay.time');
+      if (dTime !== null) {
+        ch.delayNode.delayTime.setTargetAtTime(
+          Math.max(0.03, Math.min(1.2, normToAutoValue('fx.delay.time', dTime))),
+          audioTime,
+          0.04
+        );
+      }
+      const dFb = evalParam('fx.delay.feedback');
+      if (dFb !== null) {
+        ch.delayFeedback.gain.setTargetAtTime(
+          Math.max(0, Math.min(0.84, normToAutoValue('fx.delay.feedback', dFb))),
+          audioTime,
+          smooth
+        );
+      }
+      const dMix = evalParam('fx.delay.mix');
+      if (dMix !== null) {
+        ch.delayWet.gain.setTargetAtTime(
+          Math.max(0, Math.min(1, normToAutoValue('fx.delay.mix', dMix))),
+          audioTime,
+          smooth
+        );
+      }
+    }
+
+    // Reverb automation
+    if (track.effects.reverb.enabled) {
+      const rMix = evalParam('fx.reverb.mix');
+      if (rMix !== null) {
+        const mixVal = Math.max(0, Math.min(1, normToAutoValue('fx.reverb.mix', rMix)));
+        ch.reverbDry.gain.setTargetAtTime(1 - mixVal * 0.35, audioTime, smooth);
+        ch.reverbWet.gain.setTargetAtTime(mixVal, audioTime, smooth);
+      }
+      const rPre = evalParam('fx.reverb.preDelay');
+      if (rPre !== null) {
+        ch.reverbPreDelay.delayTime.setTargetAtTime(
+          Math.max(0, Math.min(0.18, normToAutoValue('fx.reverb.preDelay', rPre) / 1000)),
+          audioTime,
+          smooth
+        );
+      }
+      const rDamp = evalParam('fx.reverb.damping');
+      if (rDamp !== null) {
+        ch.reverbDamp.frequency.setTargetAtTime(
+          Math.max(1200, Math.min(18000, normToAutoValue('fx.reverb.damping', rDamp))),
+          audioTime,
+          smooth
+        );
+      }
+      const rLoCut = evalParam('fx.reverb.lowCut');
+      if (rLoCut !== null) {
+        ch.reverbLowCut.frequency.setTargetAtTime(
+          Math.max(20, Math.min(600, normToAutoValue('fx.reverb.lowCut', rLoCut))),
+          audioTime,
+          smooth
+        );
+      }
+    }
+  }
+
+  private getEffectiveInstrumentAtBeat(track: Track, beat: number): InstrumentParams {
+    const lanes = track.automation;
+    if (!lanes || lanes.length === 0) return track.instrument;
+    let next: InstrumentParams | null = null;
+    const ensure = () => {
+      if (!next) next = { ...track.instrument };
+      return next;
+    };
+    const apply = (param: AutomationParamId, key: keyof InstrumentParams) => {
+      const n = evaluateAutomationLane(lanes.find((l) => l.param === param), beat);
+      if (n !== null) {
+        (ensure() as unknown as Record<string, number>)[key] = normToAutoValue(param, n);
+      }
+    };
+    apply('inst.cutoff', 'cutoff');
+    apply('inst.resonance', 'resonance');
+    apply('inst.drive', 'drive');
+    apply('inst.attack', 'attack');
+    apply('inst.decay', 'decay');
+    apply('inst.sustain', 'sustain');
+    apply('inst.release', 'release');
+    apply('inst.tone', 'tone');
+    return next ?? track.instrument;
   }
 
   private getOrCreateChannel(track: Track): TrackChannelNodes {
@@ -556,7 +727,10 @@ class DawAudioEngine {
       const t = this.ctx.currentTime;
       this.project.tracks.forEach((tr) => {
         const ch = this.channels.get(tr.id);
-        if (ch) this.applyTrackAutomationAtBeat(tr, ch, anySolo, this.playheadBeat, t, 0.015);
+        const parentGroup = tr.groupId
+          ? this.project!.tracks.find((g) => g.type === 'group' && g.id === tr.groupId)
+          : undefined;
+        if (ch) this.applyTrackAutomationAtBeat(tr, ch, anySolo, this.playheadBeat, t, 0.015, parentGroup);
       });
     }
     this.onBeatUpdate?.(this.playheadBeat);
@@ -752,7 +926,10 @@ class DawAudioEngine {
     this.project.tracks.forEach((track) => {
       if (!track.automation || track.automation.length === 0) return;
       const ch = this.channels.get(track.id);
-      if (ch) this.applyTrackAutomationAtBeat(track, ch, anySoloLive, this.playheadBeat, nowTime, 0.02);
+      const parentGroup = track.groupId
+        ? this.project!.tracks.find((g) => g.type === 'group' && g.id === track.groupId)
+        : undefined;
+      if (ch) this.applyTrackAutomationAtBeat(track, ch, anySoloLive, this.playheadBeat, nowTime, 0.02, parentGroup);
     });
 
     this.onBeatUpdate?.(this.playheadBeat);
@@ -822,7 +999,7 @@ class DawAudioEngine {
             scheduleInstrumentNote(
               ctx,
               ch.input,
-              track.instrument,
+              this.getEffectiveInstrumentAtBeat(track, absStart),
               note.pitch,
               note.velocity,
               baseAudioTime + delaySec,
@@ -1591,12 +1768,42 @@ class DawAudioEngine {
     }
 
     const anySolo = project.tracks.some((tr) => tr.solo);
+    const offlineGroupMap = new Map<string, Track>();
+    const offlineGroupChannels = new Map<string, TrackChannelNodes>();
 
+    // Pass 1: Build group bus channels first so member tracks route through group FX
     project.tracks.forEach((track) => {
-      if (track.muted || (anySolo && !track.solo)) return;
-      const ch = buildTrackChannel(
+      if (track.type !== 'group') return;
+      offlineGroupMap.set(track.id, track);
+      const hasSoloedChild = project.tracks.some((tr) => tr.groupId === track.id && tr.solo);
+      if (track.muted || (anySolo && !track.solo && !hasSoloedChild)) return;
+      const gch = buildTrackChannel(
         offline,
         masterEqLow,
+        track.effects,
+        false,
+        offlineSendRevIn,
+        offlineSendDlyIn
+      );
+      gch.fader.gain.value = track.volume;
+      gch.panner.pan.value = track.pan;
+      gch.autoFilter.frequency.value = 20000;
+      gch.sendReverb.gain.value = track.sends?.reverb?.enabled ? track.sends.reverb.amount : 0;
+      gch.sendDelay.gain.value = track.sends?.delay?.enabled ? track.sends.delay.amount : 0;
+      offlineGroupChannels.set(track.id, gch);
+    });
+
+    project.tracks.forEach((track) => {
+      if (track.type === 'group') return;
+      const parentGroup = track.groupId ? offlineGroupMap.get(track.groupId) : undefined;
+      if (parentGroup && parentGroup.muted) return;
+      if (track.muted) return;
+      if (anySolo && !track.solo && !parentGroup?.solo) return;
+      if (parentGroup && !offlineGroupChannels.has(parentGroup.id)) return;
+      const destNode = parentGroup ? offlineGroupChannels.get(parentGroup.id)!.input : masterEqLow;
+      const ch = buildTrackChannel(
+        offline,
+        destNode,
         track.effects,
         false,
         offlineSendRevIn,
@@ -1647,6 +1854,36 @@ class DawAudioEngine {
       scheduleOfflineParam(lanes.find((l) => l.param === 'delaySend'), ch.sendDelay.gain, (n) =>
         normToAutoValue('delaySend', n)
       );
+      if (track.effects.eq.enabled) {
+        if ((track.effects.eq.lowType ?? 'lowshelf') === 'lowshelf') {
+          scheduleOfflineParam(lanes.find((l) => l.param === 'fx.eq.low'), ch.eqLow.gain, (n) => normToAutoValue('fx.eq.low', n));
+        }
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.eq.mid'), ch.eqMid.gain, (n) => normToAutoValue('fx.eq.mid', n));
+        if ((track.effects.eq.highType ?? 'highshelf') === 'highshelf') {
+          scheduleOfflineParam(lanes.find((l) => l.param === 'fx.eq.high'), ch.eqHigh.gain, (n) => normToAutoValue('fx.eq.high', n));
+        }
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.eq.lowFreq'), ch.eqLow.frequency, (n) => normToAutoValue('fx.eq.lowFreq', n));
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.eq.midFreq'), ch.eqMid.frequency, (n) => normToAutoValue('fx.eq.midFreq', n));
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.eq.midQ'), ch.eqMid.Q, (n) => normToAutoValue('fx.eq.midQ', n));
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.eq.highFreq'), ch.eqHigh.frequency, (n) => normToAutoValue('fx.eq.highFreq', n));
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.eq.outputGain'), ch.eqTrim.gain, (n) => Math.pow(10, normToAutoValue('fx.eq.outputGain', n) / 20));
+      }
+      if (track.effects.compressor.enabled) {
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.comp.threshold'), ch.comp.threshold, (n) => normToAutoValue('fx.comp.threshold', n));
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.comp.ratio'), ch.comp.ratio, (n) => normToAutoValue('fx.comp.ratio', n));
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.comp.makeup'), ch.compMakeup.gain, (n) => Math.pow(10, normToAutoValue('fx.comp.makeup', n) / 20));
+      }
+      if (track.effects.delay.enabled) {
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.delay.time'), ch.delayNode.delayTime, (n) => Math.max(0.03, Math.min(1.2, normToAutoValue('fx.delay.time', n))));
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.delay.feedback'), ch.delayFeedback.gain, (n) => Math.max(0, Math.min(0.84, normToAutoValue('fx.delay.feedback', n))));
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.delay.mix'), ch.delayWet.gain, (n) => Math.max(0, Math.min(1, normToAutoValue('fx.delay.mix', n))));
+      }
+      if (track.effects.reverb.enabled) {
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.reverb.mix'), ch.reverbWet.gain, (n) => Math.max(0, Math.min(1, normToAutoValue('fx.reverb.mix', n))));
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.reverb.preDelay'), ch.reverbPreDelay.delayTime, (n) => Math.max(0, Math.min(0.18, normToAutoValue('fx.reverb.preDelay', n) / 1000)));
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.reverb.damping'), ch.reverbDamp.frequency, (n) => Math.max(1200, Math.min(18000, normToAutoValue('fx.reverb.damping', n))));
+        scheduleOfflineParam(lanes.find((l) => l.param === 'fx.reverb.lowCut'), ch.reverbLowCut.frequency, (n) => Math.max(20, Math.min(600, normToAutoValue('fx.reverb.lowCut', n))));
+      }
 
       track.clips.forEach((clip) => {
         const clipEnd = clip.startBeat + clip.durationBeats;
@@ -1685,7 +1922,7 @@ class DawAudioEngine {
           scheduleInstrumentNote(
             offline,
             ch.input,
-            track.instrument,
+            this.getEffectiveInstrumentAtBeat(track, absStart),
             note.pitch,
             note.velocity,
             whenSec,

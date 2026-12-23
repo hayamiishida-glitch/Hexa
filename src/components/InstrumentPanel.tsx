@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, SlidersHorizontal, Waves, Activity } from 'lucide-react';
-import { DRUM_LANES, InstrumentKind, InstrumentParams, SynthWaveform, Track } from '../types/daw';
+import { AutomationParamId, DRUM_LANES, InstrumentKind, InstrumentParams, SynthWaveform, Track } from '../types/daw';
 import { INSTRUMENT_LABELS, INSTRUMENT_PRESETS } from '../data/presets';
 import { isBlackKey, NOTE_KEY_LABELS } from '../utils/music';
 import { audioEngine } from '../audio/engine';
@@ -17,6 +17,7 @@ interface InstrumentPanelProps {
   onApplyPreset: (trackId: string, preset: InstrumentParams) => void;
   onNoteOn: (pitch: number) => void;
   onNoteOff: (pitch: number) => void;
+  onAddAutomation?: (trackId: string, param: AutomationParamId, currentNorm: number) => void;
 }
 
 const WaveformIcon: React.FC<{ wave: SynthWaveform; color: string }> = ({ wave, color }) => {
@@ -115,8 +116,22 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
   onApplyPreset,
   onNoteOn,
   onNoteOff,
+  onAddAutomation,
 }) => {
   const [mouseDownPitch, setMouseDownPitch] = useState<number | null>(null);
+  const automatedParams = useMemo(() => {
+    const s = new Set<AutomationParamId>();
+    if (track?.automation) {
+      for (const l of track.automation) {
+        if (l.points.length > 0) s.add(l.param);
+      }
+    }
+    return s;
+  }, [track?.automation]);
+  const handleTrackAuto =
+    track && onAddAutomation
+      ? (param: AutomationParamId, currentNorm: number) => onAddAutomation(track.id, param, currentNorm)
+      : undefined;
 
   const inst = track?.instrument;
   const adsr = useMemo(
@@ -330,6 +345,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                 color={accent}
                 formatValue={(v) => `${Math.round(v * 100)}%`}
                 onChange={(tone) => onUpdateInstrument(track.id, { tone })}
+                automationParam="inst.tone"
+                hasAutomation={automatedParams.has('inst.tone')}
+                onAddAutomation={handleTrackAuto}
               />
               <Knob
                 label="Decay"
@@ -342,6 +360,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                 color={accent}
                 formatValue={(v) => `${Math.round(v * 100)}%`}
                 onChange={(decay) => onUpdateInstrument(track.id, { decay })}
+                automationParam="inst.decay"
+                hasAutomation={automatedParams.has('inst.decay')}
+                onAddAutomation={handleTrackAuto}
               />
               <Knob
                 label="Cutoff"
@@ -354,6 +375,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                 color={accent}
                 formatValue={(v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`)}
                 onChange={(cutoff) => onUpdateInstrument(track.id, { cutoff })}
+                automationParam="inst.cutoff"
+                hasAutomation={automatedParams.has('inst.cutoff')}
+                onAddAutomation={handleTrackAuto}
               />
               <Knob
                 label="Drive"
@@ -366,6 +390,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                 color={accent}
                 formatValue={(v) => `${Math.round(v * 100)}%`}
                 onChange={(drive) => onUpdateInstrument(track.id, { drive })}
+                automationParam="inst.drive"
+                hasAutomation={automatedParams.has('inst.drive')}
+                onAddAutomation={handleTrackAuto}
               />
             </div>
           </div>
@@ -416,6 +443,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   color={accent}
                   formatValue={(v) => (v < 0.1 ? `${Math.round(v * 1000)}ms` : `${v.toFixed(2)}s`)}
                   onChange={(attack) => onUpdateInstrument(track.id, { attack })}
+                  automationParam="inst.attack"
+                  hasAutomation={automatedParams.has('inst.attack')}
+                  onAddAutomation={handleTrackAuto}
                 />
                 <Knob
                   label="Decay"
@@ -428,6 +458,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   color={accent}
                   formatValue={(v) => `${v.toFixed(2)}s`}
                   onChange={(decay) => onUpdateInstrument(track.id, { decay })}
+                  automationParam="inst.decay"
+                  hasAutomation={automatedParams.has('inst.decay')}
+                  onAddAutomation={handleTrackAuto}
                 />
                 <Knob
                   label="Sustain"
@@ -440,6 +473,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   color={accent}
                   formatValue={(v) => `${Math.round(v * 100)}%`}
                   onChange={(sustain) => onUpdateInstrument(track.id, { sustain })}
+                  automationParam="inst.sustain"
+                  hasAutomation={automatedParams.has('inst.sustain')}
+                  onAddAutomation={handleTrackAuto}
                 />
                 <Knob
                   label="Release"
@@ -452,6 +488,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   color={accent}
                   formatValue={(v) => `${v.toFixed(2)}s`}
                   onChange={(release) => onUpdateInstrument(track.id, { release })}
+                  automationParam="inst.release"
+                  hasAutomation={automatedParams.has('inst.release')}
+                  onAddAutomation={handleTrackAuto}
                 />
               </div>
             </div>
@@ -498,6 +537,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   color={accent}
                   formatValue={(v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`)}
                   onChange={(cutoff) => onUpdateInstrument(track.id, { cutoff })}
+                  automationParam="inst.cutoff"
+                  hasAutomation={automatedParams.has('inst.cutoff')}
+                  onAddAutomation={handleTrackAuto}
                 />
                 <Knob
                   label="Res"
@@ -510,6 +552,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   color={accent}
                   formatValue={(v) => v.toFixed(1)}
                   onChange={(resonance) => onUpdateInstrument(track.id, { resonance })}
+                  automationParam="inst.resonance"
+                  hasAutomation={automatedParams.has('inst.resonance')}
+                  onAddAutomation={handleTrackAuto}
                 />
                 <Knob
                   label={inst.kind === 'electric-piano' ? 'Tine' : inst.kind === 'bass-synth' ? 'Sub' : 'Detune'}
@@ -533,6 +578,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                         : { tone: val }
                     )
                   }
+                  automationParam={inst.kind === 'poly-synth' || inst.kind === 'warm-pad' ? undefined : 'inst.tone'}
+                  hasAutomation={inst.kind === 'poly-synth' || inst.kind === 'warm-pad' ? false : automatedParams.has('inst.tone')}
+                  onAddAutomation={inst.kind === 'poly-synth' || inst.kind === 'warm-pad' ? undefined : handleTrackAuto}
                 />
               </div>
             </div>

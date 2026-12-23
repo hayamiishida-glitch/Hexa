@@ -7,6 +7,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Sliders, Piano, AudioLines, LayoutGrid, ChevronDown } from 'lucide-react';
 import {
   AutomationLane,
+  AutomationParamId,
   DockTab,
   InstrumentKind,
   InstrumentParams,
@@ -44,6 +45,7 @@ import {
 } from './utils/midiImport';
 import {
   formatKeyName,
+  getAutomationParamMeta,
   getKeyAtBeat,
   getSortedKeyChanges,
   transposePitchBetweenKeys,
@@ -67,14 +69,26 @@ import { CustomizeModal, PrefTab } from './components/CustomizeModal';
 import { ExportModal } from './components/ExportModal';
 import { ProjectModal } from './components/ProjectModal';
 
+const MIN_BOTTOM_DOCK_HEIGHT = 348;
+const MAX_BOTTOM_DOCK_HEIGHT = 600;
+
 export default function App() {
   const [project, setProject] = useState<ProjectData>(
     () => loadProjectFromStorage() || createStarterProject()
   );
-  const [prefs, setPrefs] = useState<WorkspacePreferences>(() => ({
-    ...DEFAULT_PREFERENCES,
-    ...(loadPrefsFromStorage() || {}),
-  }));
+  const [prefs, setPrefs] = useState<WorkspacePreferences>(() => {
+    const merged = {
+      ...DEFAULT_PREFERENCES,
+      ...(loadPrefsFromStorage() || {}),
+    };
+    return {
+      ...merged,
+      bottomDockHeight: Math.max(
+        MIN_BOTTOM_DOCK_HEIGHT,
+        Math.min(MAX_BOTTOM_DOCK_HEIGHT, merged.bottomDockHeight || DEFAULT_PREFERENCES.bottomDockHeight)
+      ),
+    };
+  });
 
   const [history, setHistory] = useState<{ past: ProjectData[]; future: ProjectData[] }>({
     past: [],
@@ -87,8 +101,17 @@ export default function App() {
   const [selectedClipId, setSelectedClipId] = useState<string | null>(
     () => project.tracks[0]?.clips[0]?.id || null
   );
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>(() => {
+    const first = project.tracks[0]?.clips[0]?.id;
+    return first ? [first] : [];
+  });
   const [dockTab, setDockTab] = useState<DockTab>('editor');
   const [fxTarget, setFxTarget] = useState<'track' | 'master'>('track');
+  const [automationRevealRequest, setAutomationRevealRequest] = useState<{
+    trackId: string;
+    param: AutomationParamId;
+    nonce: number;
+  } | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
@@ -847,14 +870,223 @@ export default function App() {
     [mutateProject]
   );
 
+  const handleAddGroupTrack = useCallback(
+    (memberTrackIds?: string[]) => {
+      const groupId = uid('grp');
+      const existingGroups = projectRef.current.tracks.filter((t) => t.type === 'group').length;
+      const groupTrack: Track = {
+        id: groupId,
+        name: `Group ${existingGroups + 1}`,
+        type: 'group',
+        channelMode: 'stereo',
+        color: '#8b7be8',
+        volume: 1.0,
+        pan: 0,
+        muted: false,
+        solo: false,
+        armed: false,
+        monitor: false,
+        instrument: getDefaultInstrument('poly-synth'),
+        effects: createDefaultEffects(),
+        sends: createDefaultTrackSends(),
+        clips: [],
+        collapsed: false,
+      };
+
+      const memberSet = new Set(
+        (memberTrackIds || []).filter((id) => {
+          const t = projectRef.current.tracks.find((tr) => tr.id === id);
+          return t && t.type !== 'group';
+        })
+      );
+
+      mutateProject((p) => {
+        if (memberSet.size === 0) {
+          return { ...p, tracks: [...p.tracks, groupTrack] };
+        }
+        const firstIdx = p.tracks.findIndex((tr) => memberSet.has(tr.id));
+        const updated = p.tracks.map((tr) =>
+          memberSet.has(tr.id) ? { ...tr, groupId } : tr
+        );
+        const insertAt = firstIdx >= 0 ? firstIdx : updated.length;
+        updated.splice(insertAt, 0, groupTrack);
+        return { ...p, tracks: updated };
+      });
+      setSelectedTrackId(groupId);
+      setSelectedClipId(null);
+      setSelectedClipIds([]);
+      setFxTarget('track');
+      setDockTab('effects');
+      setPrefs((p) => ({ ...p, showBottomDock: true }));
+      showToast(
+        memberSet.size > 0
+          ? `Created ${groupTrack.name} — add Group FX in Studio Dock`
+          : `Created ${groupTrack.name} bus — assign tracks via right-click or Mixer`
+      );
+    },
+    [mutateProject, showToast]
+  );
+
+  const handleAssignTrackToGroup = useCallback(
+    (trackId: string, groupId: string | null) => {
+      mutateProject((p) => {
+        const target = p.tracks.find((tr) => tr.id === trackId);
+        if (!target || target.type === 'group') return p;
+        const validGroup = groupId
+          ? p.tracks.find((tr) => tr.id === groupId && tr.type === 'group')
+          : null;
+        return {
+          ...p,
+          tracks: p.tracks.map((tr) =>
+            tr.id === trackId ? { ...tr, groupId: validGroup ? validGroup.id : null } : tr
+          ),
+        };
+      });
+    },
+    [mutateProject]
+  );
+
+  const handleUngroupTrack = useCallback(
+    (groupTrackId: string) => {
+      mutateProject((p) => {
+        const remaining = p.tracks
+          .filter((tr) => tr.id !== groupTrackId)
+          .map((tr) => (tr.groupId === groupTrackId ? { ...tr, groupId: null } : tr));
+        if (selectedTrackId === groupTrackId) {
+          setSelectedTrackId(remaining[0]?.id || null);
+        }
+        return { ...p, tracks: remaining };
+      });
+      showToast('Ungrouped tracks');
+    },
+    [mutateProject, selectedTrackId, showToast]
+  );
+
+  const handleMoveTrack = useCallback(
+    (
+      draggedTrackId: string,
+      targetTrackId: string | null,
+      position: 'before' | 'after' | 'into'
+    ) => {
+      if (targetTrackId && draggedTrackId === targetTrackId) return;
+      let feedbackMessage: string | null = null;
+
+      mutateProject((p) => {
+        const dragged = p.tracks.find((tr) => tr.id === draggedTrackId);
+        if (!dragged) return p;
+
+        // Collect moving block: a group moves together with all of its member tracks
+        const isGroupDrag = dragged.type === 'group';
+        const movingIds = new Set<string>([dragged.id]);
+        if (isGroupDrag) {
+          for (const tr of p.tracks) {
+            if (tr.groupId === dragged.id) movingIds.add(tr.id);
+          }
+        }
+
+        if (targetTrackId && movingIds.has(targetTrackId)) return p;
+        const target = targetTrackId
+          ? p.tracks.find((tr) => tr.id === targetTrackId) || null
+          : null;
+        if (targetTrackId && !target) return p;
+        if (isGroupDrag && target && (position === 'into' || target.groupId)) {
+          // Do not nest a group inside another group
+          if (position === 'into') return p;
+        }
+
+        const movingTracks = p.tracks.filter((tr) => movingIds.has(tr.id));
+        const remaining = p.tracks.filter((tr) => !movingIds.has(tr.id));
+
+        if (!target) {
+          // Dropped on empty footer area: move to end and ungroup if single track
+          const updatedMoving = isGroupDrag
+            ? movingTracks
+            : movingTracks.map((tr) => ({ ...tr, groupId: null }));
+          if (!isGroupDrag && dragged.groupId) {
+            feedbackMessage = `Moved "${dragged.name}" out of group`;
+          }
+          return { ...p, tracks: [...remaining, ...updatedMoving] };
+        }
+
+        if (position === 'into' && target.type === 'group' && !isGroupDrag) {
+          const nextRemaining = remaining.map((tr) =>
+            tr.id === target.id ? { ...tr, collapsed: false } : tr
+          );
+          // Insert after the group's existing last member (or right after the group header)
+          let insertIdx = nextRemaining.findIndex((tr) => tr.id === target.id) + 1;
+          for (let i = insertIdx; i < nextRemaining.length; i++) {
+            if (nextRemaining[i].groupId === target.id) {
+              insertIdx = i + 1;
+            }
+          }
+          const updatedMoving = movingTracks.map((tr) => ({ ...tr, groupId: target.id }));
+          nextRemaining.splice(insertIdx, 0, ...updatedMoving);
+          if (dragged.groupId !== target.id) {
+            feedbackMessage = `Moved "${dragged.name}" into ${target.name}`;
+          }
+          return { ...p, tracks: nextRemaining };
+        }
+
+        let targetIdx = remaining.findIndex((tr) => tr.id === target.id);
+        if (targetIdx < 0) return p;
+
+        let insertIdx = position === 'before' ? targetIdx : targetIdx + 1;
+        let nextGroupId: string | null = isGroupDrag ? null : target.groupId || null;
+
+        if (target.type === 'group' && position === 'after') {
+          if (isGroupDrag) {
+            // Skip past target group's member block so groups never split another group
+            let endIdx = targetIdx + 1;
+            while (endIdx < remaining.length && remaining[endIdx].groupId === target.id) {
+              endIdx++;
+            }
+            insertIdx = endIdx;
+          } else {
+            // Dropping right below a group header places the track at the top of that group
+            nextGroupId = target.id;
+          }
+        }
+
+        const nextRemaining =
+          !isGroupDrag && nextGroupId === target.id && target.type === 'group' && target.collapsed
+            ? remaining.map((tr) => (tr.id === target.id ? { ...tr, collapsed: false } : tr))
+            : [...remaining];
+
+        const updatedMoving = isGroupDrag
+          ? movingTracks
+          : movingTracks.map((tr) => ({ ...tr, groupId: nextGroupId }));
+        nextRemaining.splice(insertIdx, 0, ...updatedMoving);
+
+        if (!isGroupDrag && dragged.groupId !== nextGroupId) {
+          if (nextGroupId) {
+            const grp = nextRemaining.find((tr) => tr.id === nextGroupId);
+            if (grp) feedbackMessage = `Moved "${dragged.name}" into ${grp.name}`;
+          } else if (dragged.groupId) {
+            feedbackMessage = `Moved "${dragged.name}" out of group`;
+          }
+        }
+
+        return { ...p, tracks: nextRemaining };
+      });
+
+      if (feedbackMessage) {
+        showToast(feedbackMessage);
+      }
+    },
+    [mutateProject, showToast]
+  );
+
   const handleDeleteTrack = useCallback(
     (trackId: string) => {
       mutateProject((p) => {
         if (p.tracks.length <= 1) return p;
-        const remaining = p.tracks.filter((tr) => tr.id !== trackId);
+        const remaining = p.tracks
+          .filter((tr) => tr.id !== trackId)
+          .map((tr) => (tr.groupId === trackId ? { ...tr, groupId: null } : tr));
         if (selectedTrackId === trackId) {
           setSelectedTrackId(remaining[0]?.id || null);
           setSelectedClipId(remaining[0]?.clips[0]?.id || null);
+          setSelectedClipIds(remaining[0]?.clips[0]?.id ? [remaining[0].clips[0].id] : []);
         }
         return { ...p, tracks: remaining };
       });
@@ -1081,17 +1313,39 @@ export default function App() {
   }, [mutateProject, selectedClipId, selectedTrackId]);
 
   const handleDeleteClip = useCallback(() => {
-    if (!selectedTrackId || !selectedClipId) return;
+    const idsToDelete = new Set(
+      selectedClipIds.length > 0 ? selectedClipIds : selectedClipId ? [selectedClipId] : []
+    );
+    if (idsToDelete.size === 0) return;
     mutateProject((p) => ({
       ...p,
-      tracks: p.tracks.map((tr) =>
-        tr.id === selectedTrackId
-          ? { ...tr, clips: tr.clips.filter((c) => c.id !== selectedClipId) }
-          : tr
-      ),
+      tracks: p.tracks.map((tr) => ({
+        ...tr,
+        clips: tr.clips.filter((c) => !idsToDelete.has(c.id)),
+      })),
     }));
     setSelectedClipId(null);
-  }, [mutateProject, selectedClipId, selectedTrackId]);
+    setSelectedClipIds([]);
+  }, [mutateProject, selectedClipId, selectedClipIds]);
+
+  const handleSelectAllClips = useCallback(() => {
+    const allIds: string[] = [];
+    let firstTrackId: string | null = null;
+    for (const tr of projectRef.current.tracks) {
+      for (const c of tr.clips) {
+        if (!firstTrackId) firstTrackId = tr.id;
+        allIds.push(c.id);
+      }
+    }
+    if (allIds.length === 0) {
+      showToast('No clips to select');
+      return;
+    }
+    setSelectedClipIds(allIds);
+    setSelectedClipId(allIds[0]);
+    if (firstTrackId) setSelectedTrackId(firstTrackId);
+    showToast(`Selected ${allIds.length} ${allIds.length === 1 ? 'clip' : 'clips'}`);
+  }, [showToast]);
 
   const handleCopyClip = useCallback(() => {
     if (!selectedTrackId || !selectedClipId) {
@@ -1547,13 +1801,75 @@ export default function App() {
     [mutateProject]
   );
 
+  const handleRequestAddAutomation = useCallback(
+    (trackId: string, param: AutomationParamId, currentNorm: number) => {
+      const targetTrack = projectRef.current.tracks.find((tr) => tr.id === trackId);
+      if (!targetTrack) return;
+      const clampedVal = Math.max(0, Math.min(1, Number.isFinite(currentNorm) ? currentNorm : 0.5));
+      const meta = getAutomationParamMeta(param);
+
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) => {
+            if (tr.id !== trackId) return tr;
+            const existing = tr.automation || [];
+            const idx = existing.findIndex((l) => l.param === param);
+            if (idx >= 0) {
+              const lane = existing[idx];
+              if (lane.points.length > 0 && lane.enabled) return tr;
+              const nextLane: AutomationLane = {
+                ...lane,
+                enabled: true,
+                points:
+                  lane.points.length > 0
+                    ? lane.points
+                    : [{ id: uid('ap'), beat: 0, value: clampedVal }],
+              };
+              return {
+                ...tr,
+                automation: existing.map((l, i) => (i === idx ? nextLane : l)),
+              };
+            }
+            const newLane: AutomationLane = {
+              id: uid('auto'),
+              param,
+              enabled: true,
+              points: [{ id: uid('ap'), beat: 0, value: clampedVal }],
+            };
+            return { ...tr, automation: [...existing, newLane] };
+          }),
+        }),
+        true
+      );
+
+      setSelectedTrackId(trackId);
+      setAutomationRevealRequest({ trackId, param, nonce: Date.now() });
+      showToast(`Added "${meta.label}" automation to ${targetTrack.name}`);
+    },
+    [mutateProject, showToast]
+  );
+
   // Global keyboard shortcuts + playable QWERTY synth keyboard
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
 
       const key = e.key.toLowerCase();
+      if ((e.metaKey || e.ctrlKey) && key === 'a') {
+        e.preventDefault();
+        handleSelectAllClips();
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && key === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
@@ -1585,6 +1901,11 @@ export default function App() {
         handleDuplicateClip();
         return;
       }
+      if (e.key === 'Escape') {
+        setSelectedClipId(null);
+        setSelectedClipIds([]);
+        return;
+      }
       if (e.code === 'Space') {
         e.preventDefault();
         handleTogglePlay();
@@ -1596,7 +1917,7 @@ export default function App() {
         return;
       }
       if (e.key === 'Backspace' || e.key === 'Delete') {
-        if (selectedClipId) {
+        if (selectedClipIds.length > 0 || selectedClipId) {
           e.preventDefault();
           handleDeleteClip();
         }
@@ -1644,6 +1965,7 @@ export default function App() {
     handlePasteClip,
     handleQuickSave,
     handleRedo,
+    handleSelectAllClips,
     handleSplitClip,
     handleStop,
     handleTogglePlay,
@@ -1652,21 +1974,28 @@ export default function App() {
     mutateProject,
     octave,
     selectedClipId,
+    selectedClipIds,
     triggerNoteOff,
     triggerNoteOn,
   ]);
 
-  // Dock vertical resize handler
+  // Dock vertical resize handler (locked to minimum height so plugins never crush or crop)
   const handleDockResizeDown = (e: React.PointerEvent) => {
     e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    dockResizeRef.current = { startY: e.clientY, startH: prefs.bottomDockHeight };
+    dockResizeRef.current = {
+      startY: e.clientY,
+      startH: Math.max(MIN_BOTTOM_DOCK_HEIGHT, prefs.bottomDockHeight),
+    };
     setIsResizingDock(true);
   };
   const handleDockResizeMove = (e: React.PointerEvent) => {
     if (!dockResizeRef.current) return;
     const dy = dockResizeRef.current.startY - e.clientY;
-    const nextH = Math.max(180, Math.min(480, dockResizeRef.current.startH + dy));
+    const nextH = Math.max(
+      MIN_BOTTOM_DOCK_HEIGHT,
+      Math.min(MAX_BOTTOM_DOCK_HEIGHT, dockResizeRef.current.startH + dy)
+    );
     setPrefs((p) => ({ ...p, bottomDockHeight: nextH }));
   };
   const handleDockResizeUp = () => {
@@ -1888,6 +2217,7 @@ export default function App() {
             prefs={prefs}
             selectedTrackId={selectedTrackId}
             selectedClipId={selectedClipId}
+            selectedClipIds={selectedClipIds}
             playheadBeat={playheadBeat}
             isRecording={isRecording}
             liveTake={liveTake}
@@ -1898,6 +2228,17 @@ export default function App() {
               setSelectedTrackId(id);
               if (!id) {
                 setSelectedClipId(null);
+                setSelectedClipIds([]);
+                return;
+              }
+              const tr = project.tracks.find((t) => t.id === id);
+              if (tr?.type === 'group') {
+                setFxTarget('track');
+                setSelectedClipId(null);
+                setSelectedClipIds([]);
+                if (dockTab === 'editor' || dockTab === 'instrument') {
+                  setDockTab('effects');
+                }
                 return;
               }
               if (prefs.highlightTrackToArm) {
@@ -1912,18 +2253,35 @@ export default function App() {
                   false
                 );
               }
-              const tr = project.tracks.find((t) => t.id === id);
               if (tr && !tr.clips.some((c) => c.id === selectedClipId)) {
-                setSelectedClipId(tr.clips[0]?.id || null);
+                const nextCid = tr.clips[0]?.id || null;
+                setSelectedClipId(nextCid);
+                setSelectedClipIds(nextCid ? [nextCid] : []);
               }
             }}
-            onSelectClip={(tid, cid) => {
+            onSelectClip={(tid, cid, opts) => {
               setSelectedTrackId(tid);
-              setSelectedClipId(cid);
+              if (!cid) {
+                setSelectedClipId(null);
+                setSelectedClipIds([]);
+                return;
+              }
+              if (opts?.additive) {
+                setSelectedClipIds((prev) => {
+                  const exists = prev.includes(cid);
+                  const next = exists ? prev.filter((id) => id !== cid) : [...prev, cid];
+                  setSelectedClipId(next[next.length - 1] || null);
+                  return next;
+                });
+              } else {
+                setSelectedClipId(cid);
+                setSelectedClipIds([cid]);
+              }
             }}
             onOpenClipEditor={(tid, cid) => {
               setSelectedTrackId(tid);
               setSelectedClipId(cid);
+              setSelectedClipIds([cid]);
               setPrefs((p) => ({ ...p, showBottomDock: true }));
               setDockTab('editor');
             }}
@@ -1935,9 +2293,19 @@ export default function App() {
               mutateProject((p) => ({ ...p, loopStartBeat, loopEndBeat }), false)
             }
             onAddTrack={(type, kind) => handleAddTrack(type, kind)}
+            onAddGroupTrack={handleAddGroupTrack}
+            onAssignTrackToGroup={handleAssignTrackToGroup}
+            onUngroupTrack={handleUngroupTrack}
+            onOpenTrackFx={(trackId) => {
+              setSelectedTrackId(trackId);
+              setFxTarget('track');
+              setDockTab('effects');
+              setPrefs((p) => ({ ...p, showBottomDock: true }));
+            }}
             onUpdateTrack={handleUpdateTrack}
             onDeleteTrack={handleDeleteTrack}
             onDuplicateTrack={handleDuplicateTrack}
+            onMoveTrack={handleMoveTrack}
             onAddClip={handleAddClip}
             onUpdateClip={handleUpdateClip}
             onMoveClip={handleMoveClip}
@@ -1957,13 +2325,18 @@ export default function App() {
             onDeleteKeyChange={handleDeleteKeyChange}
             onTransposeSectionToKey={handleTransposeSectionToKey}
             onUpdateAutomation={handleUpdateAutomation}
+            onRequestAddAutomation={handleRequestAddAutomation}
+            automationRevealRequest={automationRevealRequest}
           />
 
           {/* Animated Bottom Studio Area: Resizable Dock + Compact Stereo Master Output Bar */}
           <div
             className="relative shrink-0 overflow-hidden will-change-[height]"
             style={{
-              height: prefs.showBottomDock ? prefs.bottomDockHeight : 32,
+              height: prefs.showBottomDock
+                ? Math.max(MIN_BOTTOM_DOCK_HEIGHT, prefs.bottomDockHeight)
+                : 32,
+              minHeight: prefs.showBottomDock ? MIN_BOTTOM_DOCK_HEIGHT : 32,
               transition: isResizingDock
                 ? 'none'
                 : 'height 280ms cubic-bezier(0.22, 1, 0.36, 1)',
@@ -1974,7 +2347,7 @@ export default function App() {
               aria-hidden={!prefs.showBottomDock}
               className="absolute inset-x-0 top-0 flex flex-col border-t overflow-hidden will-change-[transform,opacity]"
               style={{
-                height: prefs.bottomDockHeight,
+                height: Math.max(MIN_BOTTOM_DOCK_HEIGHT, prefs.bottomDockHeight),
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-strong)',
                 opacity: prefs.showBottomDock ? 1 : 0,
@@ -2104,6 +2477,7 @@ export default function App() {
                         onApplyPreset={(tid, preset) => handleUpdateInstrument(tid, preset)}
                         onNoteOn={(pitch) => triggerNoteOn(pitch, 0.82)}
                         onNoteOff={(pitch) => triggerNoteOff(pitch)}
+                        onAddAutomation={handleRequestAddAutomation}
                       />
                     )}
                     {dockTab === 'effects' && (
@@ -2114,6 +2488,7 @@ export default function App() {
                         onSelectTarget={setFxTarget}
                         onUpdateTrackEffects={handleUpdateTrackEffects}
                         onUpdateMasterEffects={handleUpdateMasterEffects}
+                        onAddAutomation={handleRequestAddAutomation}
                       />
                     )}
                     {dockTab === 'mixer' && (

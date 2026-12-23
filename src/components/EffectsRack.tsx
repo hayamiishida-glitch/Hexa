@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Minimize2, Plus, Power, RotateCcw, Sliders, Trash2, X } from 'lucide-react';
 import {
+  AutomationParamId,
   EQEffect,
   EQExtraBand,
   EQExtraBandType,
@@ -24,6 +25,7 @@ interface EffectsRackProps {
   onSelectTarget: (t: 'track' | 'master') => void;
   onUpdateTrackEffects: (trackId: string, effects: TrackEffects) => void;
   onUpdateMasterEffects: (patch: Partial<MasterEffects>) => void;
+  onAddAutomation?: (trackId: string, param: AutomationParamId, currentNorm: number) => void;
 }
 
 type BuiltinBandId = 'low' | 'mid' | 'high';
@@ -416,6 +418,8 @@ interface ParametricEqModuleProps {
   eq: EQEffect;
   accentColor: string;
   showTrim?: boolean;
+  automatedParams?: Set<AutomationParamId>;
+  onAddAutomation?: (param: AutomationParamId, currentNorm: number) => void;
   onChange: (patch: Partial<EQEffect>) => void;
   onRemove: () => void;
 }
@@ -427,6 +431,8 @@ const ParametricEqModule: React.FC<ParametricEqModuleProps> = ({
   eq,
   accentColor,
   showTrim = false,
+  automatedParams,
+  onAddAutomation,
   onChange,
   onRemove,
 }) => {
@@ -1153,6 +1159,26 @@ const ParametricEqModule: React.FC<ParametricEqModuleProps> = ({
             color={activeColor}
             formatValue={(v) => `${formatHz(v)}Hz`}
             onChange={setActiveFreq}
+            automationParam={
+              !resolvedExtra
+                ? resolvedActiveBand === 'low'
+                  ? 'fx.eq.lowFreq'
+                  : resolvedActiveBand === 'mid'
+                  ? 'fx.eq.midFreq'
+                  : 'fx.eq.highFreq'
+                : undefined
+            }
+            hasAutomation={
+              !resolvedExtra &&
+              automatedParams?.has(
+                resolvedActiveBand === 'low'
+                  ? 'fx.eq.lowFreq'
+                  : resolvedActiveBand === 'mid'
+                  ? 'fx.eq.midFreq'
+                  : 'fx.eq.highFreq'
+              )
+            }
+            onAddAutomation={target === 'track' ? onAddAutomation : undefined}
           />
           {expanded && (
             <input
@@ -1187,6 +1213,26 @@ const ParametricEqModule: React.FC<ParametricEqModuleProps> = ({
             color={activeColor}
             formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`}
             onChange={setActiveGain}
+            automationParam={
+              !resolvedExtra
+                ? resolvedActiveBand === 'low'
+                  ? 'fx.eq.low'
+                  : resolvedActiveBand === 'mid'
+                  ? 'fx.eq.mid'
+                  : 'fx.eq.high'
+                : undefined
+            }
+            hasAutomation={
+              !resolvedExtra &&
+              automatedParams?.has(
+                resolvedActiveBand === 'low'
+                  ? 'fx.eq.low'
+                  : resolvedActiveBand === 'mid'
+                  ? 'fx.eq.mid'
+                  : 'fx.eq.high'
+              )
+            }
+            onAddAutomation={target === 'track' ? onAddAutomation : undefined}
           />
           {expanded && (
             <input
@@ -1221,6 +1267,9 @@ const ParametricEqModule: React.FC<ParametricEqModuleProps> = ({
               color={activeColor}
               formatValue={(v) => v.toFixed(expanded ? 2 : 1)}
               onChange={setActiveQ}
+              automationParam={!resolvedExtra ? 'fx.eq.midQ' : undefined}
+              hasAutomation={!resolvedExtra && automatedParams?.has('fx.eq.midQ')}
+              onAddAutomation={target === 'track' ? onAddAutomation : undefined}
             />
             {expanded && (
               <input
@@ -1257,6 +1306,9 @@ const ParametricEqModule: React.FC<ParametricEqModuleProps> = ({
               color="var(--text-secondary)"
               formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}dB`}
               onChange={(val) => onChange({ outputGain: val })}
+              automationParam="fx.eq.outputGain"
+              hasAutomation={automatedParams?.has('fx.eq.outputGain')}
+              onAddAutomation={target === 'track' ? onAddAutomation : undefined}
             />
             {expanded && (
               <input
@@ -1820,6 +1872,8 @@ interface DetailedReverbModuleProps {
   trackId: string | null;
   reverb: ReverbEffect;
   accentColor: string;
+  automatedParams?: Set<AutomationParamId>;
+  onAddAutomation?: (param: AutomationParamId, currentNorm: number) => void;
   onChange: (patch: Partial<ReverbEffect>) => void;
   onRemove: () => void;
 }
@@ -1830,6 +1884,8 @@ const DetailedReverbModule: React.FC<DetailedReverbModuleProps> = ({
   trackId,
   reverb,
   accentColor,
+  automatedParams,
+  onAddAutomation,
   onChange,
   onRemove,
 }) => {
@@ -1916,14 +1972,14 @@ const DetailedReverbModule: React.FC<DetailedReverbModuleProps> = ({
 
       {/* Detailed 8-parameter knob strip */}
       <div className="flex items-center justify-between gap-1">
-        <Knob label="Pre" value={preDelay} min={0} max={120} step={1} size={30} defaultValue={18} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v)}ms`} onChange={(v) => update({ preDelay: v })} />
+        <Knob label="Pre" value={preDelay} min={0} max={120} step={1} size={30} defaultValue={18} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v)}ms`} onChange={(v) => update({ preDelay: v })} automationParam="fx.reverb.preDelay" hasAutomation={automatedParams?.has('fx.reverb.preDelay')} onAddAutomation={target === 'track' ? onAddAutomation : undefined} />
         <Knob label="Decay" value={reverb.decay} min={0.3} max={6.0} step={0.1} size={30} defaultValue={1.8} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${v.toFixed(1)}s`} onChange={(v) => update({ decay: v })} />
         <Knob label="Size" value={size} min={0.2} max={1.0} step={0.01} size={30} defaultValue={0.55} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ size: v })} />
-        <Knob label="Damp" value={damping} min={1200} max={18000} step={100} size={30} defaultValue={6800} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${formatHz(v)}`} onChange={(v) => update({ damping: v })} />
-        <Knob label="LoCut" value={lowCut} min={20} max={600} step={10} size={30} defaultValue={160} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v)}Hz`} onChange={(v) => update({ lowCut: v })} />
+        <Knob label="Damp" value={damping} min={1200} max={18000} step={100} size={30} defaultValue={6800} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${formatHz(v)}`} onChange={(v) => update({ damping: v })} automationParam="fx.reverb.damping" hasAutomation={automatedParams?.has('fx.reverb.damping')} onAddAutomation={target === 'track' ? onAddAutomation : undefined} />
+        <Knob label="LoCut" value={lowCut} min={20} max={600} step={10} size={30} defaultValue={160} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v)}Hz`} onChange={(v) => update({ lowCut: v })} automationParam="fx.reverb.lowCut" hasAutomation={automatedParams?.has('fx.reverb.lowCut')} onAddAutomation={target === 'track' ? onAddAutomation : undefined} />
         <Knob label="Early" value={earlyLevel} min={0} max={1} step={0.01} size={30} defaultValue={0.45} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ earlyLevel: v })} />
         <Knob label="Width" value={width} min={0} max={1} step={0.01} size={30} defaultValue={0.85} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ width: v })} />
-        <Knob label="Mix" value={reverb.mix} min={0} max={1} step={0.01} size={30} defaultValue={0.24} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ mix: v })} />
+        <Knob label="Mix" value={reverb.mix} min={0} max={1} step={0.01} size={30} defaultValue={0.24} disabled={!reverb.enabled} color={accentColor} formatValue={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ mix: v })} automationParam="fx.reverb.mix" hasAutomation={automatedParams?.has('fx.reverb.mix')} onAddAutomation={target === 'track' ? onAddAutomation : undefined} />
       </div>
     </div>
   );
@@ -1936,8 +1992,22 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   onSelectTarget,
   onUpdateTrackEffects,
   onUpdateMasterEffects,
+  onAddAutomation,
 }) => {
   const activeTarget = target === 'master' || !track ? 'master' : 'track';
+  const automatedParams = React.useMemo(() => {
+    const s = new Set<AutomationParamId>();
+    if (activeTarget === 'track' && track?.automation) {
+      for (const l of track.automation) {
+        if (l.points.length > 0) s.add(l.param);
+      }
+    }
+    return s;
+  }, [activeTarget, track?.automation]);
+  const handleTrackAuto =
+    activeTarget === 'track' && track && onAddAutomation
+      ? (param: AutomationParamId, currentNorm: number) => onAddAutomation(track.id, param, currentNorm)
+      : undefined;
   const [isDragOver, setIsDragOver] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
 
@@ -2064,6 +2134,8 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
           eq={fx.eq}
           accentColor={trackColor}
           showTrim
+          automatedParams={automatedParams}
+          onAddAutomation={handleTrackAuto}
           onChange={(patch) => onUpdateTrackEffects(track.id, { ...fx, eq: { ...fx.eq, ...patch } })}
           onRemove={() => removeTrackFx('eq')}
         />
@@ -2110,6 +2182,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               color={trackColor}
               formatValue={(v) => `${Math.round(v * 100)}%`}
               onChange={(amount) => onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, amount } })}
+              automationParam="fx.drive.amount"
+              hasAutomation={automatedParams.has('fx.drive.amount')}
+              onAddAutomation={handleTrackAuto}
             />
             <div className="flex flex-col gap-1 flex-1">
               {[
@@ -2184,6 +2259,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               color={trackColor}
               formatValue={(v) => `${v.toFixed(0)}dB`}
               onChange={(threshold) => onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, threshold } })}
+              automationParam="fx.comp.threshold"
+              hasAutomation={automatedParams.has('fx.comp.threshold')}
+              onAddAutomation={handleTrackAuto}
             />
             <Knob
               label="Ratio"
@@ -2197,6 +2275,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               color={trackColor}
               formatValue={(v) => `${v.toFixed(1)}:1`}
               onChange={(ratio) => onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, ratio } })}
+              automationParam="fx.comp.ratio"
+              hasAutomation={automatedParams.has('fx.comp.ratio')}
+              onAddAutomation={handleTrackAuto}
             />
             <Knob
               label="Gain"
@@ -2210,6 +2291,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               color={trackColor}
               formatValue={(v) => `+${v.toFixed(1)}dB`}
               onChange={(makeup) => onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, makeup } })}
+              automationParam="fx.comp.makeup"
+              hasAutomation={automatedParams.has('fx.comp.makeup')}
+              onAddAutomation={handleTrackAuto}
             />
           </div>
         </div>
@@ -2256,6 +2340,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               color={trackColor}
               formatValue={(v) => `${Math.round(v * 1000)}ms`}
               onChange={(time) => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, time } })}
+              automationParam="fx.delay.time"
+              hasAutomation={automatedParams.has('fx.delay.time')}
+              onAddAutomation={handleTrackAuto}
             />
             <Knob
               label="Feedbk"
@@ -2269,6 +2356,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               color={trackColor}
               formatValue={(v) => `${Math.round(v * 100)}%`}
               onChange={(feedback) => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, feedback } })}
+              automationParam="fx.delay.feedback"
+              hasAutomation={automatedParams.has('fx.delay.feedback')}
+              onAddAutomation={handleTrackAuto}
             />
             <Knob
               label="Mix"
@@ -2282,6 +2372,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               color={trackColor}
               formatValue={(v) => `${Math.round(v * 100)}%`}
               onChange={(mix) => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, mix } })}
+              automationParam="fx.delay.mix"
+              hasAutomation={automatedParams.has('fx.delay.mix')}
+              onAddAutomation={handleTrackAuto}
             />
           </div>
         </div>
@@ -2295,6 +2388,8 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
         trackId={track.id}
         reverb={fx.reverb}
         accentColor={trackColor}
+        automatedParams={automatedParams}
+        onAddAutomation={handleTrackAuto}
         onChange={(patch) => onUpdateTrackEffects(track.id, { ...fx, reverb: { ...fx.reverb, ...patch } })}
         onRemove={() => removeTrackFx('reverb')}
       />
@@ -2401,18 +2496,18 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
     <div className="flex flex-col h-full overflow-hidden">
       {/* Header strip */}
       <div
-        className="flex items-center justify-between px-3 h-8 shrink-0 border-b text-[11px]"
+        className="flex items-center justify-between gap-2 px-3 h-8 shrink-0 border-b text-[11px] overflow-hidden"
         style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
       >
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
           <div
-            className="flex items-center p-0.5 rounded border"
+            className="flex items-center p-0.5 rounded border shrink-0"
             style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)' }}
           >
             <button
               onClick={() => onSelectTarget('track')}
               disabled={!track}
-              className="px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40"
+              className="px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
               style={{
                 backgroundColor: activeTarget === 'track' ? 'var(--bg-elevated)' : 'transparent',
                 color: activeTarget === 'track' ? 'var(--text-primary)' : 'var(--text-muted)',
@@ -2422,7 +2517,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
             </button>
             <button
               onClick={() => onSelectTarget('master')}
-              className="px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer"
+              className="px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap"
               style={{
                 backgroundColor: activeTarget === 'master' ? 'var(--bg-elevated)' : 'transparent',
                 color: activeTarget === 'master' ? 'var(--text-primary)' : 'var(--text-muted)',
@@ -2431,7 +2526,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               Master Bus
             </button>
           </div>
-          <span className="hidden md:inline" style={{ color: 'var(--text-muted)' }}>
+          <span className="hidden md:inline truncate min-w-0" style={{ color: 'var(--text-muted)' }}>
             · Drag FX from Side bar or right-click empty space to add · Double-click EQ for Big Mode
           </span>
         </div>
@@ -2439,7 +2534,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
         {currentChainLength > 0 && (
           <button
             onClick={handleClearChain}
-            className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+            className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 whitespace-nowrap"
             style={{ color: 'var(--text-secondary)' }}
           >
             <RotateCcw size={11} />
@@ -2450,7 +2545,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
 
       {/* Drop Zone & Right-Click Empty Space FX Chain Canvas */}
       <div
-        className="relative flex-1 overflow-x-auto overflow-y-hidden p-2.5 transition-colors"
+        className="relative flex-1 min-h-0 overflow-x-auto overflow-y-auto p-2.5 transition-colors"
         style={{
           backgroundColor: isDragOver ? 'color-mix(in srgb, var(--accent) 8%, var(--bg-canvas))' : 'var(--bg-canvas)',
           boxShadow: isDragOver ? 'inset 0 0 0 2px var(--accent)' : undefined,
@@ -2506,7 +2601,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
             </div>
           </div>
         ) : (
-          <div className="flex items-stretch gap-2.5 h-full min-w-max pr-16">
+          <div className="flex items-stretch gap-2.5 h-full min-h-[224px] min-w-max pr-16">
             {activeTarget === 'master'
               ? masterChain.map((slot) => renderMasterSlot(slot))
               : trackChain.map((slot) => renderTrackSlot(slot))}

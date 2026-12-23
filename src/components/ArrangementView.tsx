@@ -19,6 +19,10 @@ import {
   Music2,
   Play,
   RefreshCw,
+  Layers,
+  Sparkles,
+  GripVertical,
+  X,
 } from 'lucide-react';
 import {
   AutomationLane,
@@ -38,10 +42,12 @@ import { createDefaultTrackSends, INSTRUMENT_LABELS } from '../data/presets';
 import { gainToDb, snapValue, uid } from '../utils/music';
 import { classifyDragTransfer, classifyDroppedFile, DragItemKind } from '../utils/midiImport';
 import {
+  AUTOMATION_CATEGORIES,
   AUTOMATION_PARAMS,
   evaluateAutomationLane,
   formatAutoValue,
   formatKeyName,
+  getAutomationParamMeta,
   getKeyAtBeat,
   getKeyColor,
   getTrackParamDefaultNorm,
@@ -118,6 +124,7 @@ interface ArrangementViewProps {
   prefs: WorkspacePreferences;
   selectedTrackId: string | null;
   selectedClipId: string | null;
+  selectedClipIds?: string[];
   playheadBeat: number;
   isRecording: boolean;
   liveTake?: LiveTakeInfo | null;
@@ -125,11 +132,15 @@ interface ArrangementViewProps {
   trackLevelsStereo?: Record<string, { l: number; r: number }>;
   inputLevel: number;
   onSelectTrack: (trackId: string | null) => void;
-  onSelectClip: (trackId: string, clipId: string | null) => void;
+  onSelectClip: (trackId: string, clipId: string | null, opts?: { additive?: boolean }) => void;
   onOpenClipEditor: (trackId: string, clipId: string) => void;
   onSeek: (beat: number) => void;
   onUpdateLoop: (startBeat: number, endBeat: number) => void;
   onAddTrack: (type: TrackType, instrument?: InstrumentKind) => void;
+  onAddGroupTrack?: (memberTrackIds?: string[]) => void;
+  onAssignTrackToGroup?: (trackId: string, groupId: string | null) => void;
+  onUngroupTrack?: (groupTrackId: string) => void;
+  onOpenTrackFx?: (trackId: string) => void;
   onUpdateTrack: (trackId: string, patch: Partial<Track>) => void;
   onDeleteTrack: (trackId: string) => void;
   onDuplicateTrack: (trackId: string) => void;
@@ -150,6 +161,9 @@ interface ArrangementViewProps {
   onDeleteKeyChange?: (id: string) => void;
   onTransposeSectionToKey?: (markerId: string) => void;
   onUpdateAutomation?: (trackId: string, lane: AutomationLane) => void;
+  onMoveTrack?: (draggedTrackId: string, targetTrackId: string | null, position: 'before' | 'after' | 'into') => void;
+  onRequestAddAutomation?: (trackId: string, param: AutomationParamId, currentNorm: number) => void;
+  automationRevealRequest?: { trackId: string; param: AutomationParamId; nonce: number } | null;
 }
 
 const RULER_HEIGHT = 28;
@@ -162,6 +176,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   prefs,
   selectedTrackId,
   selectedClipId,
+  selectedClipIds = [],
   playheadBeat,
   isRecording,
   liveTake = null,
@@ -174,6 +189,10 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   onSeek,
   onUpdateLoop,
   onAddTrack,
+  onAddGroupTrack,
+  onAssignTrackToGroup,
+  onUngroupTrack,
+  onOpenTrackFx,
   onUpdateTrack,
   onDeleteTrack,
   onDuplicateTrack,
@@ -189,6 +208,9 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   onSnapChange,
   onZoomChange,
   onUpdateAutomation,
+  onMoveTrack,
+  onRequestAddAutomation,
+  automationRevealRequest,
 }) => {
   const vScrollRef = useRef<HTMLDivElement | null>(null);
   const hTrackRef = useRef<HTMLDivElement | null>(null);
@@ -211,25 +233,21 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const importTargetTrackRef = useRef<string | null>(null);
 
-  // Smooth middle-mouse-button drift panning state
+  // 1:1 direct middle-mouse hand-drag panning state (zero drift)
   const middlePanRef = useRef<{
     active: boolean;
-    anchorX: number;
-    anchorY: number;
-    curX: number;
-    curY: number;
-    rafId: number | null;
-    lastTime: number;
+    startX: number;
+    startY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
   }>({
     active: false,
-    anchorX: 0,
-    anchorY: 0,
-    curX: 0,
-    curY: 0,
-    rafId: null,
-    lastTime: 0,
+    startX: 0,
+    startY: 0,
+    startScrollLeft: 0,
+    startScrollTop: 0,
   });
-  const [middlePanAnchor, setMiddlePanAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [isMiddlePanning, setIsMiddlePanning] = useState(false);
 
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -253,8 +271,12 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   } | null>(null);
   const fileDragDepthRef = useRef(0);
   const [expandedTrackIds, setExpandedTrackIds] = useState<Record<string, boolean>>({});
-  const [autoOpenByTrack, setAutoOpenByTrack] = useState<Record<string, boolean>>({});
-  const [autoParamByTrack, setAutoParamByTrack] = useState<Record<string, AutomationParamId>>({});
+  const [openAutoLanesByTrack, setOpenAutoLanesByTrack] = useState<Record<string, AutomationParamId[]>>({});
+  const [draggingTrackId, setDraggingTrackId] = useState<string | null>(null);
+  const [trackDropIndicator, setTrackDropIndicator] = useState<{
+    targetTrackId: string | null;
+    position: 'before' | 'after' | 'into';
+  } | null>(null);
   const [showChords, setShowChords] = useState(true);
   const [chordSource, setChordSource] = useState<ChordSourceMode>('all');
   const [audioChords, setAudioChords] = useState<DetectedChord[]>([]);
@@ -267,6 +289,8 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
       fileDragDepthRef.current = 0;
       setDragOverTrackId(null);
       setFileDropPreview(null);
+      setDraggingTrackId(null);
+      setTrackDropIndicator(null);
     };
     window.addEventListener('dragend', clearDrag);
     window.addEventListener('drop', clearDrag);
@@ -275,6 +299,21 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
       window.removeEventListener('drop', clearDrag);
     };
   }, []);
+
+  // Reveal & stack an automation lane when requested via right-click on a VST/instrument knob
+  useEffect(() => {
+    if (!automationRevealRequest) return;
+    const { trackId, param } = automationRevealRequest;
+    setOpenAutoLanesByTrack((prev) => {
+      const existing = prev[trackId] || [];
+      if (existing.includes(param)) return prev;
+      return { ...prev, [trackId]: [...existing, param] };
+    });
+    window.requestAnimationFrame(() => {
+      const el = document.querySelector(`[data-track-header="${trackId}"]`) as HTMLElement | null;
+      el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  }, [automationRevealRequest]);
 
   const buildFileDropPreview = (
     kind: Exclude<DragItemKind, 'none'>,
@@ -295,6 +334,18 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
             : kind === 'midi'
             ? '+ New MIDI Track'
             : '+ New Track (Audio / MIDI)',
+      };
+    }
+
+    if (targetTrack.type === 'group') {
+      return {
+        kind,
+        targetTrackId: targetTrack.id,
+        createTrackType: null,
+        beat: cleanBeat,
+        valid: false,
+        label: 'Group Bus (FX only)',
+        reason: 'Drop files on an Audio or MIDI track',
       };
     }
 
@@ -467,8 +518,70 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     setExpandedTrackIds((prev) => ({ ...prev, [trackId]: !prev[trackId] }));
   };
 
+  const getOpenAutoLanes = (trackId: string): AutomationParamId[] =>
+    openAutoLanesByTrack[trackId] || [];
+
   const toggleTrackAutomation = (trackId: string) => {
-    setAutoOpenByTrack((prev) => ({ ...prev, [trackId]: !prev[trackId] }));
+    setOpenAutoLanesByTrack((prev) => {
+      const cur = prev[trackId] || [];
+      if (cur.length > 0) {
+        return { ...prev, [trackId]: [] };
+      }
+      const tr = project.tracks.find((t) => t.id === trackId);
+      const withPts = (tr?.automation || []).filter((l) => l.points.length > 0).map((l) => l.param);
+      return { ...prev, [trackId]: withPts.length > 0 ? withPts : ['volume'] };
+    });
+  };
+
+  const addAutomationLane = (trackId: string, preferred?: AutomationParamId) => {
+    setOpenAutoLanesByTrack((prev) => {
+      const cur = prev[trackId] || [];
+      if (preferred && cur.includes(preferred)) return prev;
+      const nextParam =
+        preferred ||
+        AUTOMATION_PARAMS.find((p) => !cur.includes(p.id))?.id ||
+        'volume';
+      if (cur.includes(nextParam)) return prev;
+      return { ...prev, [trackId]: [...cur, nextParam] };
+    });
+  };
+
+  const replaceAutomationLaneParam = (
+    trackId: string,
+    laneIndex: number,
+    nextParam: AutomationParamId
+  ) => {
+    setOpenAutoLanesByTrack((prev) => {
+      const cur = [...(prev[trackId] || [])];
+      if (cur.includes(nextParam) && cur[laneIndex] !== nextParam) return prev;
+      cur[laneIndex] = nextParam;
+      return { ...prev, [trackId]: cur };
+    });
+  };
+
+  const closeAutomationLane = (trackId: string, param: AutomationParamId) => {
+    setOpenAutoLanesByTrack((prev) => ({
+      ...prev,
+      [trackId]: (prev[trackId] || []).filter((p) => p !== param),
+    }));
+  };
+
+  const isTrackReorderDrag = (dt: DataTransfer): boolean =>
+    dt.types.includes('application/x-hexa-track') || draggingTrackId !== null;
+
+  const getTrackDropPosition = (
+    e: React.DragEvent<HTMLElement>,
+    targetTrack: Track
+  ): 'before' | 'after' | 'into' => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    const dragged = draggingTrackId
+      ? project.tracks.find((tr) => tr.id === draggingTrackId)
+      : null;
+    if (targetTrack.type === 'group' && dragged?.type !== 'group' && relY >= 0.25 && relY <= 0.78) {
+      return 'into';
+    }
+    return relY < 0.5 ? 'before' : 'after';
   };
 
   const getOrInitAutomationLane = (track: Track, param: AutomationParamId): AutomationLane => {
@@ -601,23 +714,26 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     };
   }, []);
 
-  // Stop middle-mouse drift pan cleanly on unmount or window blur
+  // Stop middle-mouse hand-drag pan cleanly on mouseup, blur, or unmount
   const stopMiddlePan = () => {
     const pan = middlePanRef.current;
     if (!pan.active) return;
     pan.active = false;
-    if (pan.rafId !== null) {
-      cancelAnimationFrame(pan.rafId);
-      pan.rafId = null;
-    }
-    setMiddlePanAnchor(null);
+    document.body.style.cursor = '';
+    setIsMiddlePanning(false);
   };
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
-      if (!middlePanRef.current.active) return;
-      middlePanRef.current.curX = e.clientX;
-      middlePanRef.current.curY = e.clientY;
+      const pan = middlePanRef.current;
+      if (!pan.active) return;
+      e.preventDefault();
+      const dx = e.clientX - pan.startX;
+      const dy = e.clientY - pan.startY;
+      applyHorizontalScroll(pan.startScrollLeft - dx);
+      if (vScrollRef.current) {
+        vScrollRef.current.scrollTop = Math.max(0, pan.startScrollTop - dy);
+      }
     };
     const onUp = (e: MouseEvent) => {
       if (e.button === 1 || middlePanRef.current.active) {
@@ -642,42 +758,21 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     e.stopPropagation();
     const pan = middlePanRef.current;
     pan.active = true;
-    pan.anchorX = e.clientX;
-    pan.anchorY = e.clientY;
-    pan.curX = e.clientX;
-    pan.curY = e.clientY;
-    pan.lastTime = performance.now();
-    setMiddlePanAnchor({ x: e.clientX, y: e.clientY });
-
-    const tick = (now: number) => {
-      if (!pan.active) return;
-      const dt = Math.min(0.05, Math.max(0.001, (now - pan.lastTime) / 1000));
-      pan.lastTime = now;
-
-      const deadzone = 6;
-      const rawDx = pan.curX - pan.anchorX;
-      const rawDy = pan.curY - pan.anchorY;
-
-      const effDx = Math.abs(rawDx) > deadzone ? rawDx - Math.sign(rawDx) * deadzone : 0;
-      const effDy = Math.abs(rawDy) > deadzone ? rawDy - Math.sign(rawDy) * deadzone : 0;
-
-      // Smooth nonlinear drift speed proportional to cursor distance from anchor
-      const speedX = Math.sign(effDx) * (Math.abs(effDx) * 4.5 + Math.pow(Math.abs(effDx) / 36, 1.55) * 140);
-      const speedY = Math.sign(effDy) * (Math.abs(effDy) * 3.8 + Math.pow(Math.abs(effDy) / 40, 1.5) * 120);
-
-      if (speedX !== 0) {
-        applyHorizontalScroll(scrollLeftRef.current + speedX * dt);
-      }
-      if (speedY !== 0 && vScrollRef.current) {
-        vScrollRef.current.scrollTop += speedY * dt;
-      }
-
-      pan.rafId = requestAnimationFrame(tick);
-    };
-
-    if (pan.rafId !== null) cancelAnimationFrame(pan.rafId);
-    pan.rafId = requestAnimationFrame(tick);
+    pan.startX = e.clientX;
+    pan.startY = e.clientY;
+    pan.startScrollLeft = scrollLeftRef.current;
+    pan.startScrollTop = vScrollRef.current?.scrollTop ?? 0;
+    document.body.style.cursor = 'grabbing';
+    setIsMiddlePanning(true);
   };
+
+  const groupTracks = project.tracks.filter((tr) => tr.type === 'group');
+  const groupTrackMap = new Map(groupTracks.map((g) => [g.id, g]));
+  const visibleTracks = project.tracks.filter((tr) => {
+    if (tr.type === 'group' || !tr.groupId) return true;
+    const parent = groupTrackMap.get(tr.groupId);
+    return !parent?.collapsed;
+  });
 
   const [dragPreview, setDragPreview] = useState<{
     clipId: string;
@@ -787,7 +882,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   const getMainTrackHeight = (trackId: string) =>
     expandedTrackIds[trackId] ? rowHeight + expandedExtraHeight : rowHeight;
   const getTrackHeight = (trackId: string) =>
-    getMainTrackHeight(trackId) + (autoOpenByTrack[trackId] ? AUTO_LANE_HEIGHT : 0);
+    getMainTrackHeight(trackId) + getOpenAutoLanes(trackId).length * AUTO_LANE_HEIGHT;
 
   // Instantaneous MIDI chord detection (re-runs smoothly as notes are recorded or edited)
   const midiChords = React.useMemo(() => {
@@ -889,24 +984,24 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
 
   const trackAtClientY = (clientY: number): Track | null => {
     const el = vScrollRef.current;
-    if (!el || project.tracks.length === 0) return null;
+    if (!el || visibleTracks.length === 0) return null;
     const rect = el.getBoundingClientRect();
     const yInTimeline = clientY - rect.top + el.scrollTop;
-    if (yInTimeline < 0) return project.tracks[0];
+    if (yInTimeline < 0) return visibleTracks[0];
     let acc = 0;
-    for (const tr of project.tracks) {
+    for (const tr of visibleTracks) {
       const h = getTrackHeight(tr.id);
       if (yInTimeline >= acc && yInTimeline < acc + h) {
         return tr;
       }
       acc += h;
     }
-    return project.tracks[project.tracks.length - 1];
+    return visibleTracks[visibleTracks.length - 1];
   };
 
   const trackOffsetTop = (trackId: string): number => {
     let acc = 0;
-    for (const tr of project.tracks) {
+    for (const tr of visibleTracks) {
       if (tr.id === trackId) return acc;
       acc += getTrackHeight(tr.id);
     }
@@ -1505,9 +1600,14 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                 }}
               >
 
-            {project.tracks.map((track) => {
+            {visibleTracks.map((track) => {
               const isSelected = track.id === selectedTrackId;
               const isExpanded = !!expandedTrackIds[track.id];
+              const isGroup = track.type === 'group';
+              const parentGroup = !isGroup && track.groupId ? groupTrackMap.get(track.groupId) : undefined;
+              const childCount = isGroup
+                ? project.tracks.filter((tr) => tr.groupId === track.id).length
+                : 0;
               const isStereo =
                 (track.channelMode ?? (track.type === 'audio' ? 'mono' : 'stereo')) === 'stereo';
               const trackSends: TrackSends = {
@@ -1515,15 +1615,48 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                 delay: track.sends?.delay ?? createDefaultTrackSends().delay,
               };
               const peak = trackLevels[track.id] || 0;
+              const openAutoLanes = getOpenAutoLanes(track.id);
+              const isDropBefore =
+                trackDropIndicator?.targetTrackId === track.id && trackDropIndicator.position === 'before';
+              const isDropAfter =
+                trackDropIndicator?.targetTrackId === track.id && trackDropIndicator.position === 'after';
+              const isDropInto =
+                trackDropIndicator?.targetTrackId === track.id && trackDropIndicator.position === 'into';
               return (
                 <div
                   key={track.id}
+                  data-track-header={track.id}
+                  draggable={Boolean(onMoveTrack) && editingTrackId !== track.id}
+                  onDragStart={(e) => {
+                    if (!onMoveTrack) return;
+                    const target = e.target as HTMLElement | null;
+                    if (target?.closest('input, button, select, textarea')) {
+                      e.preventDefault();
+                      return;
+                    }
+                    e.dataTransfer.setData('application/x-hexa-track', track.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    setDraggingTrackId(track.id);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingTrackId(null);
+                    setTrackDropIndicator(null);
+                  }}
                   onClick={() => onSelectTrack(track.id)}
                   onContextMenu={(e) => {
                     onSelectTrack(track.id);
                     openContextMenu(e, { kind: 'track', trackId: track.id });
                   }}
                   onDragOver={(e) => {
+                    if (isTrackReorderDrag(e.dataTransfer) && onMoveTrack) {
+                      if (draggingTrackId === track.id) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'move';
+                      const pos = getTrackDropPosition(e, track);
+                      setTrackDropIndicator({ targetTrackId: track.id, position: pos });
+                      return;
+                    }
                     const kind = classifyDragTransfer(e.dataTransfer);
                     if (kind === 'none') return;
                     e.preventDefault();
@@ -1533,56 +1666,139 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                     setDragOverTrackId(track.id);
                     setFileDropPreview(preview);
                   }}
-                  onDrop={(e) => handleFileDropOnTarget(e, track, playheadBeat)}
+                  onDrop={(e) => {
+                    const draggedId = e.dataTransfer.getData('application/x-hexa-track') || draggingTrackId;
+                    if (draggedId && onMoveTrack) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const pos = getTrackDropPosition(e, track);
+                      if (draggedId !== track.id) {
+                        onMoveTrack(draggedId, track.id, pos);
+                      }
+                      setDraggingTrackId(null);
+                      setTrackDropIndicator(null);
+                      return;
+                    }
+                    handleFileDropOnTarget(e, track, playheadBeat);
+                  }}
                   className="group relative flex flex-col justify-between shrink-0 border-b transition-[height,background-color,box-shadow] duration-150 cursor-pointer overflow-hidden"
                   style={{
                     height: getTrackHeight(track.id),
-                    backgroundColor:
-                      fileDropPreview?.targetTrackId === track.id
-                        ? fileDropPreview.valid
-                          ? 'var(--accent-soft)'
-                          : 'rgba(239,75,83,0.12)'
-                        : isSelected
-                        ? 'var(--bg-elevated)'
-                        : 'var(--bg-surface)',
-                    borderColor: isExpanded || autoOpenByTrack[track.id] ? 'var(--border-strong)' : 'var(--border-subtle)',
-                    boxShadow:
-                      fileDropPreview?.targetTrackId === track.id
-                        ? fileDropPreview.valid
-                          ? 'inset 0 0 0 1.5px var(--accent)'
-                          : 'inset 0 0 0 1.5px rgba(239,75,83,0.7)'
-                        : track.armed
-                        ? 'inset 3px 0 0 var(--rec-color)'
-                        : isSelected
-                        ? 'inset 2px 0 0 var(--accent)'
-                        : 'none',
+                    opacity: draggingTrackId === track.id ? 0.5 : 1,
+                    backgroundColor: isDropInto
+                      ? `color-mix(in srgb, ${track.color} 26%, var(--bg-elevated))`
+                      : fileDropPreview?.targetTrackId === track.id
+                      ? fileDropPreview.valid
+                        ? 'var(--accent-soft)'
+                        : 'rgba(239,75,83,0.12)'
+                      : isGroup
+                      ? isSelected
+                        ? `color-mix(in srgb, ${track.color} 18%, var(--bg-elevated))`
+                        : `color-mix(in srgb, ${track.color} 10%, var(--bg-surface))`
+                      : isSelected
+                      ? 'var(--bg-elevated)'
+                      : 'var(--bg-surface)',
+                    borderColor: isExpanded || openAutoLanes.length > 0 ? 'var(--border-strong)' : 'var(--border-subtle)',
+                    boxShadow: isDropInto
+                      ? `inset 0 0 0 1.5px ${track.color}`
+                      : fileDropPreview?.targetTrackId === track.id
+                      ? fileDropPreview.valid
+                        ? 'inset 0 0 0 1.5px var(--accent)'
+                        : 'inset 0 0 0 1.5px rgba(239,75,83,0.7)'
+                      : track.armed
+                      ? 'inset 3px 0 0 var(--rec-color)'
+                      : parentGroup
+                      ? `inset 3px 0 0 ${parentGroup.color}${isSelected ? '' : '99'}`
+                      : isSelected
+                      ? 'inset 2px 0 0 var(--accent)'
+                      : 'none',
                   }}
                 >
+                  {/* Track Drag Reorder Indicator Lines */}
+                  {isDropBefore && (
+                    <div
+                      className="absolute inset-x-0 top-0 h-[2.5px] z-30 pointer-events-none"
+                      style={{ backgroundColor: 'var(--accent)', boxShadow: '0 0 6px var(--accent)' }}
+                    />
+                  )}
+                  {isDropAfter && (
+                    <div
+                      className="absolute inset-x-0 bottom-0 h-[2.5px] z-30 pointer-events-none"
+                      style={{ backgroundColor: 'var(--accent)', boxShadow: '0 0 6px var(--accent)' }}
+                    />
+                  )}
+                  {isDropInto && (
+                    <div
+                      className="absolute right-2 top-1 px-1.5 py-0.5 rounded text-[9px] font-semibold pointer-events-none z-30"
+                      style={{ backgroundColor: track.color, color: '#0d1014' }}
+                    >
+                      Drop in group
+                    </div>
+                  )}
+
                   {/* Main Compact Header Section */}
-                  <div className="flex flex-col justify-between px-2.5 py-1.5 shrink-0" style={{ height: rowHeight - 2 }}>
-                    {/* Top row: Expand chevron + Color dot + Track name + Actions */}
+                  <div
+                    className="flex flex-col justify-between py-1.5 shrink-0"
+                    style={{
+                      height: rowHeight - 2,
+                      paddingLeft: parentGroup ? 16 : 6,
+                      paddingRight: 10,
+                    }}
+                  >
+                    {/* Top row: Drag grip + Expand chevron + Color dot + Track name + Actions */}
                     <div className="flex items-center justify-between gap-1 min-w-0">
-                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleTrackExpanded(track.id);
-                          }}
-                          className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition-transform"
-                          style={{
-                            color: isExpanded ? 'var(--accent)' : 'var(--text-muted)',
-                            transform: isExpanded ? 'rotate(0deg)' : 'rotate(-90deg)',
-                          }}
-                          title={isExpanded ? 'Collapse track options' : 'Expand track options'}
-                          aria-label={isExpanded ? `Collapse ${track.name}` : `Expand ${track.name}`}
-                          aria-expanded={isExpanded}
-                        >
-                          <ChevronDown size={12} />
-                        </button>
-                        <span
-                          className="w-2 h-2 rounded-full shrink-0"
-                          style={{ backgroundColor: track.color }}
-                        />
+                      <div className="flex items-center gap-1 min-w-0 flex-1">
+                        {onMoveTrack && (
+                          <span
+                            className="shrink-0 opacity-30 group-hover:opacity-80 cursor-grab active:cursor-grabbing transition-opacity"
+                            style={{ color: 'var(--text-muted)' }}
+                            title="Drag track to reorder or drop onto a group"
+                          >
+                            <GripVertical size={11} />
+                          </span>
+                        )}
+                        {isGroup ? (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onUpdateTrack(track.id, { collapsed: !track.collapsed });
+                            }}
+                            className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition-transform"
+                            style={{
+                              color: track.color,
+                              transform: track.collapsed ? 'rotate(-90deg)' : 'rotate(0deg)',
+                            }}
+                            title={track.collapsed ? 'Expand group tracks' : 'Collapse group tracks'}
+                            aria-label={track.collapsed ? `Expand ${track.name}` : `Collapse ${track.name}`}
+                          >
+                            <ChevronDown size={12} />
+                          </button>
+                        ) : (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleTrackExpanded(track.id);
+                            }}
+                            className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 transition-transform"
+                            style={{
+                              color: isExpanded ? 'var(--accent)' : 'var(--text-muted)',
+                              transform: isExpanded ? 'rotate(0deg)' : 'rotate(-90deg)',
+                            }}
+                            title={isExpanded ? 'Collapse track options' : 'Expand track options'}
+                            aria-label={isExpanded ? `Collapse ${track.name}` : `Expand ${track.name}`}
+                            aria-expanded={isExpanded}
+                          >
+                            <ChevronDown size={12} />
+                          </button>
+                        )}
+                        {isGroup ? (
+                          <Layers size={12} className="shrink-0" style={{ color: track.color }} />
+                        ) : (
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: track.color }}
+                          />
+                        )}
                       {editingTrackId === track.id ? (
                         <input
                           autoFocus
@@ -1634,10 +1850,10 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                           toggleTrackAutomation(track.id);
                         }}
                         className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
-                        title={autoOpenByTrack[track.id] ? 'Hide automation lane' : 'Show automation lane'}
+                        title={openAutoLanes.length > 0 ? 'Hide automation lanes' : 'Show automation lanes'}
                         aria-label={`Toggle automation for ${track.name}`}
                         style={{
-                          color: autoOpenByTrack[track.id]
+                          color: openAutoLanes.length > 0
                             ? 'var(--accent)'
                             : (track.automation?.some((l) => l.points.length > 0) ? '#e09f3e' : 'var(--text-muted)'),
                         }}
@@ -1777,11 +1993,18 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                         step={0.01}
                         value={track.volume}
                         onClick={(e) => e.stopPropagation()}
+                        onContextMenu={(e) => {
+                          if (!onRequestAddAutomation) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onRequestAddAutomation(track.id, 'volume', Math.max(0, Math.min(1, track.volume / 1.25)));
+                        }}
                         onChange={(e) =>
                           onUpdateTrack(track.id, { volume: parseFloat(e.target.value) })
                         }
                         className="daw-slider flex-1 min-w-0"
                         aria-label={`${track.name} volume`}
+                        title="Volume (right-click to add automation)"
                       />
                     </div>
                   </div>
@@ -1793,7 +2016,9 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                           className="text-[10px] truncate"
                           style={{ color: 'var(--text-muted)' }}
                         >
-                          {isRecording && liveTake?.trackId === track.id
+                          {isGroup
+                            ? `Group · ${childCount} ${childCount === 1 ? 'track' : 'tracks'}`
+                            : isRecording && liveTake?.trackId === track.id
                             ? track.type === 'audio'
                               ? 'Recording input...'
                               : 'Recording live take...'
@@ -1846,9 +2071,15 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                           value={track.pan}
                           onChange={(e) => onUpdateTrack(track.id, { pan: parseFloat(e.target.value) })}
                           onDoubleClick={() => onUpdateTrack(track.id, { pan: 0 })}
+                          onContextMenu={(e) => {
+                            if (!onRequestAddAutomation) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onRequestAddAutomation(track.id, 'pan', Math.max(0, Math.min(1, (track.pan + 1) * 0.5)));
+                          }}
                           className="daw-slider flex-1 min-w-0"
                           aria-label={`${track.name} pan`}
-                          title="Pan (double-click to center)"
+                          title="Pan (double-click to center, right-click to automate)"
                         />
                         <button
                           onClick={() => onUpdateTrack(track.id, { volume: 1.0 })}
@@ -1984,24 +2215,26 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                     </div>
                   )}
 
-                  {/* Track Automation Header Strip */}
-                  {autoOpenByTrack[track.id] && (() => {
-                    const param = autoParamByTrack[track.id] || 'volume';
+                  {/* Stacked Multi-Lane Track Automation Headers */}
+                  {openAutoLanes.map((param, laneIdx) => {
                     const lane = getOrInitAutomationLane(track, param);
                     const defNorm = getTrackParamDefaultNorm(track, param);
                     const liveNorm = evaluateAutomationLane(lane, playheadBeat);
-                    const activeColor = AUTOMATION_PARAMS.find((p) => p.id === param)?.color || 'var(--accent)';
+                    const meta = getAutomationParamMeta(param);
+                    const activeColor = meta.color;
+                    const canAddMoreLane = openAutoLanes.length < AUTOMATION_PARAMS.length;
                     return (
                       <div
+                        key={param}
                         onClick={(e) => e.stopPropagation()}
-                        className="flex flex-col justify-center gap-1 px-2.5 border-t shrink-0"
+                        className="flex flex-col justify-center gap-1 px-2 border-t shrink-0"
                         style={{
                           height: AUTO_LANE_HEIGHT,
                           backgroundColor: 'color-mix(in srgb, var(--bg-sunken) 85%, var(--bg-surface))',
                           borderColor: 'var(--border-subtle)',
                         }}
                       >
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1">
                           <button
                             onClick={() =>
                               onUpdateAutomation?.(track.id, { ...lane, enabled: !lane.enabled })
@@ -2016,30 +2249,61 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                           <select
                             value={param}
                             onChange={(e) =>
-                              setAutoParamByTrack((prev) => ({
-                                ...prev,
-                                [track.id]: e.target.value as AutomationParamId,
-                              }))
+                              replaceAutomationLaneParam(
+                                track.id,
+                                laneIdx,
+                                e.target.value as AutomationParamId
+                              )
                             }
-                            className="flex-1 min-w-0 rounded border px-1.5 py-0.5 text-[10px] font-medium outline-none cursor-pointer"
+                            className="flex-1 min-w-0 rounded border px-1 py-0.5 text-[10px] font-medium outline-none cursor-pointer"
                             style={{
                               backgroundColor: 'var(--bg-surface)',
                               borderColor: 'var(--border-subtle)',
                               color: 'var(--text-primary)',
                             }}
-                            aria-label={`${track.name} automation parameter`}
+                            aria-label={`${track.name} automation parameter ${laneIdx + 1}`}
                           >
-                            {AUTOMATION_PARAMS.map((p) => {
-                              const hasPts = (track.automation || []).some(
-                                (l) => l.param === p.id && l.points.length > 0
-                              );
-                              return (
-                                <option key={p.id} value={p.id} style={{ backgroundColor: 'var(--bg-surface)' }}>
-                                  {p.label}{hasPts ? ' •' : ''}
-                                </option>
-                              );
-                            })}
+                            {AUTOMATION_CATEGORIES.map((cat) => (
+                              <optgroup key={cat} label={cat} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                                {AUTOMATION_PARAMS.filter((p) => p.category === cat).map((p) => {
+                                  const hasPts = (track.automation || []).some(
+                                    (l) => l.param === p.id && l.points.length > 0
+                                  );
+                                  const usedElsewhere = openAutoLanes.includes(p.id) && p.id !== param;
+                                  return (
+                                    <option
+                                      key={p.id}
+                                      value={p.id}
+                                      disabled={usedElsewhere}
+                                      style={{ backgroundColor: 'var(--bg-surface)' }}
+                                    >
+                                      {p.label}{hasPts ? ' •' : ''}
+                                    </option>
+                                  );
+                                })}
+                              </optgroup>
+                            ))}
                           </select>
+                          {laneIdx === openAutoLanes.length - 1 && canAddMoreLane && (
+                            <button
+                              onClick={() => addAutomationLane(track.id)}
+                              className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0"
+                              style={{ color: 'var(--accent)' }}
+                              title="Add another automation lane"
+                              aria-label={`Add automation lane to ${track.name}`}
+                            >
+                              <Plus size={11} />
+                            </button>
+                          )}
+                          <button
+                            onClick={() => closeAutomationLane(track.id, param)}
+                            className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0"
+                            style={{ color: 'var(--text-muted)' }}
+                            title="Hide this automation lane"
+                            aria-label={`Hide ${meta.label} lane`}
+                          >
+                            <X size={10} />
+                          </button>
                         </div>
                         <div className="flex items-center justify-between text-[9.5px] font-mono">
                           <span style={{ color: lane.enabled && liveNorm !== null ? activeColor : 'var(--text-muted)' }}>
@@ -2060,7 +2324,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                         </div>
                       </div>
                     );
-                  })()}
+                  })}
                 </div>
               );
             })}
@@ -2107,18 +2371,56 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               </div>
             )}
 
-            {/* Add Track footer row */}
-            <button
-              onClick={() => onAddTrack('midi', 'poly-synth')}
-              className="flex items-center justify-center gap-1.5 h-10 shrink-0 text-[12px] font-medium hover:bg-[var(--bg-hover)] transition-colors cursor-pointer border-b"
+            {/* Drop zone below track list: move track to end & ungroup */}
+            <div
+              onDragOver={(e) => {
+                if (!isTrackReorderDrag(e.dataTransfer) || !onMoveTrack) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = 'move';
+                setTrackDropIndicator({ targetTrackId: null, position: 'after' });
+              }}
+              onDrop={(e) => {
+                const draggedId = e.dataTransfer.getData('application/x-hexa-track') || draggingTrackId;
+                if (draggedId && onMoveTrack) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onMoveTrack(draggedId, null, 'after');
+                  setDraggingTrackId(null);
+                  setTrackDropIndicator(null);
+                }
+              }}
+              className="flex shrink-0 border-b transition-colors"
               style={{
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--text-muted)',
+                borderColor:
+                  trackDropIndicator?.targetTrackId === null ? 'var(--accent)' : 'var(--border-subtle)',
+                backgroundColor:
+                  trackDropIndicator?.targetTrackId === null ? 'var(--accent-soft)' : 'transparent',
               }}
             >
-              <Plus size={13} />
-              <span>New Track</span>
-            </button>
+              <button
+                onClick={() => onAddTrack('midi', 'poly-synth')}
+                className="flex-1 flex items-center justify-center gap-1 h-10 text-[11.5px] font-medium hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <Plus size={13} />
+                <span>New Track</span>
+              </button>
+              {onAddGroupTrack && (
+                <button
+                  onClick={() => onAddGroupTrack()}
+                  className="flex items-center justify-center gap-1 px-2.5 h-10 text-[11px] font-medium border-l hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                  title="Create a new Group Bus track to group tracks and add shared FX"
+                >
+                  <Layers size={12} style={{ color: 'var(--accent)' }} />
+                  <span>Group</span>
+                </button>
+              )}
+            </div>
 
             {/* Empty header area below tracks: click to deselect, drop to create new track */}
             <div
@@ -2143,6 +2445,9 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
             <div
               ref={lanesViewportRef}
               onMouseDown={startMiddlePan}
+              onAuxClick={(e) => {
+                if (e.button === 1) e.preventDefault();
+              }}
               onPointerDown={(e) => {
                 if (e.button !== 0) return;
                 onSelectTrack(null);
@@ -2176,7 +2481,10 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                 handleFileDropOnTarget(e, null, beat);
               }}
               className="relative flex-1 min-w-0 overflow-hidden"
-              style={{ backgroundColor: 'var(--bg-canvas)' }}
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                cursor: isMiddlePanning ? 'grabbing' : undefined,
+              }}
             >
               <div
                 ref={lanesTrackRef}
@@ -2228,11 +2536,12 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               })()}
 
               {/* Lanes & Clips */}
-              {project.tracks.map((track) => {
+              {visibleTracks.map((track) => {
+                const isGroup = track.type === 'group';
                 const isSelectedTrack = track.id === selectedTrackId;
                 const isDragTarget = dragOverTrackId === track.id;
                 const isClipDropHover = dragPreview?.targetTrackId === track.id;
-                const isClipCompatible = dragPreview ? track.type === dragPreview.clipType : false;
+                const isClipCompatible = dragPreview ? !isGroup && track.type === dragPreview.clipType : false;
                 return (
                   <div
                     key={track.id}
@@ -2250,7 +2559,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                       openContextMenu(e, { kind: 'empty', trackId: track.id, beat });
                     }}
                     onDoubleClick={(e) => {
-                      if (track.type === 'audio') return;
+                      if (track.type === 'audio' || isGroup) return;
                       const beat = Math.max(0, snapValue(beatFromClientX(e.clientX), beatsPerBar));
                       onAddClip(track.id, beat, beatsPerBar);
                     }}
@@ -2274,7 +2583,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                     className="relative flex flex-col border-b transition-[height,background-color,box-shadow] duration-150"
                     style={{
                       height: getTrackHeight(track.id),
-                      borderColor: expandedTrackIds[track.id] || autoOpenByTrack[track.id] ? 'var(--border-strong)' : 'var(--border-subtle)',
+                      borderColor: expandedTrackIds[track.id] || getOpenAutoLanes(track.id).length > 0 ? 'var(--border-strong)' : 'var(--border-subtle)',
                       backgroundColor:
                         fileDropPreview?.targetTrackId === track.id
                           ? fileDropPreview.valid
@@ -2292,7 +2601,13 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                           ? 'rgba(255,255,255,0.025)'
                           : 'transparent',
                       boxShadow:
-                        fileDropPreview?.targetTrackId === track.id
+                        trackDropIndicator?.targetTrackId === track.id && trackDropIndicator.position === 'before'
+                          ? 'inset 0 2.5px 0 var(--accent)'
+                          : trackDropIndicator?.targetTrackId === track.id && trackDropIndicator.position === 'after'
+                          ? 'inset 0 -2.5px 0 var(--accent)'
+                          : trackDropIndicator?.targetTrackId === track.id && trackDropIndicator.position === 'into'
+                          ? `inset 0 0 0 1.5px ${track.color}`
+                          : fileDropPreview?.targetTrackId === track.id
                           ? fileDropPreview.valid
                             ? 'inset 0 0 0 1.5px var(--accent)'
                             : 'inset 0 0 0 1.5px rgba(239,75,83,0.68)'
@@ -2303,6 +2618,17 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                           : 'none',
                     }}
                   >
+                    {isGroup && (
+                      <div
+                        className="absolute left-3 flex items-center gap-2 text-[11px] pointer-events-none"
+                        style={{ top: 0, height: getMainTrackHeight(track.id), color: 'var(--text-muted)' }}
+                      >
+                        <Layers size={12} style={{ color: track.color, opacity: 0.8 }} />
+                        <span>
+                          Group Bus · {project.tracks.filter((tr) => tr.groupId === track.id).length} routed track(s) · Open Effects to process together
+                        </span>
+                      </div>
+                    )}
                     {track.type === 'audio' && track.clips.length === 0 && !(isRecording && liveTake?.trackId === track.id) && (
                       <div
                         className="absolute left-3 flex items-center text-[11px] pointer-events-none"
@@ -2350,7 +2676,8 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                     })()}
 
                     {track.clips.map((clip) => {
-                      const isClipSelected = clip.id === selectedClipId;
+                      const isClipSelected =
+                        clip.id === selectedClipId || selectedClipIds.includes(clip.id);
                       const isLiveTakeClip = isRecording && liveTake?.clipId === clip.id;
                       const isBeingDragged = dragPreview?.clipId === clip.id;
                       const clipLeft = clip.startBeat * pxPerBeat;
@@ -2408,7 +2735,9 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                                 return;
                               }
                               onSelectTrack(track.id);
-                              onSelectClip(track.id, clip.id);
+                              onSelectClip(track.id, clip.id, {
+                                additive: e.shiftKey || e.metaKey || e.ctrlKey,
+                              });
                             }}
                             onPointerDown={(e) => handleClipPointerDown(e, track, clip, 'move')}
                             onDoubleClick={(e) => {
@@ -2475,30 +2804,33 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                       );
                     })}
 
-                    {/* Expandable Track Automation Lane (directly under clip lane) */}
-                    {autoOpenByTrack[track.id] && (() => {
-                      const param = autoParamByTrack[track.id] || 'volume';
-                      const lane = getOrInitAutomationLane(track, param);
-                      const defNorm = getTrackParamDefaultNorm(track, param);
-                      return (
-                        <div className="mt-auto shrink-0" style={{ height: AUTO_LANE_HEIGHT }}>
-                          <AutomationLaneView
-                            lane={lane}
-                            param={param}
-                            defaultNorm={defNorm}
-                            height={AUTO_LANE_HEIGHT}
-                            timelineWidth={timelineWidth}
-                            pxPerBeat={pxPerBeat}
-                            snapBeats={prefs.snapBeats}
-                            beatsPerBar={beatsPerBar}
-                            playheadBeat={playheadBeat}
-                            onChangePoints={(nextPoints) =>
-                              onUpdateAutomation?.(track.id, { ...lane, points: nextPoints })
-                            }
-                          />
-                        </div>
-                      );
-                    })()}
+                    {/* Stacked Multi-Lane Track Automation (directly under clip lane) */}
+                    {getOpenAutoLanes(track.id).length > 0 && (
+                      <div className="mt-auto shrink-0 flex flex-col">
+                        {getOpenAutoLanes(track.id).map((param) => {
+                          const lane = getOrInitAutomationLane(track, param);
+                          const defNorm = getTrackParamDefaultNorm(track, param);
+                          return (
+                            <div key={param} style={{ height: AUTO_LANE_HEIGHT }}>
+                              <AutomationLaneView
+                                lane={lane}
+                                param={param}
+                                defaultNorm={defNorm}
+                                height={AUTO_LANE_HEIGHT}
+                                timelineWidth={timelineWidth}
+                                pxPerBeat={pxPerBeat}
+                                snapBeats={prefs.snapBeats}
+                                beatsPerBar={beatsPerBar}
+                                playheadBeat={playheadBeat}
+                                onChangePoints={(nextPoints) =>
+                                  onUpdateAutomation?.(track.id, { ...lane, points: nextPoints })
+                                }
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -2509,7 +2841,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                 const targetTrack = isNewTrack
                   ? null
                   : project.tracks.find((t) => t.id === fileDropPreview.targetTrackId) || null;
-                const totalExistingHeight = project.tracks.reduce(
+                const totalExistingHeight = visibleTracks.reduce(
                   (sum, tr) => sum + getTrackHeight(tr.id),
                   0
                 );
@@ -2783,20 +3115,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
           </div>
         </div>
 
-        {/* Middle-mouse-button smooth drift scroll anchor indicator */}
-        {middlePanAnchor && (
-          <div
-            className="fixed z-[120] pointer-events-none -translate-x-1/2 -translate-y-1/2 w-7 h-7 rounded-full border flex items-center justify-center shadow-lg"
-            style={{
-              left: middlePanAnchor.x,
-              top: middlePanAnchor.y,
-              backgroundColor: 'color-mix(in srgb, var(--bg-elevated) 85%, transparent)',
-              borderColor: 'var(--accent)',
-            }}
-          >
-            <div className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: 'var(--accent)' }} />
-          </div>
-        )}
+        {/* Hand cursor mode hint removed: cursor switches directly to grab/grabbing during 1:1 drag */}
       </div>
 
       {/* Persistent Always-Visible Custom Horizontal Timeline Scrollbar */}
@@ -2909,6 +3228,19 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               <Drum size={13} style={{ color: '#e09f3e' }} />
               <span>Drum Kit</span>
             </button>
+            {onAddGroupTrack && (
+              <button
+                onClick={() => {
+                  onAddGroupTrack();
+                  close();
+                }}
+                className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                <Layers size={13} style={{ color: '#8b7be8' }} />
+                <span>Group Track (Bus FX)</span>
+              </button>
+            )}
           </>
         );
 
@@ -3031,6 +3363,82 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                   {contextMenu.kind === 'track' && targetTrack && (
                     <>
                       <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+                      {onOpenTrackFx && (
+                        <button
+                          onClick={() => {
+                            close();
+                            onOpenTrackFx(targetTrack.id);
+                          }}
+                          className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          <Sparkles size={12.5} style={{ color: 'var(--accent)' }} />
+                          <span>{targetTrack.type === 'group' ? 'Open Group Effects…' : 'Open Track Effects…'}</span>
+                        </button>
+                      )}
+                      {targetTrack.type === 'group' ? (
+                        onUngroupTrack && (
+                          <button
+                            onClick={() => {
+                              close();
+                              onUngroupTrack(targetTrack.id);
+                            }}
+                            className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                            style={{ color: 'var(--text-primary)' }}
+                          >
+                            <Layers size={12.5} style={{ color: '#8b7be8' }} />
+                            <span>Ungroup Tracks</span>
+                          </button>
+                        )
+                      ) : (
+                        <>
+                          {onAddGroupTrack && (
+                            <button
+                              onClick={() => {
+                                close();
+                                onAddGroupTrack([targetTrack.id]);
+                              }}
+                              className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              <Layers size={12.5} style={{ color: '#8b7be8' }} />
+                              <span>Group This Track</span>
+                            </button>
+                          )}
+                          {onAssignTrackToGroup && groupTracks.map((grp) => (
+                            <button
+                              key={grp.id}
+                              onClick={() => {
+                                close();
+                                onAssignTrackToGroup(targetTrack.id, grp.id);
+                              }}
+                              className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                              style={{
+                                color:
+                                  targetTrack.groupId === grp.id ? grp.color : 'var(--text-secondary)',
+                              }}
+                            >
+                              <Layers size={11.5} style={{ color: grp.color }} />
+                              <span>
+                                {targetTrack.groupId === grp.id ? `In ${grp.name}` : `Move to ${grp.name}`}
+                              </span>
+                            </button>
+                          ))}
+                          {onAssignTrackToGroup && targetTrack.groupId && (
+                            <button
+                              onClick={() => {
+                                close();
+                                onAssignTrackToGroup(targetTrack.id, null);
+                              }}
+                              className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              <Layers size={11.5} />
+                              <span>Remove from Group</span>
+                            </button>
+                          )}
+                        </>
+                      )}
                       <button
                         onClick={() => {
                           close();
@@ -3040,7 +3448,18 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                         style={{ color: 'var(--text-primary)' }}
                       >
                         <Activity size={12.5} style={{ color: 'var(--accent)' }} />
-                        <span>{autoOpenByTrack[targetTrack.id] ? 'Hide Automation Lane' : 'Show Automation Lane'}</span>
+                        <span>{getOpenAutoLanes(targetTrack.id).length > 0 ? 'Hide Automation Lanes' : 'Show Automation Lanes'}</span>
+                      </button>
+                      <button
+                        onClick={() => {
+                          close();
+                          addAutomationLane(targetTrack.id);
+                        }}
+                        className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        <Plus size={12.5} style={{ color: 'var(--accent)' }} />
+                        <span>Add Automation Lane</span>
                       </button>
                       <button
                         onClick={() => {

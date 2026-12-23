@@ -1,4 +1,4 @@
-export type TrackType = 'midi' | 'drum' | 'audio';
+export type TrackType = 'midi' | 'drum' | 'audio' | 'group';
 
 export type InstrumentKind =
   | 'poly-synth'
@@ -154,7 +154,34 @@ export type AutomationParamId =
   | 'pan'
   | 'cutoff'
   | 'reverbSend'
-  | 'delaySend';
+  | 'delaySend'
+  | 'inst.cutoff'
+  | 'inst.resonance'
+  | 'inst.drive'
+  | 'inst.attack'
+  | 'inst.decay'
+  | 'inst.sustain'
+  | 'inst.release'
+  | 'inst.tone'
+  | 'fx.eq.low'
+  | 'fx.eq.mid'
+  | 'fx.eq.high'
+  | 'fx.eq.lowFreq'
+  | 'fx.eq.midFreq'
+  | 'fx.eq.midQ'
+  | 'fx.eq.highFreq'
+  | 'fx.eq.outputGain'
+  | 'fx.drive.amount'
+  | 'fx.comp.threshold'
+  | 'fx.comp.ratio'
+  | 'fx.comp.makeup'
+  | 'fx.delay.time'
+  | 'fx.delay.feedback'
+  | 'fx.delay.mix'
+  | 'fx.reverb.mix'
+  | 'fx.reverb.preDelay'
+  | 'fx.reverb.damping'
+  | 'fx.reverb.lowCut';
 
 export interface AutomationPoint {
   id: string;
@@ -186,6 +213,8 @@ export interface Track {
   sends?: TrackSends;
   automation?: AutomationLane[];
   clips: TimelineClip[];
+  groupId?: string | null; // parent group track id for bus routing & FX
+  collapsed?: boolean; // when type === 'group', hides member tracks in arrangement
 }
 
 export interface MasterEffects {

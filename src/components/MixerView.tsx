@@ -105,28 +105,43 @@ export const MixerView: React.FC<MixerViewProps> = ({
             track.effects.reverb.enabled,
           ].filter(Boolean).length;
 
+          const isGroup = track.type === 'group';
+          const groupTracks = project.tracks.filter((tr) => tr.type === 'group');
+          const parentGroup = !isGroup && track.groupId
+            ? groupTracks.find((g) => g.id === track.groupId)
+            : undefined;
+
           return (
             <div
               key={track.id}
               onClick={() => onSelectTrack(track.id)}
               className="relative flex flex-col items-center justify-between w-[112px] shrink-0 rounded-md border overflow-hidden p-2 pt-2.5 cursor-pointer transition-colors"
               style={{
-                backgroundColor: isSelected ? 'var(--bg-elevated)' : 'var(--bg-surface)',
-                borderColor: isSelected ? 'var(--border-strong)' : 'var(--border-subtle)',
+                backgroundColor: isGroup
+                  ? `color-mix(in srgb, ${track.color} 10%, ${isSelected ? 'var(--bg-elevated)' : 'var(--bg-surface)'})`
+                  : isSelected
+                  ? 'var(--bg-elevated)'
+                  : 'var(--bg-surface)',
+                borderColor: isSelected
+                  ? 'var(--border-strong)'
+                  : parentGroup
+                  ? `${parentGroup.color}66`
+                  : 'var(--border-subtle)',
               }}
             >
               {/* Subtle top track-color hairline */}
               <div
-                className="absolute top-0 left-0 right-0 h-[2px] transition-opacity"
+                className="absolute top-0 left-0 right-0 transition-opacity"
                 style={{
+                  height: isGroup ? 3 : 2,
                   backgroundColor: track.color,
-                  opacity: isSelected ? 1 : 0.45,
+                  opacity: isSelected || isGroup ? 1 : 0.45,
                 }}
               />
 
               {/* Header */}
               <div className="flex flex-col items-center gap-1 w-full">
-                <div className="flex items-center gap-1.5 w-full justify-center">
+                <div className="flex items-center gap-1 w-full justify-center">
                   <span
                     className="w-1.5 h-1.5 rounded-full shrink-0"
                     style={{ backgroundColor: track.color }}
@@ -137,6 +152,17 @@ export const MixerView: React.FC<MixerViewProps> = ({
                   >
                     {track.name}
                   </span>
+                  {isGroup && (
+                    <span
+                      className="text-[8px] font-mono font-bold px-1 rounded shrink-0"
+                      style={{
+                        backgroundColor: `${track.color}28`,
+                        color: track.color,
+                      }}
+                    >
+                      GRP
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-1 w-full">
                   <button
@@ -172,6 +198,30 @@ export const MixerView: React.FC<MixerViewProps> = ({
                     {isStereo ? 'ST' : 'MO'}
                   </button>
                 </div>
+                {!isGroup && groupTracks.length > 0 && (
+                  <select
+                    onClick={(e) => e.stopPropagation()}
+                    value={track.groupId || ''}
+                    onChange={(e) =>
+                      onUpdateTrack(track.id, { groupId: e.target.value || null })
+                    }
+                    className="w-full rounded-[3px] border px-1 py-0.5 font-mono text-[9px] outline-none cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-sunken)',
+                      borderColor: parentGroup ? `${parentGroup.color}66` : 'var(--border-subtle)',
+                      color: parentGroup ? parentGroup.color : 'var(--text-muted)',
+                    }}
+                    title="Output routing (Master or Group Bus)"
+                    aria-label={`Output routing for ${track.name}`}
+                  >
+                    <option value="" style={{ backgroundColor: 'var(--bg-surface)' }}>→ Master</option>
+                    {groupTracks.map((grp) => (
+                      <option key={grp.id} value={grp.id} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                        → {grp.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
 
               {/* Pan Knob */}

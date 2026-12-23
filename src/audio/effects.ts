@@ -158,6 +158,7 @@ export interface TrackChannelNodes {
   autoFilter: BiquadFilterNode;
   panner: StereoPannerNode;
   fader: GainNode;
+  destination: AudioNode;
   sendReverb: GainNode;
   sendDelay: GainNode;
   splitter: ChannelSplitterNode | null;
@@ -378,6 +379,7 @@ export function buildTrackChannel(
     autoFilter,
     panner,
     fader,
+    destination,
     sendReverb,
     sendDelay,
     splitter,
@@ -514,6 +516,17 @@ export function applyTrackEffects(
     nodes.reverbDry.gain.setTargetAtTime(1, t, smooth);
     nodes.reverbWet.gain.setTargetAtTime(0, t, smooth);
   }
+}
+
+export function rerouteTrackChannel(nodes: TrackChannelNodes, nextDestination: AudioNode): void {
+  if (nodes.destination === nextDestination) return;
+  try {
+    nodes.fader.disconnect(nodes.destination);
+  } catch {
+    // ignore if already disconnected
+  }
+  nodes.fader.connect(nextDestination);
+  nodes.destination = nextDestination;
 }
 
 export function disconnectTrackChannel(nodes: TrackChannelNodes): void {

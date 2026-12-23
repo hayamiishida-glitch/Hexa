@@ -141,20 +141,76 @@ export function getKeyColor(root: number): string {
 
 // Track Automation parameter definitions & normalized value conversions
 
+export type AutomationCategory = 'Mixer' | 'Instrument' | 'EQ' | 'Drive' | 'Compressor' | 'Delay' | 'Reverb';
+
 export interface AutomationParamMeta {
   id: AutomationParamId;
   label: string;
   short: string;
+  category: AutomationCategory;
   color: string;
   defaultNorm: number;
+  min: number;
+  max: number;
+  log?: boolean;
 }
 
 export const AUTOMATION_PARAMS: AutomationParamMeta[] = [
-  { id: 'volume', label: 'Volume', short: 'Vol', color: '#32a8c2', defaultNorm: 0.64 },
-  { id: 'pan', label: 'Pan', short: 'Pan', color: '#34b37e', defaultNorm: 0.5 },
-  { id: 'cutoff', label: 'Filter Cutoff', short: 'Filt', color: '#e09f3e', defaultNorm: 1.0 },
-  { id: 'reverbSend', label: 'Reverb Send', short: 'Rev', color: '#8b7be8', defaultNorm: 0.0 },
-  { id: 'delaySend', label: 'Delay Send', short: 'Dly', color: '#d475a2', defaultNorm: 0.0 },
+  // Mixer & Sends
+  { id: 'volume', label: 'Volume', short: 'Vol', category: 'Mixer', color: '#32a8c2', defaultNorm: 0.64, min: 0, max: 1.25 },
+  { id: 'pan', label: 'Pan', short: 'Pan', category: 'Mixer', color: '#34b37e', defaultNorm: 0.5, min: -1, max: 1 },
+  { id: 'cutoff', label: 'Track Filter', short: 'Filt', category: 'Mixer', color: '#e09f3e', defaultNorm: 1.0, min: 120, max: 20000, log: true },
+  { id: 'reverbSend', label: 'Reverb Send', short: 'RevS', category: 'Mixer', color: '#8b7be8', defaultNorm: 0.0, min: 0, max: 1 },
+  { id: 'delaySend', label: 'Delay Send', short: 'DlyS', category: 'Mixer', color: '#d475a2', defaultNorm: 0.0, min: 0, max: 1 },
+
+  // Instrument / Synth
+  { id: 'inst.cutoff', label: 'Synth Cutoff', short: 'Cut', category: 'Instrument', color: '#32a8c2', defaultNorm: 0.72, min: 180, max: 12000, log: true },
+  { id: 'inst.resonance', label: 'Synth Resonance', short: 'Res', category: 'Instrument', color: '#5b8af0', defaultNorm: 0.1, min: 0.5, max: 10 },
+  { id: 'inst.attack', label: 'Env Attack', short: 'Atk', category: 'Instrument', color: '#34b37e', defaultNorm: 0.01, min: 0.002, max: 1.2 },
+  { id: 'inst.decay', label: 'Env Decay', short: 'Dec', category: 'Instrument', color: '#7aa84d', defaultNorm: 0.2, min: 0.02, max: 1.5 },
+  { id: 'inst.sustain', label: 'Env Sustain', short: 'Sus', category: 'Instrument', color: '#e09f3e', defaultNorm: 0.45, min: 0, max: 1 },
+  { id: 'inst.release', label: 'Env Release', short: 'Rel', category: 'Instrument', color: '#e06a5a', defaultNorm: 0.16, min: 0.02, max: 2.4 },
+  { id: 'inst.tone', label: 'Tone / Mod', short: 'Tone', category: 'Instrument', color: '#d475a2', defaultNorm: 0.5, min: 0, max: 1 },
+  { id: 'inst.drive', label: 'Synth Drive', short: 'SDrv', category: 'Instrument', color: '#e06a5a', defaultNorm: 0.12, min: 0, max: 1 },
+
+  // Parametric EQ
+  { id: 'fx.eq.low', label: 'EQ Low Gain', short: 'LoG', category: 'EQ', color: '#e8984c', defaultNorm: 0.5, min: -12, max: 12 },
+  { id: 'fx.eq.mid', label: 'EQ Mid Gain', short: 'MdG', category: 'EQ', color: '#32a8c2', defaultNorm: 0.5, min: -12, max: 12 },
+  { id: 'fx.eq.high', label: 'EQ High Gain', short: 'HiG', category: 'EQ', color: '#8b7be8', defaultNorm: 0.5, min: -12, max: 12 },
+  { id: 'fx.eq.lowFreq', label: 'EQ Low Freq', short: 'LoF', category: 'EQ', color: '#e8984c', defaultNorm: 0.51, min: 30, max: 450, log: true },
+  { id: 'fx.eq.midFreq', label: 'EQ Mid Freq', short: 'MdF', category: 'EQ', color: '#32a8c2', defaultNorm: 0.46, min: 180, max: 7500, log: true },
+  { id: 'fx.eq.midQ', label: 'EQ Mid Q', short: 'MdQ', category: 'EQ', color: '#5b8af0', defaultNorm: 0.08, min: 0.3, max: 8 },
+  { id: 'fx.eq.highFreq', label: 'EQ High Freq', short: 'HiF', category: 'EQ', color: '#8b7be8', defaultNorm: 0.55, min: 1800, max: 16000, log: true },
+  { id: 'fx.eq.outputGain', label: 'EQ Output Trim', short: 'Trim', category: 'EQ', color: '#9aa4b4', defaultNorm: 0.5, min: -12, max: 12 },
+
+  // Warm Drive
+  { id: 'fx.drive.amount', label: 'Drive Warmth', short: 'Drv', category: 'Drive', color: '#e09f3e', defaultNorm: 0.2, min: 0, max: 1 },
+
+  // Compressor
+  { id: 'fx.comp.threshold', label: 'Comp Threshold', short: 'Thr', category: 'Compressor', color: '#34b37e', defaultNorm: 0.625, min: -48, max: 0 },
+  { id: 'fx.comp.ratio', label: 'Comp Ratio', short: 'Rat', category: 'Compressor', color: '#34b37e', defaultNorm: 0.18, min: 1, max: 12 },
+  { id: 'fx.comp.makeup', label: 'Comp Makeup', short: 'Mkup', category: 'Compressor', color: '#7aa84d', defaultNorm: 0.16, min: 0, max: 12 },
+
+  // Echo Delay
+  { id: 'fx.delay.time', label: 'Delay Time', short: 'DTim', category: 'Delay', color: '#5b8af0', defaultNorm: 0.34, min: 0.05, max: 1.0 },
+  { id: 'fx.delay.feedback', label: 'Delay Feedback', short: 'DFbk', category: 'Delay', color: '#5b8af0', defaultNorm: 0.39, min: 0, max: 0.82 },
+  { id: 'fx.delay.mix', label: 'Delay Mix', short: 'DMix', category: 'Delay', color: '#d475a2', defaultNorm: 0.22, min: 0, max: 0.9 },
+
+  // Room Reverb
+  { id: 'fx.reverb.mix', label: 'Reverb Mix', short: 'RMix', category: 'Reverb', color: '#8b7be8', defaultNorm: 0.24, min: 0, max: 1 },
+  { id: 'fx.reverb.preDelay', label: 'Reverb Pre-Delay', short: 'RPre', category: 'Reverb', color: '#8b7be8', defaultNorm: 0.15, min: 0, max: 120 },
+  { id: 'fx.reverb.damping', label: 'Reverb Damping', short: 'RDmp', category: 'Reverb', color: '#a389ef', defaultNorm: 0.64, min: 1200, max: 18000, log: true },
+  { id: 'fx.reverb.lowCut', label: 'Reverb Low Cut', short: 'RLoC', category: 'Reverb', color: '#a389ef', defaultNorm: 0.24, min: 20, max: 600 },
+];
+
+export const AUTOMATION_CATEGORIES: AutomationCategory[] = [
+  'Mixer',
+  'Instrument',
+  'EQ',
+  'Drive',
+  'Compressor',
+  'Delay',
+  'Reverb',
 ];
 
 export function getAutomationParamMeta(id: AutomationParamId): AutomationParamMeta {
@@ -163,49 +219,58 @@ export function getAutomationParamMeta(id: AutomationParamId): AutomationParamMe
 
 export function normToAutoValue(param: AutomationParamId, norm: number): number {
   const n = Math.max(0, Math.min(1, norm));
-  switch (param) {
-    case 'volume':
-      return n * 1.25; // 0..1.25 linear gain
-    case 'pan':
-      return n * 2 - 1; // -1..+1
-    case 'cutoff': {
-      // Logarithmic 120 Hz .. 20000 Hz
-      return 120 * Math.pow(20000 / 120, n);
-    }
-    case 'reverbSend':
-    case 'delaySend':
-      return n; // 0..1
+  const meta = getAutomationParamMeta(param);
+  if (meta.log && meta.min > 0) {
+    return meta.min * Math.pow(meta.max / meta.min, n);
   }
+  return meta.min + n * (meta.max - meta.min);
 }
 
 export function autoValueToNorm(param: AutomationParamId, value: number): number {
-  switch (param) {
-    case 'volume':
-      return Math.max(0, Math.min(1, value / 1.25));
-    case 'pan':
-      return Math.max(0, Math.min(1, (value + 1) * 0.5));
-    case 'cutoff': {
-      const clamped = Math.max(120, Math.min(20000, value));
-      return Math.log(clamped / 120) / Math.log(20000 / 120);
-    }
-    case 'reverbSend':
-    case 'delaySend':
-      return Math.max(0, Math.min(1, value));
+  const meta = getAutomationParamMeta(param);
+  const clamped = Math.max(meta.min, Math.min(meta.max, value));
+  if (meta.log && meta.min > 0) {
+    return Math.log(clamped / meta.min) / Math.log(meta.max / meta.min);
   }
+  return (clamped - meta.min) / (meta.max - meta.min || 1);
 }
 
 export function getTrackParamDefaultNorm(track: Track, param: AutomationParamId): number {
+  const eq = track.effects.eq;
+  const inst = track.instrument;
   switch (param) {
-    case 'volume':
-      return autoValueToNorm('volume', track.volume);
-    case 'pan':
-      return autoValueToNorm('pan', track.pan);
-    case 'cutoff':
-      return 1.0;
-    case 'reverbSend':
-      return track.sends?.reverb?.enabled ? track.sends.reverb.amount : 0;
-    case 'delaySend':
-      return track.sends?.delay?.enabled ? track.sends.delay.amount : 0;
+    case 'volume': return autoValueToNorm(param, track.volume);
+    case 'pan': return autoValueToNorm(param, track.pan);
+    case 'cutoff': return 1.0;
+    case 'reverbSend': return track.sends?.reverb?.enabled ? track.sends.reverb.amount : 0;
+    case 'delaySend': return track.sends?.delay?.enabled ? track.sends.delay.amount : 0;
+    case 'inst.cutoff': return autoValueToNorm(param, inst.cutoff);
+    case 'inst.resonance': return autoValueToNorm(param, inst.resonance);
+    case 'inst.drive': return autoValueToNorm(param, inst.drive);
+    case 'inst.attack': return autoValueToNorm(param, inst.attack);
+    case 'inst.decay': return autoValueToNorm(param, inst.decay);
+    case 'inst.sustain': return autoValueToNorm(param, inst.sustain);
+    case 'inst.release': return autoValueToNorm(param, inst.release);
+    case 'inst.tone': return autoValueToNorm(param, inst.tone);
+    case 'fx.eq.low': return autoValueToNorm(param, eq.low);
+    case 'fx.eq.mid': return autoValueToNorm(param, eq.mid);
+    case 'fx.eq.high': return autoValueToNorm(param, eq.high);
+    case 'fx.eq.lowFreq': return autoValueToNorm(param, eq.lowFreq ?? 120);
+    case 'fx.eq.midFreq': return autoValueToNorm(param, eq.midFreq ?? 1000);
+    case 'fx.eq.midQ': return autoValueToNorm(param, eq.midQ ?? 0.9);
+    case 'fx.eq.highFreq': return autoValueToNorm(param, eq.highFreq ?? 6000);
+    case 'fx.eq.outputGain': return autoValueToNorm(param, eq.outputGain ?? 0);
+    case 'fx.drive.amount': return autoValueToNorm(param, track.effects.drive.amount);
+    case 'fx.comp.threshold': return autoValueToNorm(param, track.effects.compressor.threshold);
+    case 'fx.comp.ratio': return autoValueToNorm(param, track.effects.compressor.ratio);
+    case 'fx.comp.makeup': return autoValueToNorm(param, track.effects.compressor.makeup);
+    case 'fx.delay.time': return autoValueToNorm(param, track.effects.delay.time);
+    case 'fx.delay.feedback': return autoValueToNorm(param, track.effects.delay.feedback);
+    case 'fx.delay.mix': return autoValueToNorm(param, track.effects.delay.mix);
+    case 'fx.reverb.mix': return autoValueToNorm(param, track.effects.reverb.mix);
+    case 'fx.reverb.preDelay': return autoValueToNorm(param, track.effects.reverb.preDelay ?? 18);
+    case 'fx.reverb.damping': return autoValueToNorm(param, track.effects.reverb.damping ?? 6800);
+    case 'fx.reverb.lowCut': return autoValueToNorm(param, track.effects.reverb.lowCut ?? 160);
   }
 }
 
@@ -218,10 +283,44 @@ export function formatAutoValue(param: AutomationParamId, norm: number): string 
       if (Math.abs(val) < 0.03) return 'Center';
       return val < 0 ? `L${Math.round(-val * 100)}` : `R${Math.round(val * 100)}`;
     case 'cutoff':
+    case 'inst.cutoff':
+    case 'fx.eq.lowFreq':
+    case 'fx.eq.midFreq':
+    case 'fx.eq.highFreq':
+    case 'fx.reverb.damping':
+    case 'fx.reverb.lowCut':
       return val >= 1000 ? `${(val / 1000).toFixed(2)} kHz` : `${Math.round(val)} Hz`;
     case 'reverbSend':
     case 'delaySend':
+    case 'inst.sustain':
+    case 'inst.tone':
+    case 'inst.drive':
+    case 'fx.drive.amount':
+    case 'fx.delay.feedback':
+    case 'fx.delay.mix':
+    case 'fx.reverb.mix':
       return `${Math.round(val * 100)}%`;
+    case 'inst.attack':
+    case 'inst.decay':
+    case 'inst.release':
+      return val < 0.1 ? `${Math.round(val * 1000)} ms` : `${val.toFixed(2)} s`;
+    case 'inst.resonance':
+    case 'fx.eq.midQ':
+      return val.toFixed(2);
+    case 'fx.eq.low':
+    case 'fx.eq.mid':
+    case 'fx.eq.high':
+    case 'fx.eq.outputGain':
+      return `${val > 0 ? '+' : ''}${val.toFixed(1)} dB`;
+    case 'fx.comp.threshold':
+      return `${val.toFixed(1)} dB`;
+    case 'fx.comp.makeup':
+      return `+${val.toFixed(1)} dB`;
+    case 'fx.comp.ratio':
+      return `${val.toFixed(1)}:1`;
+    case 'fx.delay.time':
+    case 'fx.reverb.preDelay':
+      return `${Math.round(param === 'fx.delay.time' ? val * 1000 : val)} ms`;
   }
 }
 

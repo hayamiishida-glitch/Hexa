@@ -138,6 +138,16 @@
     font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="color"]),
+  textarea,
+  [contenteditable="true"],
+  .allow-text-select {
+    user-select: text;
+    -webkit-user-select: text;
   }
 
   .font-mono {

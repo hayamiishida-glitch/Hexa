@@ -354,7 +354,7 @@ export const DEFAULT_PREFERENCES: WorkspacePreferences = {
   showTrackHeaders: true,
   showBottomDock: true,
   showBrowser: false,
-  bottomDockHeight: 270,
+  bottomDockHeight: 348,
   zoomX: 52,
   snapBeats: 0.5,
   metronomeEnabled: false,
