@@ -6,6 +6,7 @@ const { createUpdater } = require('./updater.cjs');
 const { createStorageManager } = require('./storage.cjs');
 const { createPluginManager } = require('./plugins.cjs');
 const { createVstBridgeManager } = require('./vstBridge.cjs');
+const { createPackManager } = require('./packManager.cjs');
 
 app.setName('Hexa');
 // Allow Web Audio playback and previews without gesture blocks in the desktop app.
@@ -16,6 +17,7 @@ let updater = null;
 let storageManager = null;
 let pluginManager = null;
 let vstBridgeManager = null;
+let packManager = null;
 let allowForceClose = false;
 const isMac = process.platform === 'darwin';
 
@@ -315,6 +317,14 @@ if (hasSingleInstanceLock) {
     ipcMain.handle('hexa-storage:read-audio-file', (_event, filePath) => storageManager.readAudioFile(filePath));
     ipcMain.handle('hexa-storage:pick-audio-files', () => storageManager.pickAudioFiles());
     ipcMain.handle('hexa-storage:relocate-sample', (_event, name) => storageManager.relocateSample(name));
+
+    packManager = createPackManager({ storageManager, getMainWindow: () => mainWindow });
+    ipcMain.handle('hexa-packs:get-dir', () => packManager.getPacksDir());
+    ipcMain.handle('hexa-packs:list', () => packManager.listInstalledPacks());
+    ipcMain.handle('hexa-packs:open-folder', () => packManager.openPacksFolder());
+    ipcMain.handle('hexa-packs:download', (_event, url, packName) => packManager.downloadPackFromUrl(url, packName));
+    ipcMain.handle('hexa-packs:cancel', () => packManager.cancelDownload());
+    ipcMain.handle('hexa-packs:import-local', () => packManager.importLocalPackZip());
 
     pluginManager = createPluginManager();
     ipcMain.handle('hexa-plugins:get-state', () => pluginManager.getState());

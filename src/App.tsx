@@ -50,6 +50,7 @@ import {
   INSTRUMENT_PRESETS,
 } from './data/presets';
 import { AddTrackModal } from './components/AddTrackModal';
+import { DrumPackModal } from './components/DrumPackModal';
 import {
   computeWaveformPeaks,
   PIANO_KEY_BINDINGS,
@@ -98,7 +99,7 @@ import { SplashScreen } from './components/SplashScreen';
 import { StartupPage } from './components/StartupPage';
 import { ShortcutsModal } from './components/ShortcutsModal';
 
-const APP_VERSION_FALLBACK = '0.2.0-alpha.1';
+const APP_VERSION_FALLBACK = '1.0.0-beta.1';
 const MIN_BOTTOM_DOCK_HEIGHT = 348;
 const MAX_BOTTOM_DOCK_HEIGHT = 600;
 const USER_SAMPLES_STORAGE_KEY = 'hexa_user_samples_v1';
@@ -216,6 +217,7 @@ export default function App() {
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [showUpdateConfirm, setShowUpdateConfirm] = useState(false);
   const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
+  const [showDrumPacks, setShowDrumPacks] = useState(false);
   const [showSplash, setShowSplash] = useState(true);
   const [showStartupPage, setShowStartupPage] = useState(false);
   const [hasOpenedWorkspace, setHasOpenedWorkspace] = useState(false);
@@ -539,6 +541,20 @@ export default function App() {
     }, 350);
     return () => window.clearTimeout(id);
   }, [project, masterMuted]);
+
+  // Configurable periodic auto-save interval (Off, 1, 5, 10, 15, 30 min)
+  useEffect(() => {
+    const intervalMin = prefs.autoSaveIntervalMinutes ?? 5;
+    if (!hasOpenedWorkspace || showSplash || !Number.isFinite(intervalMin) || intervalMin <= 0) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const snap = projectRef.current;
+      saveProjectToStorage(snap);
+      void saveProjectToLibrary(snap);
+    }, intervalMin * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [prefs.autoSaveIntervalMinutes, hasOpenedWorkspace, showSplash]);
 
   // Sync metronome flag
   useEffect(() => {
@@ -3420,6 +3436,7 @@ export default function App() {
               onPreviewSample={(sample) => {
                 void handlePreviewSample(sample);
               }}
+              onOpenDrumPacks={() => setShowDrumPacks(true)}
               onNotify={showToast}
               onAddTrackWithPreset={(type, kind, presetIdx) =>
                 handleAddTrack(type, kind, presetIdx)
@@ -3458,16 +3475,17 @@ export default function App() {
 
         {/* Dedicated Edge Arrow Rail to Collapse / Expand Side Bar (never overlaps track content) */}
         <div
-          className="relative w-4 z-30 shrink-0 flex items-center justify-center border-r"
+          className="group relative w-4 z-30 shrink-0 flex items-center justify-center border-r"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
           }}
         >
+          {/* Expanded invisible proximity hover zone around Side Bar arrow */}
           <button
             type="button"
             onClick={() => setPrefs((p) => ({ ...p, showBrowser: !p.showBrowser }))}
-            className="flex items-center justify-center w-full h-12 rounded-r-md border border-l-0 shadow-sm cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+            className="flex items-center justify-center w-full h-12 rounded-r-md border border-l-0 shadow-sm cursor-pointer opacity-15 group-hover:opacity-100 focus-within:opacity-100 focus-visible:opacity-100 hover:bg-[var(--bg-hover)] transition-opacity duration-200"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               borderColor: 'var(--border-strong)',
@@ -3633,22 +3651,24 @@ export default function App() {
             automationRevealRequest={automationRevealRequest}
           />
 
-          {/* Sleek Edge Arrow Handle to Collapse / Expand Studio Dock */}
+          {/* Sleek Edge Arrow Handle to Collapse / Expand Studio Dock (proximity fade) */}
           <div className="relative h-0 z-40 shrink-0 flex justify-center pointer-events-none">
-            <button
-              type="button"
-              onClick={() => setPrefs((p) => ({ ...p, showBottomDock: !p.showBottomDock }))}
-              className="pointer-events-auto -translate-y-full flex items-center justify-center w-14 h-4 rounded-t-md border border-b-0 shadow-md cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
-              style={{
-                backgroundColor: 'var(--bg-elevated)',
-                borderColor: 'var(--border-strong)',
-                color: prefs.showBottomDock ? 'var(--text-secondary)' : 'var(--accent)',
-              }}
-              title={prefs.showBottomDock ? 'Collapse Studio Dock' : 'Expand Studio Dock (Tab for Mixer)'}
-              aria-label={prefs.showBottomDock ? 'Collapse Studio Dock' : 'Expand Studio Dock'}
-            >
-              {prefs.showBottomDock ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
-            </button>
+            <div className="group pointer-events-auto -translate-y-full flex items-end justify-center w-36 h-10 pb-0">
+              <button
+                type="button"
+                onClick={() => setPrefs((p) => ({ ...p, showBottomDock: !p.showBottomDock }))}
+                className="flex items-center justify-center w-14 h-4 rounded-t-md border border-b-0 shadow-md cursor-pointer opacity-15 group-hover:opacity-100 focus-within:opacity-100 focus-visible:opacity-100 hover:bg-[var(--bg-hover)] transition-opacity duration-200"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-strong)',
+                  color: prefs.showBottomDock ? 'var(--text-secondary)' : 'var(--accent)',
+                }}
+                title={prefs.showBottomDock ? 'Collapse Studio Dock' : 'Expand Studio Dock (Tab for Mixer)'}
+                aria-label={prefs.showBottomDock ? 'Collapse Studio Dock' : 'Expand Studio Dock'}
+              >
+                {prefs.showBottomDock ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+              </button>
+            </div>
           </div>
 
           {/* Animated Bottom Studio Area: Resizable Dock + Compact Stereo Master Output Bar */}
@@ -4492,6 +4512,23 @@ export default function App() {
         onClose={() => setShowAddTrackModal(false)}
         onCreateTrack={(type, kind) => handleAddTrack(type, kind)}
         onCreateGroupTrack={handleAddGroupTrack}
+      />
+      <DrumPackModal
+        isOpen={showDrumPacks}
+        onClose={() => setShowDrumPacks(false)}
+        onNotify={showToast}
+        onSamplesAdded={(items) => {
+          setSamples((prev) => {
+            const existingPaths = new Set(
+              prev.map((s) => s.filePath).filter((p): p is string => Boolean(p))
+            );
+            const fresh = items.filter((item) => !item.filePath || !existingPaths.has(item.filePath));
+            if (fresh.length === 0) return prev;
+            const next = [...fresh, ...prev];
+            void persistUserSamples(next);
+            return next;
+          });
+        }}
       />
     </div>
   );

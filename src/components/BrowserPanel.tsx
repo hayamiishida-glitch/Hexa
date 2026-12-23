@@ -16,6 +16,7 @@ import {
   Upload,
   Trash2,
   Settings2,
+  Package,
 } from 'lucide-react';
 import { EffectSlotId, HexaSampleItem, InstrumentKind, SampleCategory, TrackType } from '../types/daw';
 import { INSTRUMENT_LABELS, INSTRUMENT_PRESETS } from '../data/presets';
@@ -87,6 +88,7 @@ interface BrowserPanelProps {
   onRemoveUserSample?: (sampleId: string) => void;
   onInsertSampleToTimeline?: (sample: HexaSampleItem) => void;
   onPreviewSample?: (sample: HexaSampleItem) => void;
+  onOpenDrumPacks?: () => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -105,6 +107,7 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
   onRemoveUserSample,
   onInsertSampleToTimeline,
   onPreviewSample,
+  onOpenDrumPacks,
   onNotify,
 }) => {
   const [topTab, setTopTab] = useState<SidebarTopTab>(() => {
@@ -521,6 +524,22 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
                     <Upload size={11} />
                     <span>Add Audio</span>
                   </button>
+                  {onOpenDrumPacks && (
+                    <button
+                      type="button"
+                      onClick={onOpenDrumPacks}
+                      className="flex items-center gap-1 px-2 py-1 rounded border text-[10.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                      title="Download or import drum sample packs (.zip)"
+                    >
+                      <Package size={11} style={{ color: 'var(--accent)' }} />
+                      <span>Drum Packs</span>
+                    </button>
+                  )}
                   <input
                     ref={fileInputRef}
                     type="file"

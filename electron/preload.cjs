@@ -90,3 +90,16 @@ contextBridge.exposeInMainWorld('hexaUpdater', {
   },
 });
 
+contextBridge.exposeInMainWorld('hexaPacks', {
+  getPacksDir: () => ipcRenderer.invoke('hexa-packs:get-dir'),
+  listInstalledPacks: () => ipcRenderer.invoke('hexa-packs:list'),
+  openPacksFolder: () => ipcRenderer.invoke('hexa-packs:open-folder'),
+  downloadFromUrl: (url, packName) => ipcRenderer.invoke('hexa-packs:download', url, packName),
+  cancelDownload: () => ipcRenderer.invoke('hexa-packs:cancel'),
+  importLocalZip: () => ipcRenderer.invoke('hexa-packs:import-local'),
+  onProgress: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('hexa-packs:progress', listener);
+    return () => ipcRenderer.removeListener('hexa-packs:progress', listener);
+  },
+});

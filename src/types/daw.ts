@@ -353,6 +353,7 @@ export interface WorkspacePreferences {
   audioInputBus: string;
   audioOutputBus: string;
   followPlayhead: boolean;
+  autoSaveIntervalMinutes: number; // 0 = off, otherwise interval in minutes (1, 5, 10, 15, 30)
 }
 
 export interface DrumLane {

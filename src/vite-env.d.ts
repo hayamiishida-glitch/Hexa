@@ -287,6 +287,48 @@ interface HexaVstBridge {
   setAudioDevice?: (opts: { deviceType?: string; inputDevice?: string; outputDevice?: string; sampleRate?: number; bufferSize?: number }) => Promise<{ ok: boolean; error?: string }>;
 }
 
+interface HexaInstalledPack {
+  id: string;
+  name: string;
+  folderPath: string;
+  audioCount: number;
+  totalBytes: number;
+}
+
+interface HexaPackProgress {
+  stage: 'downloading' | 'extracting' | 'indexing' | 'done' | 'error' | 'canceled';
+  packName: string;
+  bytesDownloaded: number;
+  totalBytes: number;
+  percent: number;
+  extractedCount?: number;
+  message: string;
+}
+
+interface HexaPackResult {
+  ok: boolean;
+  canceled?: boolean;
+  error?: string;
+  packName?: string;
+  folderPath?: string;
+  samples?: Array<{
+    filePath: string;
+    name: string;
+    relativePath: string;
+    sizeBytes: number;
+  }>;
+}
+
+interface HexaPacksBridge {
+  getPacksDir: () => Promise<string>;
+  listInstalledPacks: () => Promise<HexaInstalledPack[]>;
+  openPacksFolder: () => Promise<{ ok: boolean; error?: string; path?: string }>;
+  downloadFromUrl: (url: string, packName?: string) => Promise<HexaPackResult>;
+  cancelDownload: () => Promise<{ ok: boolean }>;
+  importLocalZip: () => Promise<HexaPackResult>;
+  onProgress: (callback: (payload: HexaPackProgress) => void) => () => void;
+}
+
 interface Window {
   hexaWindow?: HexaWindowBridge;
   hexaUpdater?: HexaUpdaterBridge;
@@ -294,4 +336,5 @@ interface Window {
   hexaPlugins?: HexaPluginsBridge;
   hexaVst?: HexaVstBridge;
   hexaSystem?: HexaSystemBridge;
+  hexaPacks?: HexaPacksBridge;
 }

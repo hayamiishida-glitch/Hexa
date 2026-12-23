@@ -367,4 +367,5 @@ export const DEFAULT_PREFERENCES: WorkspacePreferences = {
   audioInputBus: 'in-1',
   audioOutputBus: 'out-1-2',
   followPlayhead: true,
+  autoSaveIntervalMinutes: 5,
 };

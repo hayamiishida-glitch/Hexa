@@ -447,6 +447,43 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                   })}
                 </div>
               </div>
+
+              {/* Auto-Save Interval */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    Auto-Save Interval
+                  </div>
+                  <span className="text-[10.5px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                    {(prefs.autoSaveIntervalMinutes ?? 5) === 0
+                      ? 'Disabled'
+                      : `Every ${prefs.autoSaveIntervalMinutes ?? 5} min`}
+                  </span>
+                </div>
+                <select
+                  aria-label="Auto-Save Interval"
+                  value={prefs.autoSaveIntervalMinutes ?? 5}
+                  onChange={(e) =>
+                    onChange({ autoSaveIntervalMinutes: Number(e.target.value) })
+                  }
+                  className="w-full h-9 px-2.5 rounded-md border text-[12px] outline-none cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <option value={0}>Off</option>
+                  <option value={1}>Every 1 min</option>
+                  <option value={5}>Every 5 min (Recommended)</option>
+                  <option value={10}>Every 10 min</option>
+                  <option value={15}>Every 15 min</option>
+                  <option value={30}>Every 30 min</option>
+                </select>
+                <p className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                  Automatically saves your active project to your Hexa library without interrupting playback.
+                </p>
+              </div>
             </>
           )}
 

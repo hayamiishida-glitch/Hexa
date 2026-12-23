@@ -114,7 +114,10 @@ async function resolveVersion() {
       }
     }
 
-    const nextNumber = Math.max(highestExisting + 1, base.channelNumber + 1, runNumber);
+    const nextNumber =
+      highestExisting === 0
+        ? Math.max(1, base.channelNumber)
+        : Math.max(highestExisting + 1, base.channelNumber);
     version = `${base.major}.${base.minor}.${base.patch}-${base.channel}.${nextNumber}`;
     tag = `v${version}`;
   }
