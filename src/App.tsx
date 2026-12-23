@@ -1172,10 +1172,20 @@ export default function App() {
     const unsubMessages = midiManager.subscribeMessages((msg) => {
       if (!mounted) return;
       setLastMidiEvent(msg);
+      const targetId =
+        isRecordingRef.current && midiRecordClipRef.current
+          ? midiRecordClipRef.current.trackId
+          : selectedTrackIdRef.current;
+      const track = projectRef.current.tracks.find((t) => t.id === targetId);
+
       if (msg.type === 'noteon') {
         triggerNoteOn(msg.note, msg.velocity);
       } else if (msg.type === 'noteoff') {
         triggerNoteOff(msg.note);
+      } else if (msg.type === 'cc') {
+        if (track) {
+          audioEngine.handleCc(track.id, msg.ccNumber ?? 0, msg.ccValue ?? 0);
+        }
       }
     });
 

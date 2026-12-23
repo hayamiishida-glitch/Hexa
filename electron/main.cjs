@@ -11,6 +11,9 @@ const { createPackManager } = require('./packManager.cjs');
 app.setName('Hexa');
 // Allow Web Audio playback and previews without gesture blocks in the desktop app.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+app.commandLine.appendSwitch('enable-web-midi');
+app.commandLine.appendSwitch('use-winrt-midi-api');
+app.commandLine.appendSwitch('enable-exclusive-audio');
 
 let mainWindow = null;
 let updater = null;
@@ -256,7 +259,14 @@ if (hasSingleInstanceLock) {
     }
 
     session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-      if (permission === 'media' || permission === 'audioCapture' || permission === 'clipboard-sanitized-write') {
+      if (
+        permission === 'media' ||
+        permission === 'audioCapture' ||
+        permission === 'clipboard-sanitized-write' ||
+        permission === 'clipboard-read' ||
+        permission === 'midi' ||
+        permission === 'midiSysex'
+      ) {
         callback(true);
       } else {
         callback(false);
@@ -264,7 +274,13 @@ if (hasSingleInstanceLock) {
     });
 
     session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
-      return permission === 'media' || permission === 'audioCapture';
+      return (
+        permission === 'media' ||
+        permission === 'audioCapture' ||
+        permission === 'midi' ||
+        permission === 'midiSysex' ||
+        permission === 'clipboard-sanitized-write'
+      );
     });
 
     ipcMain.handle('hexa-window:minimize', () => {
@@ -356,6 +372,7 @@ if (hasSingleInstanceLock) {
     );
     ipcMain.handle('hexa-vst:scan-native', (_e, folders) => vstBridgeManager.scanNativePlugins(folders));
     ipcMain.handle('hexa-vst:list-audio-devices', () => vstBridgeManager.listAudioDevices());
+    ipcMain.handle('hexa-vst:list-midi-devices', () => vstBridgeManager.listMidiDevices());
     ipcMain.handle('hexa-vst:set-audio-device', (_e, opts) => vstBridgeManager.setAudioDevice(opts));
 
     updater = createUpdater({

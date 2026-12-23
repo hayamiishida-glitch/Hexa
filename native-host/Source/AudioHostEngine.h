@@ -117,6 +117,7 @@ public:
     nlohmann::json getState(int instanceId);
     nlohmann::json setState(int instanceId, const std::string& stateBase64);
     nlohmann::json listAudioDevices();
+    nlohmann::json listMidiDevices();
     nlohmann::json setAudioDevice(const nlohmann::json& opts);
 
     bool runSelfTest(std::string& summaryOut);

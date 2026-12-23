@@ -1157,12 +1157,13 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
   };
 
   const createNoteAt = (rawAbsBeat: number, rawPitch: number, startDragStretch = false) => {
+    const defaultDur = Math.max(gridSnap || 0.25, lastNoteDurRef.current);
+    const rawStart = rawAbsBeat - defaultDur / 2;
     const absStart = Math.max(
       0,
-      Math.min(totalTimelineBeats - 0.125, gridSnap > 0 ? snapValue(rawAbsBeat, gridSnap) : rawAbsBeat)
+      Math.min(totalTimelineBeats - defaultDur, gridSnap > 0 ? snapValue(rawStart, gridSnap) : rawStart)
     );
     const finalPitch = resolveGridPitch(rawPitch, absStart);
-    const defaultDur = Math.max(gridSnap || 0.25, lastNoteDurRef.current);
 
     let nextClipStart = clip.startBeat;
     let nextDuration = clip.durationBeats;
@@ -2714,9 +2715,11 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
                 const { absBeat, pitch } = getGridCoords(e.clientX, e.clientY);
                 setHoveredPitch(pitch);
                 if (!dragStateRef.current && tool === 'draw' && !e.altKey && !e.shiftKey) {
+                  const defaultDur = Math.max(gridSnap || 0.25, lastNoteDurRef.current);
+                  const rawStart = absBeat - defaultDur / 2;
                   const snappedBeat = Math.max(
                     0,
-                    Math.min(totalTimelineBeats - 0.125, gridSnap > 0 ? snapValue(absBeat, gridSnap) : absBeat)
+                    Math.min(totalTimelineBeats - defaultDur, gridSnap > 0 ? snapValue(rawStart, gridSnap) : rawStart)
                   );
                   const snappedPitch = resolveGridPitch(pitch, snappedBeat);
                   setGhostCursor({ absBeat: snappedBeat, pitch: snappedPitch });

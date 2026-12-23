@@ -1026,6 +1026,18 @@ function createVstBridgeManager() {
       }
     },
 
+    async listMidiDevices() {
+      refreshClients();
+      if (!juceClient) {
+        return { ok: false, inputs: [], outputs: [] };
+      }
+      try {
+        return await juceClient.send('list_midi_devices', {}, 5000);
+      } catch (err) {
+        return { ok: false, inputs: [], outputs: [], error: err?.message || String(err) };
+      }
+    },
+
     async prestart() {
       refreshClients();
       const [juceRunning, binaryRunning] = await Promise.all([

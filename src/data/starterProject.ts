@@ -284,7 +284,6 @@ export function createStarterProject(): ProjectData {
 }
 
 export function createBlankProject(): ProjectData {
-  const drumId = uid('trk');
   return {
     id: uid('proj'),
     name: 'Untitled Session',
@@ -300,50 +299,7 @@ export function createBlankProject(): ProjectData {
     master: createDefaultMasterEffects(),
     sends: createDefaultSendBuses(),
     updatedAt: Date.now(),
-    tracks: [
-      {
-        id: drumId,
-        name: 'Drums',
-        type: 'drum',
-        color: '#e09f3e',
-        volume: 0.85,
-        pan: 0,
-        muted: false,
-        solo: false,
-        armed: false,
-        monitor: false,
-        instrument: getDefaultInstrument('drum-kit'),
-        effects: createDefaultEffects(),
-        sends: createDefaultTrackSends(),
-        clips: [
-          {
-            id: uid('clip'),
-            trackId: drumId,
-            name: 'Pattern 1',
-            type: 'drum',
-            startBeat: 0,
-            durationBeats: 4,
-            notes: [],
-          },
-        ],
-      },
-      {
-        id: uid('trk'),
-        name: 'Audio 1',
-        type: 'audio',
-        color: '#e06a5a',
-        volume: 0.85,
-        pan: 0,
-        muted: false,
-        solo: false,
-        armed: false,
-        monitor: false,
-        instrument: getDefaultInstrument('poly-synth'),
-        effects: createDefaultEffects(),
-        sends: createDefaultTrackSends(),
-        clips: [],
-      },
-    ],
+    tracks: [],
   };
 }
 

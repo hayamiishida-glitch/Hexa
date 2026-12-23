@@ -129,10 +129,35 @@ export class HexaMidiManager {
   private devices: DetectedMidiDevice[] = [];
   private initPromise: Promise<DetectedMidiDevice[]> | null = null;
   private errorMessage: string | null = null;
+  private nativeHardwareDevices: DetectedMidiDevice[] = [];
 
   public async init(): Promise<DetectedMidiDevice[]> {
+    // Check if C++ native host is running in desktop Electron
+    if (typeof window !== 'undefined' && window.hexaVst?.listMidiDevices) {
+      try {
+        const res = await window.hexaVst.listMidiDevices();
+        if (res && res.ok && Array.isArray(res.inputs)) {
+          this.nativeHardwareDevices = res.inputs.map((d) => ({
+            id: d.id,
+            name: d.name || 'PC Hardware MIDI',
+            manufacturer: 'Hardware Direct',
+            state: 'connected' as const,
+            direction: 'input' as const,
+            matchedProfile: matchMidiProfile(d.name, 'Hardware Direct'),
+          }));
+        }
+      } catch {
+        // Fallback to Web MIDI
+      }
+    }
+
     if (!isWebMidiSupported()) {
-      this.errorMessage = 'Web MIDI API unavailable in this runtime.';
+      if (this.nativeHardwareDevices.length > 0) {
+        this.devices = [...this.nativeHardwareDevices];
+        this.devicesListeners.forEach((cb) => cb(this.devices));
+        return this.devices;
+      }
+      this.errorMessage = 'MIDI API unavailable in this runtime.';
       return [];
     }
     if (this.access) {
@@ -141,17 +166,21 @@ export class HexaMidiManager {
     }
     if (this.initPromise) return this.initPromise;
 
-    const requestWithRetry = async (retries = 3, delayMs = 600): Promise<MIDIAccess> => {
+    const requestWithRetry = async (retries = 3, delayMs = 500): Promise<MIDIAccess> => {
       try {
         return await navigator.requestMIDIAccess({ sysex: false });
       } catch (err) {
-        if (retries <= 0) throw err;
-        await new Promise((r) => setTimeout(r, delayMs));
-        return requestWithRetry(retries - 1, delayMs * 1.5);
+        try {
+          return await navigator.requestMIDIAccess({ sysex: true });
+        } catch {
+          if (retries <= 0) throw err;
+          await new Promise((r) => setTimeout(r, delayMs));
+          return requestWithRetry(retries - 1, delayMs * 1.5);
+        }
       }
     };
 
-    this.initPromise = requestWithRetry(3, 500)
+    this.initPromise = requestWithRetry(3, 400)
       .then((access) => {
         this.access = access;
         this.errorMessage = null;
@@ -166,7 +195,11 @@ export class HexaMidiManager {
       .catch((err) => {
         this.errorMessage = err instanceof Error ? err.message : 'MIDI permission denied.';
         this.initPromise = null;
-        return [];
+        if (this.nativeHardwareDevices.length > 0) {
+          this.devices = [...this.nativeHardwareDevices];
+          this.devicesListeners.forEach((cb) => cb(this.devices));
+        }
+        return this.devices;
       });
 
     return this.initPromise;
@@ -200,6 +233,9 @@ export class HexaMidiManager {
   private bindInputs(): void {
     if (!this.access) return;
     this.access.inputs.forEach((input) => {
+      if (typeof input.open === 'function' && input.connection !== 'open') {
+        input.open().catch(() => {});
+      }
       input.onmidimessage = (msg) => {
         const data = msg.data;
         if (!data || data.length < 2) return;
@@ -244,35 +280,41 @@ export class HexaMidiManager {
   }
 
   private refreshDevices(): void {
-    if (!this.access) {
-      this.devices = [];
-      return;
-    }
     const next: DetectedMidiDevice[] = [];
-    this.access.inputs.forEach((inp) => {
-      const name = inp.name || 'USB MIDI Input';
-      const manufacturer = inp.manufacturer || 'Generic';
-      next.push({
-        id: inp.id,
-        name,
-        manufacturer,
-        state: inp.state === 'connected' ? 'connected' : 'disconnected',
-        direction: 'input',
-        matchedProfile: matchMidiProfile(name, manufacturer),
+    if (this.access) {
+      this.access.inputs.forEach((inp) => {
+        const name = inp.name || 'USB MIDI Input';
+        const manufacturer = inp.manufacturer || 'Generic';
+        next.push({
+          id: inp.id,
+          name,
+          manufacturer,
+          state: inp.state === 'connected' ? 'connected' : 'disconnected',
+          direction: 'input',
+          matchedProfile: matchMidiProfile(name, manufacturer),
+        });
       });
-    });
-    this.access.outputs.forEach((out) => {
-      const name = out.name || 'USB MIDI Output';
-      const manufacturer = out.manufacturer || 'Generic';
-      next.push({
-        id: out.id,
-        name,
-        manufacturer,
-        state: out.state === 'connected' ? 'connected' : 'disconnected',
-        direction: 'output',
-        matchedProfile: matchMidiProfile(name, manufacturer),
+      this.access.outputs.forEach((out) => {
+        const name = out.name || 'USB MIDI Output';
+        const manufacturer = out.manufacturer || 'Generic';
+        next.push({
+          id: out.id,
+          name,
+          manufacturer,
+          state: out.state === 'connected' ? 'connected' : 'disconnected',
+          direction: 'output',
+          matchedProfile: matchMidiProfile(name, manufacturer),
+        });
       });
-    });
+    }
+
+    // Merge any native hardware devices not already in the list
+    for (const hDev of this.nativeHardwareDevices) {
+      if (!next.some((d) => d.name.toLowerCase() === hDev.name.toLowerCase())) {
+        next.push(hDev);
+      }
+    }
+
     this.devices = next;
     this.devicesListeners.forEach((cb) => cb(next));
   }

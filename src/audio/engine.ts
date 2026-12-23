@@ -190,6 +190,8 @@ class DawAudioEngine {
   private channels = new Map<string, TrackChannelNodes>();
   private audioBuffers = new Map<string, AudioBuffer>();
   private liveVoices = new Map<string, LiveVoice>();
+  private sustainPedalActive = false;
+  private sustainedKeys = new Set<string>();
   private activeAudioSources: AudioBufferSourceNode[] = [];
   private vstSessions = new Map<string, LoadedNativeVstSession>();
   private vstLoadingPromises = new Map<string, Promise<unknown>>();
@@ -1305,6 +1307,8 @@ class DawAudioEngine {
   }
 
   public releaseAllLiveVoices(): void {
+    this.sustainPedalActive = false;
+    this.sustainedKeys.clear();
     this.liveVoices.forEach((voice) => {
       try {
         voice.stop(0.02);
@@ -1728,6 +1732,7 @@ class DawAudioEngine {
       this.liveVoices.get(key)?.stop(0.02);
       this.liveVoices.delete(key);
     }
+    this.sustainedKeys.delete(key);
     const voice = startLiveInstrumentVoice(ctx, ch.input, track.instrument, pitch, velocity);
     this.liveVoices.set(key, voice);
   }
@@ -1743,10 +1748,48 @@ class DawAudioEngine {
     }
 
     const key = `${trackId}_${pitch}`;
+    if (this.sustainPedalActive) {
+      this.sustainedKeys.add(key);
+      return;
+    }
+
     const voice = this.liveVoices.get(key);
     if (voice) {
       voice.stop();
       this.liveVoices.delete(key);
+    }
+  }
+
+  public handleCc(trackId: string, ccNumber: number, value: number): void {
+    const track = this.project?.tracks.find((t) => t.id === trackId);
+    const vstSession = this.vstSessions.get(trackId);
+    if (track?.vstPlugin?.enabled && track.vstPlugin.isInstrument && vstSession?.instanceId && window.hexaVst) {
+      window.hexaVst.sendMidi(vstSession.instanceId, [
+        {
+          deltaFrames: 0,
+          status: 0xb0,
+          data1: Math.max(0, Math.min(127, Math.round(ccNumber))),
+          data2: Math.max(0, Math.min(127, Math.round(value * 127))),
+        },
+      ]).catch(() => {});
+    }
+
+    if (ccNumber === 64) {
+      const active = value >= 0.5;
+      if (this.sustainPedalActive && !active) {
+        this.sustainedKeys.forEach((key) => {
+          const [tId] = key.split('_');
+          if (!trackId || tId === trackId) {
+            const voice = this.liveVoices.get(key);
+            if (voice) {
+              voice.stop();
+              this.liveVoices.delete(key);
+            }
+          }
+        });
+        this.sustainedKeys.clear();
+      }
+      this.sustainPedalActive = active;
     }
   }
 

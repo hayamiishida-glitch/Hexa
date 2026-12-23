@@ -68,6 +68,7 @@ contextBridge.exposeInMainWorld('hexaVst', {
   setState: (instanceId, stateBase64) => ipcRenderer.invoke('hexa-vst:set-state', instanceId, stateBase64),
   scanNativePlugins: (folders) => ipcRenderer.invoke('hexa-vst:scan-native', folders),
   listAudioDevices: () => ipcRenderer.invoke('hexa-vst:list-audio-devices'),
+  listMidiDevices: () => ipcRenderer.invoke('hexa-vst:list-midi-devices'),
   setAudioDevice: (opts) => ipcRenderer.invoke('hexa-vst:set-audio-device', opts),
 });
 

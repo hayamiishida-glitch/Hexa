@@ -641,6 +641,14 @@ nlohmann::json AudioHostEngine::listAudioDevices() {
     }
 
     auto setup = deviceManager_.getAudioDeviceSetup();
+    nlohmann::json midiInputs = nlohmann::json::array();
+    for (const auto& dev : juce::MidiInput::getAvailableDevices()) {
+        midiInputs.push_back({
+            { "name", dev.name.toStdString() },
+            { "id", dev.identifier.toStdString() }
+        });
+    }
+
     return {
         { "ok", true },
         { "currentType", deviceManager_.getCurrentAudioDeviceType().toStdString() },
@@ -648,7 +656,32 @@ nlohmann::json AudioHostEngine::listAudioDevices() {
         { "currentOutput", setup.outputDeviceName.toStdString() },
         { "sampleRate", setup.sampleRate },
         { "bufferSize", setup.bufferSize },
-        { "deviceTypes", types }
+        { "deviceTypes", types },
+        { "midiInputs", midiInputs }
+    };
+}
+
+nlohmann::json AudioHostEngine::listMidiDevices() {
+    nlohmann::json inputs = nlohmann::json::array();
+    nlohmann::json outputs = nlohmann::json::array();
+    for (const auto& dev : juce::MidiInput::getAvailableDevices()) {
+        inputs.push_back({
+            { "name", dev.name.toStdString() },
+            { "id", dev.identifier.toStdString() },
+            { "direction", "input" }
+        });
+    }
+    for (const auto& dev : juce::MidiOutput::getAvailableDevices()) {
+        outputs.push_back({
+            { "name", dev.name.toStdString() },
+            { "id", dev.identifier.toStdString() },
+            { "direction", "output" }
+        });
+    }
+    return {
+        { "ok", true },
+        { "inputs", inputs },
+        { "outputs", outputs }
     };
 }
 

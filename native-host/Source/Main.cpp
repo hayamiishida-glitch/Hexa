@@ -297,6 +297,9 @@ private:
             if (cmd == "list_audio_devices") {
                 return engine_->listAudioDevices();
             }
+            if (cmd == "list_midi_devices") {
+                return engine_->listMidiDevices();
+            }
             if (cmd == "set_audio_device") {
                 return engine_->setAudioDevice(req);
             }
