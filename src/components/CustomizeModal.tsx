@@ -20,6 +20,7 @@ import {
   FolderPlus,
   Search,
   Radio,
+  Activity,
 } from 'lucide-react';
 import { AccentId, DensityId, ThemeId, WorkspacePreferences } from '../types/daw';
 import { DEFAULT_PREFERENCES } from '../data/starterProject';
@@ -135,6 +136,8 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   const [hwInfo, setHwInfo] = useState<AudioHardwareInfo | null>(null);
   const [hwLoading, setHwLoading] = useState(false);
   const [hwMessage, setHwMessage] = useState<string | null>(null);
+  const [streamSynced, setStreamSynced] = useState(true);
+  const [streamSyncing, setStreamSyncing] = useState(false);
   const [repoDraft, setRepoDraft] = useState(updateState?.githubRepo ?? '');
   const [repoFeedback, setRepoFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [storageCfg, setStorageCfg] = useState<HexaStorageConfig | null>(null);
@@ -195,6 +198,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
     try {
       const info = await audioEngine.listAudioDevices(requestPermission);
       setHwInfo(info);
+      setStreamSynced(info.synced);
       if (requestPermission && !info.hasLabels) {
         setHwMessage('Microphone permission was denied or unavailable. Browser shows generic names.');
       }
@@ -725,6 +729,237 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                   </select>
                 </label>
               </div>
+
+              {/* Streaming Settings */}
+              {(() => {
+                const sampleRate = prefs.audioSampleRate || hwInfo?.sampleRate || 48000;
+                const bufferSize = prefs.audioBufferSize || hwInfo?.bufferSize || 512;
+                const safeMode = prefs.audioSafeMode ?? true;
+                const clockSource = prefs.audioClockSource || 'usb-internal';
+                const inCh = prefs.audioInputChannels || Math.min(2, hwInfo?.maxInputChannels ?? 2) || 2;
+                const outCh = prefs.audioOutputChannels || Math.min(2, hwInfo?.maxOutputChannels ?? 2) || 2;
+                const latency = audioEngine.computeRoundTripLatency(sampleRate, bufferSize, safeMode);
+
+                const updateStreaming = async (patch: Partial<WorkspacePreferences>) => {
+                  onChange(patch);
+                  setStreamSyncing(true);
+                  setHwMessage(null);
+                  try {
+                    const res = await audioEngine.applyStreamingSettings({
+                      sampleRate: patch.audioSampleRate ?? sampleRate,
+                      bufferSize: patch.audioBufferSize ?? bufferSize,
+                      safeMode: patch.audioSafeMode ?? safeMode,
+                      clockSource: patch.audioClockSource ?? clockSource,
+                      inputChannels: patch.audioInputChannels ?? inCh,
+                      outputChannels: patch.audioOutputChannels ?? outCh,
+                    });
+                    setStreamSynced(res.synced);
+                    if (res.message) setHwMessage(res.message);
+                    const fresh = await audioEngine.listAudioDevices(false);
+                    setHwInfo(fresh);
+                  } finally {
+                    setStreamSyncing(false);
+                  }
+                };
+
+                return (
+                  <>
+                    <div
+                      className="p-3 rounded-lg border space-y-3"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          <Activity size={13} style={{ color: 'var(--accent)' }} />
+                          <span>Streaming Settings</span>
+                        </div>
+                        {hwInfo?.driverName && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border" style={{ color: 'var(--text-muted)', borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sunken)' }}>
+                            {hwInfo.driverName}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-[1.25fr_0.95fr] gap-x-4 gap-y-2.5 items-center">
+                        {/* Left column: Sample Rate, Buffer Size, Clock Source */}
+                        <div className="space-y-2">
+                          <label className="flex items-center gap-2.5">
+                            <span className="w-24 shrink-0 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                              Sample Rate
+                            </span>
+                            <select
+                              aria-label="Sample Rate"
+                              value={sampleRate}
+                              onChange={(e) => void updateStreaming({ audioSampleRate: Number(e.target.value) })}
+                              className="flex-1 rounded-md border px-2.5 py-1.5 text-[12px] font-mono outline-none cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-sunken)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {[44100, 48000, 88200, 96000, 192000].map((sr) => (
+                                <option key={sr} value={sr}>
+                                  {sr}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          <label className="flex items-center gap-2.5">
+                            <span className="w-24 shrink-0 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                              Buffer Size
+                            </span>
+                            <select
+                              aria-label="Buffer Size"
+                              value={bufferSize}
+                              onChange={(e) => void updateStreaming({ audioBufferSize: Number(e.target.value) })}
+                              className="flex-1 rounded-md border px-2.5 py-1.5 text-[12px] font-mono outline-none cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-sunken)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {[64, 128, 256, 512, 1024, 2048].map((bs) => (
+                                <option key={bs} value={bs}>
+                                  {bs}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          <label className="flex items-center gap-2.5">
+                            <span className="w-24 shrink-0 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                              Clock Source
+                            </span>
+                            <select
+                              aria-label="Clock Source"
+                              value={clockSource}
+                              onChange={(e) => void updateStreaming({ audioClockSource: e.target.value })}
+                              className="flex-1 rounded-md border px-2.5 py-1.5 text-[12px] outline-none cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-sunken)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              <option value="usb-internal">USB Internal</option>
+                              <option value="internal">Internal</option>
+                              <option value="word-clock">Word Clock</option>
+                              <option value="spdif">S/PDIF</option>
+                            </select>
+                          </label>
+                        </div>
+
+                        {/* Right column: In channels, Out channels, SYNCED status button */}
+                        <div className="space-y-2">
+                          <label className="flex items-center gap-2.5">
+                            <span className="w-9 shrink-0 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                              In:
+                            </span>
+                            <select
+                              aria-label="Input Channels"
+                              value={inCh}
+                              onChange={(e) => void updateStreaming({ audioInputChannels: Number(e.target.value) })}
+                              className="flex-1 rounded-md border px-2.5 py-1.5 text-[12px] font-mono outline-none cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-sunken)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {[1, 2, 4, 8].map((ch) => (
+                                <option key={ch} value={ch}>
+                                  {ch} ch
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          <label className="flex items-center gap-2.5">
+                            <span className="w-9 shrink-0 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                              Out:
+                            </span>
+                            <select
+                              aria-label="Output Channels"
+                              value={outCh}
+                              onChange={(e) => void updateStreaming({ audioOutputChannels: Number(e.target.value) })}
+                              className="flex-1 rounded-md border px-2.5 py-1.5 text-[12px] font-mono outline-none cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-sunken)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {[1, 2, 4, 8].map((ch) => (
+                                <option key={ch} value={ch}>
+                                  {ch} ch
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          <div className="flex items-center gap-2.5 pt-0.5">
+                            <span className="w-9 shrink-0" />
+                            <button
+                              type="button"
+                              disabled={streamSyncing}
+                              onClick={() => void updateStreaming({})}
+                              className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md border text-[11.5px] font-semibold tracking-wider uppercase cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                borderColor: streamSynced ? 'rgba(52,179,126,0.45)' : 'var(--border-strong)',
+                                color: streamSynced ? '#34b37e' : 'var(--text-primary)',
+                              }}
+                            >
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: streamSynced ? '#34b37e' : '#e09f3e' }}
+                              />
+                              <span>{streamSyncing ? 'SYNCING…' : streamSynced ? 'SYNCED' : 'RE-SYNC'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Latency Information */}
+                    <div
+                      className="p-3 rounded-lg border space-y-2.5"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        Latency Information
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                        <span style={{ color: 'var(--text-secondary)' }}>Round-Trip Latency:</span>
+                        <span className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          {latency.ms.toFixed(1)}ms - ({latency.samples} samples)
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 pt-0.5">
+                        <label className="flex items-center gap-2 text-[12px] cursor-pointer" style={{ color: 'var(--text-primary)' }}>
+                          <input
+                            type="checkbox"
+                            checked={safeMode}
+                            onChange={(e) => void updateStreaming({ audioSafeMode: e.target.checked })}
+                            className="accent-[var(--accent)] w-3.5 h-3.5"
+                          />
+                          <span>Safe Mode</span>
+                        </label>
+                        <span className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                          {safeMode
+                            ? 'Extra buffer guard active to prevent audio static & dropouts.'
+                            : 'Minimum buffer latency active for direct live monitoring.'}
+                        </span>
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
             </div>
           )}
 

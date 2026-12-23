@@ -1,8 +1,10 @@
 import { ExternalVstParam, Track, TrackExternalVstConfig } from '../types/daw';
 import { beatsToSeconds } from '../utils/music';
+import { evaluateMidiClipAutomation, MIDI_CLIP_AUTOMATION_META } from '../utils/theory';
 
 const VST_WORKLET_PROCESSOR_NAME = 'hexa-vst-bridge-processor';
-const BLOCK_FRAMES = 512;
+export const VST_BRIDGE_BLOCK_FRAMES = 1024;
+const BLOCK_FRAMES = VST_BRIDGE_BLOCK_FRAMES;
 
 const VST_WORKLET_CODE = `
 class HexaVstBridgeProcessor extends AudioWorkletProcessor {
@@ -15,24 +17,54 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
     this.inBufR = new Float32Array(this.blockSize);
     this.inCount = 0;
 
-    this.outCap = 8192;
+    this.outCap = 16384;
+    this.prefillFrames = 1536;
+    this.maxQueueFrames = 8192;
+    this.trimTargetFrames = 3072;
     this.outRingL = new Float32Array(this.outCap);
     this.outRingR = new Float32Array(this.outCap);
     this.outRead = 0;
     this.outWrite = 0;
     this.outAvail = 0;
 
+    this.buffering = true;
+    this.lastL = 0;
+    this.lastR = 0;
+    this.fadeInRemain = 0;
+    this.fadeInTotal = 64;
+
     this.port.onmessage = (event) => {
       const msg = event.data;
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'config') {
-        this.active = Boolean(msg.active);
-        this.isInstrument = Boolean(msg.isInstrument);
-        if (!this.active) {
+        const nextActive = Boolean(msg.active);
+        const nextInstr = Boolean(msg.isInstrument);
+        if (nextActive && !this.active) {
           this.inCount = 0;
           this.outRead = 0;
           this.outWrite = 0;
           this.outAvail = 0;
+          this.buffering = true;
+          this.lastL = 0;
+          this.lastR = 0;
+          this.fadeInRemain = 0;
+        } else if (!nextActive) {
+          this.inCount = 0;
+          this.outRead = 0;
+          this.outWrite = 0;
+          this.outAvail = 0;
+          this.buffering = true;
+          this.lastL = 0;
+          this.lastR = 0;
+          this.fadeInRemain = 0;
+        }
+        this.active = nextActive;
+        this.isInstrument = nextInstr;
+        return;
+      }
+      if (msg.type === 'profile') {
+        if (typeof msg.prefillFrames === 'number' && Number.isFinite(msg.prefillFrames)) {
+          this.prefillFrames = Math.max(512, Math.min(4096, Math.round(msg.prefillFrames)));
         }
         return;
       }
@@ -40,14 +72,18 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
         const l = msg.left;
         const r = msg.right;
         const len = Math.min(l.length, r.length);
-        // Prevent excess queue drift (> 6 blocks = ~64ms at 48k)
-        while (this.outAvail + len > 3072 && this.outAvail > 0) {
-          this.outRead = (this.outRead + 1) % this.outCap;
-          this.outAvail--;
+        if (this.outAvail + len > this.maxQueueFrames) {
+          const drop = Math.max(0, (this.outAvail + len) - this.trimTargetFrames);
+          const actualDrop = Math.min(drop, this.outAvail);
+          this.outRead = (this.outRead + actualDrop) % this.outCap;
+          this.outAvail -= actualDrop;
+          this.fadeInRemain = this.fadeInTotal;
         }
         for (let i = 0; i < len; i++) {
-          this.outRingL[this.outWrite] = l[i];
-          this.outRingR[this.outWrite] = r[i];
+          const sl = l[i];
+          const sr = r[i];
+          this.outRingL[this.outWrite] = Number.isFinite(sl) ? Math.max(-4, Math.min(4, sl)) : 0;
+          this.outRingR[this.outWrite] = Number.isFinite(sr) ? Math.max(-4, Math.min(4, sr)) : 0;
           this.outWrite = (this.outWrite + 1) % this.outCap;
         }
         this.outAvail += len;
@@ -94,17 +130,41 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
         this.inCount = 0;
       }
 
-      if (this.outAvail > 0) {
-        outL[i] = this.outRingL[this.outRead];
-        if (output[1]) outR[i] = this.outRingR[this.outRead];
+      if (this.buffering) {
+        if (this.outAvail >= this.prefillFrames) {
+          this.buffering = false;
+          this.fadeInRemain = this.fadeInTotal;
+        }
+      }
+
+      if (!this.buffering && this.outAvail > 0) {
+        let sL = this.outRingL[this.outRead];
+        let sR = this.outRingR[this.outRead];
         this.outRead = (this.outRead + 1) % this.outCap;
         this.outAvail--;
-      } else if (this.isInstrument) {
-        outL[i] = 0;
-        if (output[1]) outR[i] = 0;
+
+        if (this.fadeInRemain > 0) {
+          const alpha = (this.fadeInTotal - this.fadeInRemain + 1) / this.fadeInTotal;
+          sL = this.lastL + (sL - this.lastL) * alpha;
+          sR = this.lastR + (sR - this.lastR) * alpha;
+          this.fadeInRemain--;
+        }
+
+        this.lastL = sL;
+        this.lastR = sR;
+        outL[i] = sL;
+        if (output[1]) outR[i] = sR;
       } else {
-        outL[i] = inL ? inL[i] : 0;
-        if (output[1]) outR[i] = inR ? inR[i] : 0;
+        if (!this.buffering) {
+          this.buffering = true;
+        }
+        // Smooth exponential decay instead of hard step cuts or raw dry bleed
+        this.lastL *= 0.985;
+        this.lastR *= 0.985;
+        if (Math.abs(this.lastL) < 1e-6) this.lastL = 0;
+        if (Math.abs(this.lastR) < 1e-6) this.lastR = 0;
+        outL[i] = this.lastL;
+        if (output[1]) outR[i] = this.lastR;
       }
     }
 
@@ -196,6 +256,7 @@ export interface VstPluginNodeHandle {
   output: GainNode;
   setActive: (active: boolean, isInstrument: boolean, instanceId: number | null) => void;
   setTransportContext: (samplePos: number, bpm: number, isPlaying: boolean) => void;
+  setStreamingProfile: (bufferSize: number, safeMode: boolean) => void;
   disconnect: () => void;
 }
 
@@ -210,6 +271,7 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
 
   let workletNode: AudioWorkletNode | null = null;
   let active = false;
+  let isInstrumentState = false;
   let currentInstanceId: number | null = null;
   let processingChain = Promise.resolve();
   let queuedCount = 0;
@@ -240,8 +302,8 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
         const left: Float32Array = msg.left;
         const right: Float32Array = msg.right;
 
-        // Avoid unbounded queue backlog if IPC falls behind under heavy load
-        if (queuedCount >= 2) {
+        // Allow up to 8 queued blocks (~170ms headroom) so transient IPC jitter never drops audio
+        if (queuedCount >= 8) {
           return;
         }
         queuedCount++;
@@ -261,8 +323,8 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
                 right,
               });
               if (res?.ok && res.left && res.right && workletNode && active && currentInstanceId === instId) {
-                const outL = new Float32Array(res.left);
-                const outR = new Float32Array(res.right);
+                const outL = res.left instanceof Float32Array ? new Float32Array(res.left) : Float32Array.from(res.left);
+                const outR = res.right instanceof Float32Array ? new Float32Array(res.right) : Float32Array.from(res.right);
                 workletNode.port.postMessage(
                   { type: 'processed', left: outL, right: outR },
                   [outL.buffer, outR.buffer]
@@ -287,7 +349,16 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
     input,
     output,
     setActive(nextActive, nextIsInstrument, instanceId) {
-      active = Boolean(nextActive && instanceId && workletNode && window.hexaVst);
+      const resolvedActive = Boolean(nextActive && instanceId && workletNode && window.hexaVst);
+      if (
+        resolvedActive === active &&
+        nextIsInstrument === isInstrumentState &&
+        instanceId === currentInstanceId
+      ) {
+        return;
+      }
+      active = resolvedActive;
+      isInstrumentState = nextIsInstrument;
       currentInstanceId = instanceId;
       const t = ctx.currentTime;
       if (active) {
@@ -306,9 +377,19 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
       }
     },
     setTransportContext(nextSamplePos, nextBpm, nextPlaying) {
-      samplePos = nextSamplePos;
+      if (nextSamplePos > 0 || !nextPlaying) {
+        samplePos = nextSamplePos;
+      }
       bpm = nextBpm;
       isPlaying = nextPlaying;
+    },
+    setStreamingProfile(bufferSize, safeMode) {
+      if (!workletNode) return;
+      const clamped = Math.max(64, Math.min(2048, Math.round(bufferSize || 512)));
+      const prefillFrames = safeMode
+        ? Math.max(1536, Math.min(4096, Math.round(clamped * 2.5)))
+        : Math.max(512, Math.min(2048, clamped * 2));
+      workletNode.port.postMessage({ type: 'profile', prefillFrames });
     },
     disconnect() {
       active = false;
@@ -374,6 +455,49 @@ export async function renderExternalVstOfflineBuffer(opts: {
       const pitch = Math.max(0, Math.min(127, Math.round(note.pitch)));
       midiQueue.push({ sampleIndex: startSample, status: 0x90, data1: pitch, data2: vel });
       midiQueue.push({ sampleIndex: endSample, status: 0x80, data1: pitch, data2: 0 });
+    }
+
+    // In-clip MIDI CC & Pitch Bend automation lanes
+    if (clip.automationLanes && clip.automationLanes.length > 0) {
+      const overlapStart = Math.max(clip.startBeat, rangeStartBeat);
+      const overlapEnd = Math.min(clipEnd, rangeEndBeat);
+      const stepBeat = 0.0625; // 1/64 beat resolution for smooth curves
+      for (const lane of clip.automationLanes) {
+        if (!lane.enabled || !lane.points || lane.points.length === 0) continue;
+        const meta = MIDI_CLIP_AUTOMATION_META[lane.target];
+        let lastValInt = -1;
+        for (let b = overlapStart; b <= overlapEnd + 0.0001; b += stepBeat) {
+          const clampedBeat = Math.min(overlapEnd, b);
+          const relBeat = clampedBeat - clip.startBeat;
+          const norm = evaluateMidiClipAutomation(lane, relBeat);
+          if (norm === null) continue;
+          const sec = beatsToSeconds(clampedBeat - rangeStartBeat, bpm);
+          const sampleIndex = Math.max(0, Math.min(totalSamples - 1, Math.floor(sec * sampleRate)));
+          if (lane.target === 'pitchBend') {
+            const val14 = Math.max(0, Math.min(16383, Math.round(norm * 16383)));
+            if (Math.abs(val14 - lastValInt) >= 24 || lastValInt < 0) {
+              lastValInt = val14;
+              midiQueue.push({
+                sampleIndex,
+                status: 0xe0,
+                data1: val14 & 0x7f,
+                data2: (val14 >> 7) & 0x7f,
+              });
+            }
+          } else if (meta.ccNumber !== null) {
+            const ccVal = Math.max(0, Math.min(127, Math.round(norm * 127)));
+            if (ccVal !== lastValInt) {
+              lastValInt = ccVal;
+              midiQueue.push({
+                sampleIndex,
+                status: 0xb0,
+                data1: meta.ccNumber,
+                data2: ccVal,
+              });
+            }
+          }
+        }
+      }
     }
   }
   midiQueue.sort((a, b) => a.sampleIndex - b.sampleIndex);

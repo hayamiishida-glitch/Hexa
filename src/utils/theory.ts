@@ -2,6 +2,8 @@ import {
   AutomationLane,
   AutomationParamId,
   KeyChangeMarker,
+  MidiClipAutomationLane,
+  MidiClipAutomationTarget,
   ProjectData,
   ScaleId,
   Track,
@@ -367,3 +369,111 @@ export function evaluateAutomationLane(lane: AutomationLane | undefined, beat: n
   }
   return Math.max(0, Math.min(1, last.value));
 }
+
+export interface MidiClipAutomationMeta {
+  target: MidiClipAutomationTarget;
+  label: string;
+  shortLabel: string;
+  ccNumber: number | null; // null for pitchBend
+  bipolar: boolean;
+  defaultValue: number; // normalized 0..1
+  color: string;
+}
+
+export const MIDI_CLIP_AUTOMATION_META: Record<MidiClipAutomationTarget, MidiClipAutomationMeta> = {
+  pitchBend: {
+    target: 'pitchBend',
+    label: 'Pitch Bend',
+    shortLabel: 'Pitch',
+    ccNumber: null,
+    bipolar: true,
+    defaultValue: 0.5,
+    color: '#38bdf8',
+  },
+  modWheel: {
+    target: 'modWheel',
+    label: 'Modulation (CC1)',
+    shortLabel: 'Mod CC1',
+    ccNumber: 1,
+    bipolar: false,
+    defaultValue: 0,
+    color: '#a78bfa',
+  },
+  expression: {
+    target: 'expression',
+    label: 'Expression (CC11)',
+    shortLabel: 'Expr CC11',
+    ccNumber: 11,
+    bipolar: false,
+    defaultValue: 1,
+    color: '#34d399',
+  },
+  filterCutoff: {
+    target: 'filterCutoff',
+    label: 'Filter Cutoff (CC74)',
+    shortLabel: 'Cutoff CC74',
+    ccNumber: 74,
+    bipolar: false,
+    defaultValue: 0.5,
+    color: '#f59e0b',
+  },
+  pan: {
+    target: 'pan',
+    label: 'Stereo Pan (CC10)',
+    shortLabel: 'Pan CC10',
+    ccNumber: 10,
+    bipolar: true,
+    defaultValue: 0.5,
+    color: '#fb7185',
+  },
+};
+
+export function evaluateMidiClipAutomation(
+  lane: MidiClipAutomationLane | undefined,
+  relBeat: number
+): number | null {
+  if (!lane || !lane.enabled || !lane.points || lane.points.length === 0) return null;
+  const pts = [...lane.points].sort((a, b) => a.beat - b.beat);
+  if (pts.length === 1) return Math.max(0, Math.min(1, pts[0].value));
+  if (relBeat <= pts[0].beat) return Math.max(0, Math.min(1, pts[0].value));
+  const last = pts[pts.length - 1];
+  if (relBeat >= last.beat) return Math.max(0, Math.min(1, last.value));
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (relBeat >= a.beat && relBeat <= b.beat) {
+      const span = b.beat - a.beat;
+      if (span <= 0.00001) return Math.max(0, Math.min(1, b.value));
+      const t = (relBeat - a.beat) / span;
+      return Math.max(0, Math.min(1, a.value + (b.value - a.value) * t));
+    }
+  }
+  return Math.max(0, Math.min(1, last.value));
+}
+
+export function formatMidiClipAutomationValue(
+  target: MidiClipAutomationTarget,
+  normValue: number,
+  rangeSemitones = 2
+): string {
+  const n = Math.max(0, Math.min(1, normValue));
+  switch (target) {
+    case 'pitchBend': {
+      const st = (n - 0.5) * 2 * rangeSemitones;
+      if (Math.abs(st) < 0.04) return '0.0 st';
+      return `${st > 0 ? '+' : ''}${st.toFixed(1)} st`;
+    }
+    case 'pan': {
+      const p = (n - 0.5) * 2;
+      if (Math.abs(p) < 0.03) return 'Center';
+      return p < 0 ? `L${Math.round(Math.abs(p) * 100)}` : `R${Math.round(p * 100)}`;
+    }
+    case 'modWheel':
+    case 'expression':
+    case 'filterCutoff': {
+      return `${Math.round(n * 127)}`;
+    }
+  }
+}
+

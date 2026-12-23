@@ -587,19 +587,31 @@ export default function App() {
     audioEngine.setMetronome(prefs.metronomeEnabled);
   }, [prefs.metronomeEnabled]);
 
-  // Sync audio hardware preferences
+  // Sync audio hardware & streaming preferences
   useEffect(() => {
     audioEngine.setAudioPreferences({
       inputDeviceId: prefs.audioInputDeviceId,
       outputDeviceId: prefs.audioOutputDeviceId,
       inputBus: prefs.audioInputBus,
       outputBus: prefs.audioOutputBus,
+      sampleRate: prefs.audioSampleRate,
+      bufferSize: prefs.audioBufferSize,
+      safeMode: prefs.audioSafeMode,
+      clockSource: prefs.audioClockSource,
+      inputChannels: prefs.audioInputChannels,
+      outputChannels: prefs.audioOutputChannels,
     });
   }, [
     prefs.audioInputDeviceId,
     prefs.audioOutputDeviceId,
     prefs.audioInputBus,
     prefs.audioOutputBus,
+    prefs.audioSampleRate,
+    prefs.audioBufferSize,
+    prefs.audioSafeMode,
+    prefs.audioClockSource,
+    prefs.audioInputChannels,
+    prefs.audioOutputChannels,
   ]);
 
   // Restore audio buffers from IndexedDB on initial mount
@@ -3066,10 +3078,15 @@ export default function App() {
       }
       if ((e.metaKey || e.ctrlKey) && key === 'a') {
         e.preventDefault();
-        if (editorFocusedRef.current && selectedTrackIdRef.current && selectedClipIdRef.current) {
+        if (
+          (editorFocusedRef.current || (prefs.showBottomDock && dockTab === 'editor')) &&
+          selectedTrackIdRef.current &&
+          selectedClipIdRef.current
+        ) {
           const tr = projectRef.current.tracks.find((t) => t.id === selectedTrackIdRef.current);
           const cl = tr?.clips.find((c) => c.id === selectedClipIdRef.current);
           if (cl?.notes && cl.notes.length > 0) {
+            editorFocusedRef.current = true;
             setSelectedNoteIds(cl.notes.map((n) => n.id));
             showToast(`Selected all ${cl.notes.length} MIDI notes`);
             return;
@@ -3233,6 +3250,7 @@ export default function App() {
     handleUpdateClip,
     mutateProject,
     octave,
+    prefs.showBottomDock,
     selectedClipId,
     selectedClipIds,
     showToast,

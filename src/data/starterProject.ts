@@ -366,6 +366,12 @@ export const DEFAULT_PREFERENCES: WorkspacePreferences = {
   audioOutputDeviceId: 'default',
   audioInputBus: 'in-1',
   audioOutputBus: 'out-1-2',
+  audioSampleRate: 48000,
+  audioBufferSize: 512,
+  audioClockSource: 'usb-internal',
+  audioSafeMode: true,
+  audioInputChannels: 2,
+  audioOutputChannels: 2,
   followPlayhead: true,
   autoSaveIntervalMinutes: 5,
 };

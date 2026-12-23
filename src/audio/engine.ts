@@ -1,4 +1,4 @@
-import { AutomationParamId, InstrumentParams, ProjectData, Track, TrackExternalVstConfig } from '../types/daw';
+import { AutomationParamId, InstrumentParams, ProjectData, TimelineClip, Track, TrackExternalVstConfig } from '../types/daw';
 import {
   applyExtraEqPool,
   applyTrackEffects,
@@ -13,6 +13,7 @@ import {
 } from './effects';
 import {
   LiveVoice,
+  MidiNoteExpressionModulation,
   scheduleInstrumentNote,
   scheduleMetronomeClick,
   startLiveInstrumentVoice,
@@ -24,11 +25,17 @@ import {
   LoadedNativeVstSession,
   queryVstBridgeStatus,
   renderExternalVstOfflineBuffer,
+  VST_BRIDGE_BLOCK_FRAMES,
   VstBridgeStatusSnapshot,
 } from './vstPluginNode';
 import { BUILTIN_SAMPLE_SPECS } from '../utils/builtinSamples';
 import { beatsToSeconds, computeWaveformPeaks, encodeWavFromAudioBuffer } from '../utils/music';
-import { evaluateAutomationLane, normToAutoValue } from '../utils/theory';
+import {
+  evaluateAutomationLane,
+  evaluateMidiClipAutomation,
+  MIDI_CLIP_AUTOMATION_META,
+  normToAutoValue,
+} from '../utils/theory';
 import { loadAudioBlob, saveAudioBlob } from '../utils/storage';
 
 export function getTrackPrimaryOutputTarget(track: Track): string {
@@ -103,6 +110,14 @@ export interface AudioHardwareInfo {
   activeOutputDeviceId: string;
   activeInputBus: string;
   activeOutputBus: string;
+  sampleRate: number;
+  bufferSize: number;
+  safeMode: boolean;
+  clockSource: string;
+  synced: boolean;
+  roundTripLatencyMs: number;
+  roundTripLatencySamples: number;
+  driverName?: string;
 }
 
 export interface LiveMeterFrame {
@@ -201,6 +216,13 @@ class DawAudioEngine {
   private selectedInputBus = 'in-1';
   private selectedOutputBus = 'out-1-2';
   private detectedInputChannels = 2;
+  private preferredSampleRate = 48000;
+  private preferredBufferSize = 512;
+  private safeMode = true;
+  private clockSource = 'usb-internal';
+  private preferredInputChannels = 2;
+  private preferredOutputChannels = 2;
+  private audioClockSynced = true;
   private micMonitorGain: GainNode | null = null;
   private micBuf = new Float32Array(new ArrayBuffer(1024 * 4));
   private mediaRecorder: MediaRecorder | null = null;
@@ -218,7 +240,20 @@ class DawAudioEngine {
   public ensureContext(): AudioContext {
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
+      const latencyHint: AudioContextLatencyCategory = this.safeMode ? 'playback' : 'interactive';
+      try {
+        this.ctx = new AudioCtx({
+          sampleRate: this.preferredSampleRate,
+          latencyHint,
+        });
+      } catch {
+        try {
+          this.ctx = new AudioCtx({ latencyHint });
+        } catch {
+          this.ctx = new AudioCtx();
+        }
+      }
+      this.audioClockSynced = true;
       Promise.all([ensureReverseWorklet(this.ctx), ensureVstBridgeWorklet(this.ctx)]).then(
         ([revOk, vstOk]) => {
           if ((revOk || vstOk) && this.project) {
@@ -578,7 +613,11 @@ class DawAudioEngine {
 
     const activeSession = this.vstSessions.get(track.id);
     if (activeSession) {
-      ch.vstInsert.setTransportContext(0, bpm, this.isPlaying);
+      const sr = this.ctx?.sampleRate ?? 48000;
+      const playSample = this.isPlaying
+        ? Math.floor(Math.max(0, this.playheadBeat) * (60 / Math.max(20, bpm)) * sr)
+        : 0;
+      ch.vstInsert.setTransportContext(playSample, bpm, this.isPlaying);
       ch.vstInsert.setActive(Boolean(vst.enabled && activeSession.instanceId), activeSession.isInstrument, activeSession.instanceId);
       return;
     }
@@ -610,7 +649,9 @@ class DawAudioEngine {
 
   private async loadNativeVstForTrack(trackId: string, vst: TrackExternalVstConfig): Promise<void> {
     if (!window.hexaVst) return;
-    const sr = this.ctx?.sampleRate ?? 48000;
+    const ctx = this.ensureContext();
+    await ensureVstBridgeWorklet(ctx);
+    const sr = ctx.sampleRate || 48000;
     const key = buildVstConfigKey(vst);
 
     try {
@@ -618,7 +659,7 @@ class DawAudioEngine {
         path: vst.filePath,
         format: vst.format,
         sampleRate: sr,
-        blockSize: 512,
+        blockSize: VST_BRIDGE_BLOCK_FRAMES,
       });
 
       if (!res?.ok || !res.instanceId) {
@@ -681,7 +722,8 @@ class DawAudioEngine {
     trackId: string,
     config: TrackExternalVstConfig
   ): Promise<TrackExternalVstConfig> {
-    this.ensureContext();
+    const ctx = this.ensureContext();
+    await ensureVstBridgeWorklet(ctx);
     const existing = this.vstSessions.get(trackId);
     if (existing && window.hexaVst && existing.instanceId) {
       await window.hexaVst.unloadPlugin(existing.instanceId).catch(() => {});
@@ -701,8 +743,8 @@ class DawAudioEngine {
     const res = await window.hexaVst.loadPlugin({
       path: config.filePath,
       format: config.format,
-      sampleRate: this.ctx?.sampleRate ?? 48000,
-      blockSize: 512,
+      sampleRate: ctx.sampleRate || 48000,
+      blockSize: VST_BRIDGE_BLOCK_FRAMES,
     });
 
     if (!res?.ok || !res.instanceId) {
@@ -1055,6 +1097,7 @@ class DawAudioEngine {
         this.sendDelayInput ?? undefined
       );
       this.channels.set(track.id, ch);
+      ch.vstInsert.setStreamingProfile(this.preferredBufferSize, this.safeMode);
       ch.fader.gain.value = track.muted ? 0 : track.volume;
       ch.panner.pan.value = track.pan;
       ch.sendReverb.gain.value = track.sends?.reverb?.enabled ? track.sends.reverb.amount : 0;
@@ -1155,8 +1198,11 @@ class DawAudioEngine {
     if (window.hexaVst) {
       this.vstSessions.forEach((session) => {
         if (session.instanceId) {
-          // MIDI CC 123 (All Notes Off)
-          window.hexaVst!.sendMidi(session.instanceId, [{ deltaFrames: 0, status: 0xb0, data1: 123, data2: 0 }]).catch(() => {});
+          // Reset pitch bend center + MIDI CC 123 (All Notes Off)
+          window.hexaVst!.sendMidi(session.instanceId, [
+            { deltaFrames: 0, status: 0xe0, data1: 0x00, data2: 0x40 },
+            { deltaFrames: 0, status: 0xb0, data1: 123, data2: 0 },
+          ]).catch(() => {});
         }
       });
     }
@@ -1377,6 +1423,56 @@ class DawAudioEngine {
 
         if (!clip.notes || clip.notes.length === 0) return;
         const clipEnd = clip.startBeat + clip.durationBeats;
+        const vstSession = this.vstSessions.get(track.id);
+        const useExternalVst = Boolean(
+          track.vstPlugin?.enabled &&
+            track.vstPlugin.isInstrument &&
+            vstSession?.instanceId &&
+            window.hexaVst
+        );
+
+        // Schedule in-clip MIDI Pitch Bend & CC automation for active VST instruments
+        if (
+          useExternalVst &&
+          vstSession &&
+          window.hexaVst &&
+          clip.automationLanes &&
+          clip.automationLanes.length > 0 &&
+          clipEnd > startBeat &&
+          clip.startBeat <= endBeat
+        ) {
+          const overlapStart = Math.max(clip.startBeat, startBeat);
+          const overlapEnd = Math.min(clipEnd, endBeat);
+          const stepBeats = 0.08;
+          for (const lane of clip.automationLanes) {
+            if (!lane.enabled || !lane.points || lane.points.length === 0) continue;
+            const meta = MIDI_CLIP_AUTOMATION_META[lane.target];
+            for (let b = overlapStart; b <= overlapEnd; b += stepBeats) {
+              if (b <= startBeat) continue;
+              const norm = evaluateMidiClipAutomation(lane, b - clip.startBeat);
+              if (norm === null) continue;
+              const delayMs = Math.max(0, Math.round(beatsToSeconds(b - this.playheadBeat, bpm) * 1000));
+              const instId = vstSession.instanceId;
+              const msg =
+                lane.target === 'pitchBend'
+                  ? (() => {
+                      const val14 = Math.max(0, Math.min(16383, Math.round(norm * 16383)));
+                      return { deltaFrames: 0, status: 0xe0, data1: val14 & 0x7f, data2: (val14 >> 7) & 0x7f };
+                    })()
+                  : {
+                      deltaFrames: 0,
+                      status: 0xb0,
+                      data1: meta.ccNumber ?? 1,
+                      data2: Math.max(0, Math.min(127, Math.round(norm * 127))),
+                    };
+              const ccTimer = window.setTimeout(() => {
+                if (!this.isPlaying) return;
+                window.hexaVst?.sendMidi(instId, [msg]).catch(() => {});
+              }, delayMs);
+              this.scheduledVstMidiTimers.push(ccTimer);
+            }
+          }
+        }
 
         clip.notes.forEach((note) => {
           const absStart = clip.startBeat + note.startBeat;
@@ -1385,13 +1481,6 @@ class DawAudioEngine {
             const delaySec = Math.max(0, beatsToSeconds(absStart - this.playheadBeat, bpm));
             const maxDurBeats = Math.max(0.05, Math.min(note.durationBeats, clipEnd - absStart));
             const durSec = beatsToSeconds(maxDurBeats, bpm);
-            const vstSession = this.vstSessions.get(track.id);
-            const useExternalVst = Boolean(
-              track.vstPlugin?.enabled &&
-                track.vstPlugin.isInstrument &&
-                vstSession?.instanceId &&
-                window.hexaVst
-            );
 
             if (useExternalVst && vstSession && window.hexaVst) {
               const instId = vstSession.instanceId;
@@ -1416,13 +1505,87 @@ class DawAudioEngine {
                 note.pitch,
                 note.velocity,
                 baseAudioTime + delaySec,
-                durSec
+                durSec,
+                this.buildNoteExpressionModulation(clip, note.startBeat, maxDurBeats, bpm)
               );
             }
           }
         });
       });
     });
+  }
+
+  private buildNoteExpressionModulation(
+    clip: TimelineClip,
+    noteRelStartBeat: number,
+    durBeats: number,
+    bpm: number
+  ): MidiNoteExpressionModulation | undefined {
+    const lanes = clip.automationLanes;
+    if (!lanes || lanes.length === 0) return undefined;
+
+    const pbLane = lanes.find((l) => l.target === 'pitchBend' && l.enabled && l.points.length > 0);
+    const modLane = lanes.find((l) => l.target === 'modWheel' && l.enabled && l.points.length > 0);
+    const cutLane = lanes.find((l) => l.target === 'filterCutoff' && l.enabled && l.points.length > 0);
+    const exprLane = lanes.find((l) => l.target === 'expression' && l.enabled && l.points.length > 0);
+    const panLane = lanes.find((l) => l.target === 'pan' && l.enabled && l.points.length > 0);
+
+    if (!pbLane && !modLane && !cutLane && !exprLane && !panLane) return undefined;
+
+    const mod: MidiNoteExpressionModulation = {};
+    const sampleSteps = Math.max(4, Math.min(24, Math.ceil(durBeats * 8)));
+
+    if (pbLane) {
+      const rangeSt = pbLane.rangeSemitones ?? 2;
+      const curve: Array<{ timeOffsetSec: number; cents: number }> = [];
+      for (let i = 0; i <= sampleSteps; i++) {
+        const frac = i / sampleSteps;
+        const relBeat = noteRelStartBeat + durBeats * frac;
+        const norm = evaluateMidiClipAutomation(pbLane, relBeat) ?? 0.5;
+        const cents = (norm - 0.5) * 2 * rangeSt * 100;
+        curve.push({ timeOffsetSec: beatsToSeconds(durBeats * frac, bpm), cents });
+      }
+      mod.pitchBendCurve = curve;
+    }
+
+    if (modLane) {
+      const centerNorm = evaluateMidiClipAutomation(modLane, noteRelStartBeat + durBeats * 0.5) ?? 0;
+      mod.vibratoDepthCents = centerNorm * 42;
+    }
+
+    if (cutLane) {
+      const curve: Array<{ timeOffsetSec: number; multiplier: number }> = [];
+      for (let i = 0; i <= sampleSteps; i++) {
+        const frac = i / sampleSteps;
+        const relBeat = noteRelStartBeat + durBeats * frac;
+        const norm = evaluateMidiClipAutomation(cutLane, relBeat) ?? 0.5;
+        // 0..1 maps to 0.2x..3.2x cutoff frequency smoothly (0.5 -> ~1.0x)
+        const mult = 0.2 * Math.pow(16, norm);
+        curve.push({ timeOffsetSec: beatsToSeconds(durBeats * frac, bpm), multiplier: mult });
+      }
+      mod.filterCurve = curve;
+    }
+
+    if (exprLane) {
+      const curve: Array<{ timeOffsetSec: number; gain: number }> = [];
+      for (let i = 0; i <= sampleSteps; i++) {
+        const frac = i / sampleSteps;
+        const relBeat = noteRelStartBeat + durBeats * frac;
+        const norm = evaluateMidiClipAutomation(exprLane, relBeat) ?? 1;
+        curve.push({
+          timeOffsetSec: beatsToSeconds(durBeats * frac, bpm),
+          gain: Math.max(0.05, norm * 1.15),
+        });
+      }
+      mod.expressionCurve = curve;
+    }
+
+    if (panLane) {
+      const norm = evaluateMidiClipAutomation(panLane, noteRelStartBeat) ?? 0.5;
+      mod.pan = (norm - 0.5) * 2;
+    }
+
+    return mod;
   }
 
   // Real-time note audition / keyboard play
@@ -1726,6 +1889,21 @@ class DawAudioEngine {
       }
     }
 
+    let driverName: string | undefined;
+    if (window.hexaVst?.listAudioDevices) {
+      try {
+        const nativeDevs = await window.hexaVst.listAudioDevices();
+        if (nativeDevs?.ok && nativeDevs.currentType) {
+          driverName = nativeDevs.currentType;
+        }
+      } catch {
+        // ignore native device query errors
+      }
+    }
+
+    const activeRate = this.ctx?.sampleRate || this.preferredSampleRate || 48000;
+    const latency = this.computeRoundTripLatency(activeRate, this.preferredBufferSize, this.safeMode);
+
     return {
       inputs,
       outputs,
@@ -1737,7 +1915,29 @@ class DawAudioEngine {
       activeOutputDeviceId: this.selectedOutputDeviceId,
       activeInputBus: this.selectedInputBus,
       activeOutputBus: this.selectedOutputBus,
+      sampleRate: activeRate,
+      bufferSize: this.preferredBufferSize,
+      safeMode: this.safeMode,
+      clockSource: this.clockSource,
+      synced: this.audioClockSynced,
+      roundTripLatencyMs: latency.ms,
+      roundTripLatencySamples: latency.samples,
+      driverName,
     };
+  }
+
+  public computeRoundTripLatency(
+    sampleRate = this.ctx?.sampleRate || this.preferredSampleRate,
+    bufferSize = this.preferredBufferSize,
+    safeMode = this.safeMode
+  ): { ms: number; samples: number } {
+    const sr = Math.max(8000, sampleRate || 48000);
+    const bs = Math.max(64, Math.min(4096, bufferSize || 512));
+    const safeGuard = safeMode ? Math.max(384, Math.round(bs * 0.75)) : 0;
+    const converterPad = 24;
+    const samples = Math.max(64, Math.round(bs * 2 + converterPad + safeGuard));
+    const ms = Math.round(((samples / sr) * 1000) * 10) / 10;
+    return { ms, samples };
   }
 
   public setAudioPreferences(opts: {
@@ -1745,6 +1945,12 @@ class DawAudioEngine {
     outputDeviceId?: string;
     inputBus?: string;
     outputBus?: string;
+    sampleRate?: number;
+    bufferSize?: number;
+    safeMode?: boolean;
+    clockSource?: string;
+    inputChannels?: number;
+    outputChannels?: number;
   }): void {
     const prevInput = this.selectedInputDeviceId;
     const prevOutput = this.selectedOutputDeviceId;
@@ -1752,6 +1958,28 @@ class DawAudioEngine {
     if (opts.outputDeviceId !== undefined) this.selectedOutputDeviceId = opts.outputDeviceId || 'default';
     if (opts.inputBus !== undefined) this.selectedInputBus = opts.inputBus || 'in-1';
     if (opts.outputBus !== undefined) this.selectedOutputBus = opts.outputBus || 'out-1-2';
+    if (opts.sampleRate !== undefined && opts.sampleRate >= 8000) {
+      this.preferredSampleRate = opts.sampleRate;
+    }
+    if (opts.bufferSize !== undefined && opts.bufferSize >= 64) {
+      this.preferredBufferSize = opts.bufferSize;
+    }
+    if (opts.safeMode !== undefined) {
+      this.safeMode = Boolean(opts.safeMode);
+    }
+    if (opts.clockSource !== undefined) {
+      this.clockSource = opts.clockSource || 'usb-internal';
+    }
+    if (opts.inputChannels !== undefined && opts.inputChannels >= 1) {
+      this.preferredInputChannels = opts.inputChannels;
+    }
+    if (opts.outputChannels !== undefined && opts.outputChannels >= 1) {
+      this.preferredOutputChannels = opts.outputChannels;
+    }
+
+    this.channels.forEach((ch) => {
+      ch.vstInsert.setStreamingProfile(this.preferredBufferSize, this.safeMode);
+    });
 
     if (prevInput !== this.selectedInputDeviceId && this.micStream) {
       this.releaseMicStream();
@@ -1761,13 +1989,132 @@ class DawAudioEngine {
       void this.applyOutputDevice(this.selectedOutputDeviceId);
     }
     if (this.ctx?.destination && opts.outputBus) {
-      const targetCh = opts.outputBus.startsWith('mono') ? 1 : 2;
+      const targetCh = opts.outputBus.startsWith('mono') ? 1 : Math.max(2, this.preferredOutputChannels);
       try {
         const clamped = Math.min(this.ctx.destination.maxChannelCount || 2, Math.max(1, targetCh));
         this.ctx.destination.channelCount = clamped;
       } catch {
         // ignore if hardware rejects channel count change
       }
+    }
+  }
+
+  public async applyStreamingSettings(opts: {
+    sampleRate?: number;
+    bufferSize?: number;
+    safeMode?: boolean;
+    clockSource?: string;
+    inputChannels?: number;
+    outputChannels?: number;
+  }): Promise<{
+    ok: boolean;
+    synced: boolean;
+    sampleRate: number;
+    bufferSize: number;
+    roundTripLatencyMs: number;
+    roundTripLatencySamples: number;
+    message?: string;
+  }> {
+    this.setAudioPreferences(opts);
+
+    if (window.hexaVst?.setAudioDevice) {
+      await window.hexaVst
+        .setAudioDevice({
+          sampleRate: this.preferredSampleRate,
+          bufferSize: this.preferredBufferSize,
+        })
+        .catch(() => {});
+    }
+
+    let message: string | undefined;
+    const rateChanged = Boolean(this.ctx && Math.round(this.ctx.sampleRate) !== Math.round(this.preferredSampleRate));
+    if (rateChanged) {
+      if (this.isPlaying || this.isRecording) {
+        this.audioClockSynced = false;
+        message = 'Stop playback to switch active engine sample rate.';
+      } else {
+        await this.recreateAudioContextAtPreferredRate();
+      }
+    } else {
+      this.audioClockSynced = true;
+    }
+
+    const activeRate = this.ctx?.sampleRate || this.preferredSampleRate;
+    const latency = this.computeRoundTripLatency(activeRate, this.preferredBufferSize, this.safeMode);
+    return {
+      ok: true,
+      synced: this.audioClockSynced,
+      sampleRate: activeRate,
+      bufferSize: this.preferredBufferSize,
+      roundTripLatencyMs: latency.ms,
+      roundTripLatencySamples: latency.samples,
+      message,
+    };
+  }
+
+  private async recreateAudioContextAtPreferredRate(): Promise<void> {
+    this.channels.forEach((ch) => disconnectTrackChannel(ch));
+    this.channels.clear();
+
+    const oldVstSessions = Array.from(this.vstSessions.values());
+    this.vstSessions.clear();
+    if (window.hexaVst) {
+      await Promise.all(
+        oldVstSessions
+          .filter((s) => s.instanceId)
+          .map((s) => window.hexaVst!.unloadPlugin(s.instanceId).catch(() => {}))
+      );
+    }
+
+    if (this.micStream) {
+      this.releaseMicStream();
+    }
+
+    if (this.ctx) {
+      try {
+        await this.ctx.close();
+      } catch {
+        // ignore close failure
+      }
+      this.ctx = null;
+    }
+
+    this.masterGain = null;
+    this.masterLimiter = null;
+    this.masterEqLow = null;
+    this.masterEqMid = null;
+    this.masterEqHigh = null;
+    this.masterEqExtras = [];
+    this.masterEqAnalyser = null;
+    this.masterReverbPreDelay = null;
+    this.masterReverb = null;
+    this.masterReverbLowCut = null;
+    this.masterReverbDamp = null;
+    this.masterReverbWet = null;
+    this.masterReverbWetAnalyser = null;
+    this.masterAnalyser = null;
+    this.masterSplitter = null;
+    this.masterAnalyserL = null;
+    this.masterAnalyserR = null;
+    this.sendReverbInput = null;
+    this.sendReverbConvolver = null;
+    this.sendReverbReturn = null;
+    this.sendReverbSplitter = null;
+    this.sendReverbAnalyserL = null;
+    this.sendReverbAnalyserR = null;
+    this.sendDelayInput = null;
+    this.sendDelayNode = null;
+    this.sendDelayFilter = null;
+    this.sendDelayFeedback = null;
+    this.sendDelayReturn = null;
+    this.sendDelayAnalyser = null;
+
+    this.ensureContext();
+    if (this.selectedOutputDeviceId && this.selectedOutputDeviceId !== 'default') {
+      await this.applyOutputDevice(this.selectedOutputDeviceId);
+    }
+    if (this.project) {
+      this.syncProject(this.project);
     }
   }
 
@@ -2581,7 +2928,8 @@ class DawAudioEngine {
               note.pitch,
               note.velocity,
               whenSec,
-              beatsToSeconds(Math.max(0.05, maxDur), project.bpm)
+              beatsToSeconds(Math.max(0.05, maxDur), project.bpm),
+              this.buildNoteExpressionModulation(clip, note.startBeat, Math.max(0.05, maxDur), project.bpm)
             );
           });
         });

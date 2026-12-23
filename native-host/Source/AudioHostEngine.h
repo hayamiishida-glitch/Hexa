@@ -37,10 +37,13 @@ struct HostedPluginEntry {
     std::string vendor;
     bool isInstrument = false;
     bool hasEditor = false;
-    juce::AudioProcessorGraph::Node::Ptr graphNode;
+    double preparedSampleRate = 48000.0;
+    int preparedBlockSize = 512;
+    std::unique_ptr<juce::AudioPluginInstance> processor;
     std::unique_ptr<PluginEditorWindow> editorWindow;
     juce::MidiBuffer pendingMidi;
     std::mutex midiMutex;
+    std::mutex processMutex;
 };
 
 class AudioHostEngine {
@@ -68,7 +71,8 @@ public:
                                 const nlohmann::json& midiJson,
                                 double samplePos,
                                 double bpm,
-                                bool isPlaying);
+                                bool isPlaying,
+                                bool binaryAudio = false);
     nlohmann::json openEditor(int instanceId);
     nlohmann::json closeEditor(int instanceId);
     nlohmann::json getState(int instanceId);
@@ -79,20 +83,14 @@ public:
     bool runSelfTest(std::string& summaryOut);
 
 private:
-    void rebuildGraphConnections();
+    std::shared_ptr<HostedPluginEntry> findEntry(int instanceId) const;
     nlohmann::json serializePluginParams(juce::AudioProcessor* processor) const;
     std::vector<juce::File> collectPluginFiles(const std::vector<std::string>& extraDirs) const;
 
     juce::AudioPluginFormatManager formatManager_;
     juce::AudioDeviceManager deviceManager_;
-    juce::AudioProcessorPlayer graphPlayer_;
-    juce::AudioProcessorGraph graph_;
 
-    juce::AudioProcessorGraph::Node::Ptr audioInNode_;
-    juce::AudioProcessorGraph::Node::Ptr audioOutNode_;
-    juce::AudioProcessorGraph::Node::Ptr midiInNode_;
-
-    std::map<int, std::unique_ptr<HostedPluginEntry>> instances_;
+    std::map<int, std::shared_ptr<HostedPluginEntry>> instances_;
     int nextInstanceId_ = 1;
     bool audioInitialized_ = false;
     double sampleRate_ = 48000.0;

@@ -121,6 +121,27 @@ export interface MidiNote {
   velocity: number; // 0..1
 }
 
+export type MidiClipAutomationTarget =
+  | 'pitchBend'
+  | 'modWheel'
+  | 'expression'
+  | 'filterCutoff'
+  | 'pan';
+
+export interface MidiClipAutomationPoint {
+  id: string;
+  beat: number; // relative to clip start (0..durationBeats)
+  value: number; // normalized 0..1 (pitchBend/pan center = 0.5)
+}
+
+export interface MidiClipAutomationLane {
+  id: string;
+  target: MidiClipAutomationTarget;
+  enabled: boolean;
+  rangeSemitones?: number; // used for pitchBend (default 2)
+  points: MidiClipAutomationPoint[];
+}
+
 export interface TimelineClip {
   id: string;
   trackId: string;
@@ -129,6 +150,7 @@ export interface TimelineClip {
   startBeat: number; // absolute beat position on timeline
   durationBeats: number; // clip length in beats
   notes?: MidiNote[]; // for midi & drum clips
+  automationLanes?: MidiClipAutomationLane[]; // in-clip MIDI expression lanes (Pitch Bend, CC1, CC11, CC74, CC10)
   // For audio clips
   audioId?: string; // key into in-memory / IndexedDB AudioBuffer store
   audioOffsetSec?: number; // trim offset into source AudioBuffer
@@ -352,6 +374,12 @@ export interface WorkspacePreferences {
   audioOutputDeviceId: string;
   audioInputBus: string;
   audioOutputBus: string;
+  audioSampleRate: number;
+  audioBufferSize: number;
+  audioClockSource: string;
+  audioSafeMode: boolean;
+  audioInputChannels: number;
+  audioOutputChannels: number;
   followPlayhead: boolean;
   autoSaveIntervalMinutes: number; // 0 = off, otherwise interval in minutes (1, 5, 10, 15, 30)
 }

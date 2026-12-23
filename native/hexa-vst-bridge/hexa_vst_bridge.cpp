@@ -796,6 +796,13 @@ public:
         return self ? static_cast<intptr_t>(self->sampleRate) : 48000;
       case kAudioMasterGetBlockSize:
         return self ? static_cast<intptr_t>(self->maxBlockSize) : 512;
+      case kAudioMasterGetInputLatency:
+      case kAudioMasterGetOutputLatency:
+        return 0;
+      case kAudioMasterGetCurrentProcessLevel:
+        return 2; // kVstProcessLevelRealtime
+      case kAudioMasterGetAutomationState:
+        return 1; // kVstAutomationOff
       case kAudioMasterGetTime:
         if (self) return reinterpret_cast<intptr_t>(&self->timeInfo_);
         return 0;
@@ -815,6 +822,9 @@ public:
         if (std::strcmp(cap, "sendVstEvents") == 0 ||
             std::strcmp(cap, "sendVstMidiEvent") == 0 ||
             std::strcmp(cap, "sendVstTimeInfo") == 0 ||
+            std::strcmp(cap, "receiveVstEvents") == 0 ||
+            std::strcmp(cap, "receiveVstMidiEvent") == 0 ||
+            std::strcmp(cap, "startStopProcess") == 0 ||
             std::strcmp(cap, "sizeWindow") == 0 ||
             std::strcmp(cap, "supplyIdle") == 0) {
           return 1;
@@ -925,59 +935,78 @@ public:
       return;
     }
 
-    const uint32_t n = std::min<uint32_t>(numFrames, static_cast<uint32_t>(maxBlockSize));
     std::lock_guard<std::mutex> lock(dspMutex_);
-
-    timeInfo_.samplePos = samplePosSamples;
-    timeInfo_.sampleRate = sampleRate;
-    timeInfo_.tempo = bpm > 1.0 ? bpm : 120.0;
-    timeInfo_.ppqPos = (samplePosSamples / sampleRate) * (timeInfo_.tempo / 60.0);
-    timeInfo_.timeSigNumerator = 4;
-    timeInfo_.timeSigDenominator = 4;
-    timeInfo_.flags = (1 << 9) | (1 << 10) | (isPlaying ? (1 << 1) : 0);
-
     auto queued = takePendingMidi();
     std::vector<MidiEventItem> allMidi;
     allMidi.reserve(queued.size() + midi.size());
     allMidi.insert(allMidi.end(), queued.begin(), queued.end());
     allMidi.insert(allMidi.end(), midi.begin(), midi.end());
 
-    if (!allMidi.empty()) {
-      size_t count = std::min<size_t>(allMidi.size(), 256);
+    const uint32_t chunkCap = static_cast<uint32_t>(std::max<int32_t>(64, maxBlockSize));
+    auto sanitize = [](float s) -> float {
+      if (!std::isfinite(s)) return 0.0f;
+      return std::clamp(s, -4.0f, 4.0f);
+    };
+
+    for (uint32_t offset = 0; offset < numFrames; offset += chunkCap) {
+      const uint32_t n = std::min<uint32_t>(chunkCap, numFrames - offset);
+      const double curSamplePos = samplePosSamples + static_cast<double>(offset);
+
+      timeInfo_.samplePos = curSamplePos;
+      timeInfo_.sampleRate = sampleRate;
+      timeInfo_.tempo = bpm > 1.0 ? bpm : 120.0;
+      timeInfo_.ppqPos = (curSamplePos / sampleRate) * (timeInfo_.tempo / 60.0);
+      timeInfo_.timeSigNumerator = 4;
+      timeInfo_.timeSigDenominator = 4;
+      timeInfo_.flags = (1 << 9) | (1 << 10) | (isPlaying ? (1 << 1) : 0);
+
       VstEvents vstEvents{};
       VstMidiEvent midiStorage[256]{};
-      vstEvents.numEvents = static_cast<int32_t>(count);
-      for (size_t i = 0; i < count; ++i) {
-        midiStorage[i].type = kVstMidiType;
-        midiStorage[i].byteSize = sizeof(VstMidiEvent);
-        midiStorage[i].deltaFrames = static_cast<int32_t>(std::min<uint32_t>(allMidi[i].deltaFrames, n - 1));
-        midiStorage[i].midiData[0] = static_cast<char>(allMidi[i].status);
-        midiStorage[i].midiData[1] = static_cast<char>(allMidi[i].data1);
-        midiStorage[i].midiData[2] = static_cast<char>(allMidi[i].data2);
-        midiStorage[i].midiData[3] = 0;
-        vstEvents.events[i] = reinterpret_cast<VstEvent*>(&midiStorage[i]);
+      size_t count = 0;
+      for (const auto& ev : allMidi) {
+        if (count >= 256) break;
+        const bool inFirstChunk = offset == 0 && ev.deltaFrames < n;
+        const bool inCurChunk = ev.deltaFrames >= offset && ev.deltaFrames < offset + n;
+        const bool clampedTail = (offset + n >= numFrames) && ev.deltaFrames >= numFrames;
+        if (!inFirstChunk && !inCurChunk && !clampedTail) continue;
+        uint32_t localDelta = (ev.deltaFrames >= offset) ? std::min<uint32_t>(ev.deltaFrames - offset, n - 1) : 0;
+        midiStorage[count].type = kVstMidiType;
+        midiStorage[count].byteSize = sizeof(VstMidiEvent);
+        midiStorage[count].deltaFrames = static_cast<int32_t>(localDelta);
+        midiStorage[count].midiData[0] = static_cast<char>(ev.status);
+        midiStorage[count].midiData[1] = static_cast<char>(ev.data1);
+        midiStorage[count].midiData[2] = static_cast<char>(ev.data2);
+        midiStorage[count].midiData[3] = 0;
+        vstEvents.events[count] = reinterpret_cast<VstEvent*>(&midiStorage[count]);
+        count++;
       }
-      dispatch(kEffProcessEvents, 0, 0, &vstEvents, 0.0f);
-    }
+      if (count > 0) {
+        vstEvents.numEvents = static_cast<int32_t>(count);
+        dispatch(kEffProcessEvents, 0, 0, &vstEvents, 0.0f);
+      }
 
-    for (size_t c = 0; c < inBufs_.size(); ++c) {
-      if (c == 0) std::copy_n(inL, n, inBufs_[c].data());
-      else if (c == 1) std::copy_n(inR, n, inBufs_[c].data());
-      else std::fill_n(inBufs_[c].data(), n, 0.0f);
-    }
-    for (auto& buf : outBufs_) std::fill_n(buf.data(), n, 0.0f);
+      for (size_t c = 0; c < inBufs_.size(); ++c) {
+        if (!isInstrument && c == 0) {
+          for (uint32_t i = 0; i < n; ++i) inBufs_[c][i] = std::isfinite(inL[offset + i]) ? inL[offset + i] : 0.0f;
+        } else if (!isInstrument && c == 1) {
+          for (uint32_t i = 0; i < n; ++i) inBufs_[c][i] = std::isfinite(inR[offset + i]) ? inR[offset + i] : 0.0f;
+        } else {
+          std::fill_n(inBufs_[c].data(), n, 0.0f);
+        }
+      }
+      for (auto& buf : outBufs_) std::fill_n(buf.data(), n, 0.0f);
 
-    if ((effect_->flags & kEffFlagsCanReplacing) != 0 && effect_->processReplacing) {
-      effect_->processReplacing(effect_, inPtrs_.data(), outPtrs_.data(), static_cast<int32_t>(n));
-    } else if (effect_->process) {
-      effect_->process(effect_, inPtrs_.data(), outPtrs_.data(), static_cast<int32_t>(n));
-    }
+      if ((effect_->flags & kEffFlagsCanReplacing) != 0 && effect_->processReplacing) {
+        effect_->processReplacing(effect_, inPtrs_.data(), outPtrs_.data(), static_cast<int32_t>(n));
+      } else if (effect_->process) {
+        effect_->process(effect_, inPtrs_.data(), outPtrs_.data(), static_cast<int32_t>(n));
+      }
 
-    std::copy_n(outBufs_[0].data(), n, outL);
-    std::copy_n(outBufs_.size() > 1 ? outBufs_[1].data() : outBufs_[0].data(), n, outR);
-    if (n < numFrames) {
-      std::fill(outL + n, outL + numFrames, 0.0f);
-      std::fill(outR + n, outR + numFrames, 0.0f);
+      const float* srcR = outBufs_.size() > 1 ? outBufs_[1].data() : outBufs_[0].data();
+      for (uint32_t i = 0; i < n; ++i) {
+        outL[offset + i] = sanitize(outBufs_[0][i]);
+        outR[offset + i] = sanitize(srcR[i]);
+      }
     }
   }
 
@@ -1427,79 +1456,99 @@ public:
       return;
     }
 
-    const uint32_t n = std::min<uint32_t>(numFrames, static_cast<uint32_t>(maxBlockSize));
     std::lock_guard<std::mutex> lock(dspMutex_);
-
-    std::copy_n(inL, n, inBufs_[0].data());
-    std::copy_n(inR, n, inBufs_[1].data());
-    std::fill_n(outBufs_[0].data(), n, 0.0f);
-    std::fill_n(outBufs_[1].data(), n, 0.0f);
-
-    eventList_.clear();
     auto queued = takePendingMidi();
-    auto pushMidi = [&](const MidiEventItem& ev) {
-      uint8_t st = ev.status & 0xF0;
-      uint8_t ch = ev.status & 0x0F;
-      if (st == 0x90 && ev.data2 > 0) {
-        Vst3Event e{};
-        e.type = 0; // kNoteOnEvent
-        e.sampleOffset = static_cast<int32>(std::min<uint32_t>(ev.deltaFrames, n - 1));
-        e.noteOn.channel = ch;
-        e.noteOn.pitch = ev.data1;
-        e.noteOn.velocity = static_cast<float>(ev.data2) / 127.0f;
-        e.noteOn.noteId = -1;
-        eventList_.addEvent(e);
-      } else if (st == 0x80 || (st == 0x90 && ev.data2 == 0)) {
-        Vst3Event e{};
-        e.type = 1; // kNoteOffEvent
-        e.sampleOffset = static_cast<int32>(std::min<uint32_t>(ev.deltaFrames, n - 1));
-        e.noteOff.channel = ch;
-        e.noteOff.pitch = ev.data1;
-        e.noteOff.velocity = static_cast<float>(ev.data2) / 127.0f;
-        e.noteOff.noteId = -1;
-        eventList_.addEvent(e);
-      }
+    const uint32_t chunkCap = static_cast<uint32_t>(std::max<int32_t>(64, maxBlockSize));
+    auto sanitize = [](float s) -> float {
+      if (!std::isfinite(s)) return 0.0f;
+      return std::clamp(s, -4.0f, 4.0f);
     };
-    for (const auto& ev : queued) pushMidi(ev);
-    for (const auto& ev : midi) pushMidi(ev);
 
-    AudioBusBuffers inBus{};
-    inBus.numChannels = 2;
-    inBus.channelBuffers32 = inPtrs_;
+    for (uint32_t offset = 0; offset < numFrames; offset += chunkCap) {
+      const uint32_t n = std::min<uint32_t>(chunkCap, numFrames - offset);
+      const double curSamplePos = samplePosSamples + static_cast<double>(offset);
 
-    AudioBusBuffers outBus{};
-    outBus.numChannels = 2;
-    outBus.channelBuffers32 = outPtrs_;
+      if (!isInstrument) {
+        for (uint32_t i = 0; i < n; ++i) {
+          inBufs_[0][i] = std::isfinite(inL[offset + i]) ? inL[offset + i] : 0.0f;
+          inBufs_[1][i] = std::isfinite(inR[offset + i]) ? inR[offset + i] : 0.0f;
+        }
+      } else {
+        std::fill_n(inBufs_[0].data(), n, 0.0f);
+        std::fill_n(inBufs_[1].data(), n, 0.0f);
+      }
+      std::fill_n(outBufs_[0].data(), n, 0.0f);
+      std::fill_n(outBufs_[1].data(), n, 0.0f);
 
-    ProcessContext ctx{};
-    ctx.state = (isPlaying ? 1u : 0u) | (1u << 10) | (1u << 9);
-    ctx.sampleRate = sampleRate;
-    ctx.projectTimeSamples = static_cast<int64>(samplePosSamples);
-    ctx.tempo = bpm > 1.0 ? bpm : 120.0;
-    ctx.projectTimeMusic = (samplePosSamples / sampleRate) * (ctx.tempo / 60.0);
-    ctx.timeSigNumerator = 4;
-    ctx.timeSigDenominator = 4;
+      eventList_.clear();
+      auto pushMidi = [&](const MidiEventItem& ev) {
+        const bool inCurChunk = ev.deltaFrames >= offset && ev.deltaFrames < offset + n;
+        const bool clampedTail = (offset + n >= numFrames) && ev.deltaFrames >= numFrames;
+        if (!inCurChunk && !clampedTail) return;
+        const int32 localDelta = static_cast<int32>(
+          (ev.deltaFrames >= offset) ? std::min<uint32_t>(ev.deltaFrames - offset, n - 1) : 0
+        );
+        uint8_t st = ev.status & 0xF0;
+        uint8_t ch = ev.status & 0x0F;
+        if (st == 0x90 && ev.data2 > 0) {
+          Vst3Event e{};
+          e.type = 0; // kNoteOnEvent
+          e.sampleOffset = localDelta;
+          e.noteOn.channel = ch;
+          e.noteOn.pitch = ev.data1;
+          e.noteOn.velocity = static_cast<float>(ev.data2) / 127.0f;
+          e.noteOn.noteId = -1;
+          eventList_.addEvent(e);
+        } else if (st == 0x80 || (st == 0x90 && ev.data2 == 0)) {
+          Vst3Event e{};
+          e.type = 1; // kNoteOffEvent
+          e.sampleOffset = localDelta;
+          e.noteOff.channel = ch;
+          e.noteOff.pitch = ev.data1;
+          e.noteOff.velocity = static_cast<float>(ev.data2) / 127.0f;
+          e.noteOff.noteId = -1;
+          eventList_.addEvent(e);
+        }
+      };
+      for (const auto& ev : queued) pushMidi(ev);
+      for (const auto& ev : midi) pushMidi(ev);
 
-    ProcessData data{};
-    data.processMode = 0;
-    data.symbolicSampleSize = 0;
-    data.numSamples = static_cast<int32>(n);
-    data.numInputs = numInputs > 0 ? 1 : 0;
-    data.numOutputs = numOutputs > 0 ? 1 : 0;
-    data.inputs = numInputs > 0 ? &inBus : nullptr;
-    data.outputs = numOutputs > 0 ? &outBus : nullptr;
-    data.inputParameterChanges = &paramChanges_;
-    data.inputEvents = &eventList_;
-    data.processContext = &ctx;
+      AudioBusBuffers inBus{};
+      inBus.numChannels = 2;
+      inBus.channelBuffers32 = inPtrs_;
 
-    processor_->process(data);
-    paramChanges_.clear();
+      AudioBusBuffers outBus{};
+      outBus.numChannels = 2;
+      outBus.channelBuffers32 = outPtrs_;
 
-    std::copy_n(outBufs_[0].data(), n, outL);
-    std::copy_n(outBufs_[1].data(), n, outR);
-    if (n < numFrames) {
-      std::fill(outL + n, outL + numFrames, 0.0f);
-      std::fill(outR + n, outR + numFrames, 0.0f);
+      ProcessContext ctx{};
+      ctx.state = (isPlaying ? 1u : 0u) | (1u << 10) | (1u << 9);
+      ctx.sampleRate = sampleRate;
+      ctx.projectTimeSamples = static_cast<int64>(curSamplePos);
+      ctx.tempo = bpm > 1.0 ? bpm : 120.0;
+      ctx.projectTimeMusic = (curSamplePos / sampleRate) * (ctx.tempo / 60.0);
+      ctx.timeSigNumerator = 4;
+      ctx.timeSigDenominator = 4;
+
+      ProcessData data{};
+      data.processMode = 0;
+      data.symbolicSampleSize = 0;
+      data.numSamples = static_cast<int32>(n);
+      data.numInputs = numInputs > 0 ? 1 : 0;
+      data.numOutputs = numOutputs > 0 ? 1 : 0;
+      data.inputs = numInputs > 0 ? &inBus : nullptr;
+      data.outputs = numOutputs > 0 ? &outBus : nullptr;
+      data.inputParameterChanges = &paramChanges_;
+      data.inputEvents = &eventList_;
+      data.processContext = &ctx;
+
+      processor_->process(data);
+      paramChanges_.clear();
+
+      for (uint32_t i = 0; i < n; ++i) {
+        outL[offset + i] = sanitize(outBufs_[0][i]);
+        outR[offset + i] = sanitize(outBufs_[1][i]);
+      }
     }
   }
 

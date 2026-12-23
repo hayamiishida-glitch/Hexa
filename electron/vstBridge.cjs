@@ -70,15 +70,43 @@ function getStandaloneBridgeExecutablePath() {
 }
 
 function toFloat32Array(input, expectedLen) {
-  if (input instanceof Float32Array) return input;
+  const len = Math.max(0, expectedLen | 0);
+  if (input instanceof Float32Array) {
+    if (!len || input.length === len) return input;
+    const sized = new Float32Array(len);
+    sized.set(input.subarray(0, len));
+    return sized;
+  }
   if (ArrayBuffer.isView(input)) {
     const view = new Float32Array(input.buffer, input.byteOffset, Math.floor(input.byteLength / 4));
-    return new Float32Array(view);
+    const sized = new Float32Array(len || view.length);
+    sized.set(view.subarray(0, sized.length));
+    return sized;
   }
   if (Array.isArray(input)) {
-    return Float32Array.from(input);
+    const arr = Float32Array.from(input);
+    if (!len || arr.length === len) return arr;
+    const sized = new Float32Array(len);
+    sized.set(arr.subarray(0, len));
+    return sized;
   }
-  return new Float32Array(Math.max(0, expectedLen | 0));
+  return new Float32Array(len);
+}
+
+function float32ToBase64(input, frames) {
+  const arr = toFloat32Array(input, frames);
+  return Buffer.from(arr.buffer, arr.byteOffset, frames * 4).toString('base64');
+}
+
+function base64ToFloat32(b64, frames) {
+  const out = new Float32Array(frames);
+  if (typeof b64 !== 'string' || !b64) return out;
+  const raw = Buffer.from(b64, 'base64');
+  const bytes = Math.min(frames * 4, raw.length);
+  if (bytes > 0) {
+    new Uint8Array(out.buffer, out.byteOffset, bytes).set(raw.subarray(0, bytes));
+  }
+  return out;
 }
 
 // ============================================================================
@@ -301,31 +329,25 @@ class BinaryBridgeClient {
       off += 8;
     }
 
-    for (let i = 0; i < frames; i++) {
-      buf.writeFloatLE(i < inL.length ? inL[i] : 0, off + i * 4);
-    }
-    off += frames * 4;
-    for (let i = 0; i < frames; i++) {
-      buf.writeFloatLE(i < inR.length ? inR[i] : 0, off + i * 4);
-    }
+    const byteCount = frames * 4;
+    Buffer.from(inL.buffer, inL.byteOffset, byteCount).copy(buf, off);
+    off += byteCount;
+    Buffer.from(inR.buffer, inR.byteOffset, byteCount).copy(buf, off);
 
     const resp = await this.send(MSG.PROCESS_AUDIO, instanceId, buf, 5000);
     if (resp.flags !== 0 || resp.payload.length < 4) {
       return { ok: false, error: 'Bridge audio processing failed' };
     }
     const outFrames = resp.payload.readUInt32LE(0);
-    if (resp.payload.length < 4 + outFrames * 2 * 4) {
+    const outBytes = outFrames * 4;
+    if (resp.payload.length < 4 + outBytes * 2) {
       return { ok: false, error: 'Short audio frame from VST bridge' };
     }
 
     const outL = new Float32Array(outFrames);
     const outR = new Float32Array(outFrames);
-    const lOff = 4;
-    const rOff = 4 + outFrames * 4;
-    for (let i = 0; i < outFrames; i++) {
-      outL[i] = resp.payload.readFloatLE(lOff + i * 4);
-      outR[i] = resp.payload.readFloatLE(rOff + i * 4);
-    }
+    new Uint8Array(outL.buffer).set(resp.payload.subarray(4, 4 + outBytes));
+    new Uint8Array(outR.buffer).set(resp.payload.subarray(4 + outBytes, 4 + outBytes * 2));
     return { ok: true, frames: outFrames, left: outL, right: outR };
   }
 
@@ -756,11 +778,21 @@ function createVstBridgeManager() {
               samplePos: opts.samplePos || 0,
               bpm: opts.bpm || 120,
               isPlaying: Boolean(opts.isPlaying),
-              left: Array.from(toFloat32Array(opts.left, frames)),
-              right: Array.from(toFloat32Array(opts.right, frames)),
+              binaryAudio: true,
+              leftB64: float32ToBase64(opts.left, frames),
+              rightB64: float32ToBase64(opts.right, frames),
             },
             5000
           );
+          if (res?.ok && typeof res.leftB64 === 'string' && typeof res.rightB64 === 'string') {
+            const outFrames = Math.max(1, Number(res.frames) || frames);
+            return {
+              ok: true,
+              frames: outFrames,
+              left: base64ToFloat32(res.leftB64, outFrames),
+              right: base64ToFloat32(res.rightB64, outFrames),
+            };
+          }
           if (res?.ok && Array.isArray(res.left) && Array.isArray(res.right)) {
             return {
               ok: true,

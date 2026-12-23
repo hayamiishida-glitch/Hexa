@@ -20,6 +20,14 @@ export interface LiveVoice {
   stop: (releaseTime?: number) => void;
 }
 
+export interface MidiNoteExpressionModulation {
+  pitchBendCurve?: Array<{ timeOffsetSec: number; cents: number }>;
+  vibratoDepthCents?: number; // max +/- cents from CC1 modWheel
+  filterCurve?: Array<{ timeOffsetSec: number; multiplier: number }>;
+  expressionCurve?: Array<{ timeOffsetSec: number; gain: number }>;
+  pan?: number; // -1..1
+}
+
 export function scheduleInstrumentNote(
   ctx: BaseAudioContext,
   destination: AudioNode,
@@ -27,7 +35,8 @@ export function scheduleInstrumentNote(
   midiPitch: number,
   velocity: number,
   startTime: number,
-  durationSec: number
+  durationSec: number,
+  modulation?: MidiNoteExpressionModulation
 ): void {
   if (params.kind === 'drum-kit') {
     scheduleDrumHit(ctx, destination, params, midiPitch, velocity, startTime);
@@ -65,6 +74,7 @@ export function scheduleInstrumentNote(
   filter.Q.setValueAtTime(Math.max(0.5, params.resonance), startTime);
 
   const oscList: OscillatorNode[] = [];
+  const detuneOffsets = new Map<OscillatorNode, number>();
 
   if (params.kind === 'electric-piano') {
     const carrier = ctx.createOscillator();
@@ -95,6 +105,9 @@ export function scheduleInstrumentNote(
 
     filter.frequency.setValueAtTime(params.cutoff, startTime);
     oscList.push(carrier, mod, body);
+    detuneOffsets.set(carrier, 0);
+    detuneOffsets.set(mod, 0);
+    detuneOffsets.set(body, 0);
   } else if (params.kind === 'bass-synth') {
     const osc1 = ctx.createOscillator();
     osc1.type = params.waveform;
@@ -119,6 +132,8 @@ export function scheduleInstrumentNote(
       startTime + Math.max(0.08, decay * 0.85)
     );
     oscList.push(osc1, sub);
+    detuneOffsets.set(osc1, 0);
+    detuneOffsets.set(sub, 0);
   } else {
     // Poly Synth or Warm Pad: dual detuned oscillators
     const osc1 = ctx.createOscillator();
@@ -129,6 +144,8 @@ export function scheduleInstrumentNote(
     osc2.frequency.setValueAtTime(freq, startTime);
     osc1.detune.setValueAtTime(-params.detune * 0.5, startTime);
     osc2.detune.setValueAtTime(params.detune * 0.5, startTime);
+    detuneOffsets.set(osc1, -params.detune * 0.5);
+    detuneOffsets.set(osc2, params.detune * 0.5);
 
     const oscMix = ctx.createGain();
     oscMix.gain.value = 0.62;
@@ -152,10 +169,76 @@ export function scheduleInstrumentNote(
     oscList.push(osc1, osc2);
   }
 
-  filter.connect(env);
-  env.connect(destination);
-
+  // Apply MIDI Clip Automation curves when present
   const stopTime = noteEnd + release + 0.06;
+
+  if (modulation?.pitchBendCurve && modulation.pitchBendCurve.length > 0) {
+    const curve = modulation.pitchBendCurve;
+    oscList.forEach((osc) => {
+      const baseDetune = detuneOffsets.get(osc) ?? 0;
+      osc.detune.setValueAtTime(baseDetune + curve[0].cents, startTime);
+      for (let i = 1; i < curve.length; i++) {
+        osc.detune.linearRampToValueAtTime(
+          baseDetune + curve[i].cents,
+          startTime + Math.max(0.001, curve[i].timeOffsetSec)
+        );
+      }
+    });
+  }
+
+  if (modulation?.vibratoDepthCents && modulation.vibratoDepthCents > 2) {
+    const lfo = ctx.createOscillator();
+    lfo.type = 'sine';
+    lfo.frequency.setValueAtTime(5.6, startTime);
+    const lfoGain = ctx.createGain();
+    lfoGain.gain.setValueAtTime(modulation.vibratoDepthCents, startTime);
+    lfo.connect(lfoGain);
+    oscList.forEach((osc) => lfoGain.connect(osc.detune));
+    lfo.start(startTime);
+    lfo.stop(stopTime);
+  }
+
+  if (modulation?.filterCurve && modulation.filterCurve.length > 0) {
+    const fc = modulation.filterCurve;
+    const baseCut = Math.max(120, Math.min(12000, params.cutoff));
+    filter.frequency.cancelScheduledValues(startTime);
+    filter.frequency.setValueAtTime(
+      Math.max(90, Math.min(18000, baseCut * fc[0].multiplier)),
+      startTime
+    );
+    for (let i = 1; i < fc.length; i++) {
+      filter.frequency.linearRampToValueAtTime(
+        Math.max(90, Math.min(18000, baseCut * fc[i].multiplier)),
+        startTime + Math.max(0.001, fc[i].timeOffsetSec)
+      );
+    }
+  }
+
+  let outputNode: AudioNode = env;
+  if (modulation?.expressionCurve && modulation.expressionCurve.length > 0) {
+    const exprGain = ctx.createGain();
+    const ec = modulation.expressionCurve;
+    exprGain.gain.setValueAtTime(Math.max(0.02, Math.min(1.25, ec[0].gain)), startTime);
+    for (let i = 1; i < ec.length; i++) {
+      exprGain.gain.linearRampToValueAtTime(
+        Math.max(0.02, Math.min(1.25, ec[i].gain)),
+        startTime + Math.max(0.001, ec[i].timeOffsetSec)
+      );
+    }
+    env.connect(exprGain);
+    outputNode = exprGain;
+  }
+
+  if (typeof modulation?.pan === 'number' && Math.abs(modulation.pan) > 0.02) {
+    const panner = ctx.createStereoPanner();
+    panner.pan.setValueAtTime(Math.max(-1, Math.min(1, modulation.pan)), startTime);
+    outputNode.connect(panner);
+    outputNode = panner;
+  }
+
+  filter.connect(env);
+  outputNode.connect(destination);
+
   oscList.forEach((osc) => {
     osc.start(startTime);
     osc.stop(stopTime);

@@ -149,7 +149,7 @@ private:
         }
 
         std::string pending;
-        char chunk[4096];
+        char chunk[65536];
         size_t n = 0;
 
         while (running_.load() && readChunkFromStdinPipe(chunk, sizeof(chunk), n)) {
@@ -248,8 +248,27 @@ private:
             }
             if (cmd == "process_audio") {
                 std::vector<float> inL, inR;
-                if (req.contains("left") && req["left"].is_array()) inL = req["left"].get<std::vector<float>>();
-                if (req.contains("right") && req["right"].is_array()) inR = req["right"].get<std::vector<float>>();
+                auto decodeFloatB64 = [](const std::string& b64, std::vector<float>& dst) {
+                    if (b64.empty()) return;
+                    juce::MemoryOutputStream mos;
+                    if (juce::Base64::convertFromBase64(mos, juce::String::fromUTF8(b64.c_str()))) {
+                        const size_t count = mos.getDataSize() / sizeof(float);
+                        dst.resize(count);
+                        if (count > 0) {
+                            std::memcpy(dst.data(), mos.getData(), count * sizeof(float));
+                        }
+                    }
+                };
+                if (req.contains("leftB64") && req["leftB64"].is_string()) {
+                    decodeFloatB64(req["leftB64"].get<std::string>(), inL);
+                } else if (req.contains("left") && req["left"].is_array()) {
+                    inL = req["left"].get<std::vector<float>>();
+                }
+                if (req.contains("rightB64") && req["rightB64"].is_string()) {
+                    decodeFloatB64(req["rightB64"].get<std::string>(), inR);
+                } else if (req.contains("right") && req["right"].is_array()) {
+                    inR = req["right"].get<std::vector<float>>();
+                }
                 return engine_->processBlock(
                     req.value("instanceId", 0),
                     req.value("numFrames", 512),
@@ -258,7 +277,8 @@ private:
                     req.value("midi", nlohmann::json::array()),
                     req.value("samplePos", 0.0),
                     req.value("bpm", 120.0),
-                    req.value("isPlaying", false));
+                    req.value("isPlaying", false),
+                    req.value("binaryAudio", false));
             }
             if (cmd == "open_editor") {
                 return engine_->openEditor(req.value("instanceId", 0));

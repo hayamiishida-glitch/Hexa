@@ -48,16 +48,6 @@ void PluginEditorWindow::closeButtonPressed() {
 // ============================================================================
 AudioHostEngine::AudioHostEngine() {
     formatManager_.addDefaultFormats();
-
-    audioInNode_ = graph_.addNode(
-        std::make_unique<juce::AudioProcessorGraph::AudioGraphIOProcessor>(
-            juce::AudioProcessorGraph::AudioGraphIOProcessor::audioInputNode));
-    audioOutNode_ = graph_.addNode(
-        std::make_unique<juce::AudioProcessorGraph::AudioGraphIOProcessor>(
-            juce::AudioProcessorGraph::AudioGraphIOProcessor::audioOutputNode));
-    midiInNode_ = graph_.addNode(
-        std::make_unique<juce::AudioProcessorGraph::AudioGraphIOProcessor>(
-            juce::AudioProcessorGraph::AudioGraphIOProcessor::midiInputNode));
 }
 
 AudioHostEngine::~AudioHostEngine() {
@@ -68,12 +58,12 @@ bool AudioHostEngine::initializeAudio(std::string& errorOut) {
     std::lock_guard<std::mutex> lock(engineMutex_);
     if (audioInitialized_) return true;
 
+    // Initialize AudioDeviceManager solely for audio device discovery/preferences.
+    // Plugin DSP runs synchronously on the host IPC path synced to Hexa's Web Audio clock,
+    // never concurrently on a hardware audio thread.
     const juce::String err = deviceManager_.initialiseWithDefaultDevices(2, 2);
     if (err.isNotEmpty()) {
-        // Still allow headless plugin loading/processing (e.g. CI or systems without audio device)
         errorOut = err.toStdString();
-        graph_.setPlayConfigDetails(2, 2, sampleRate_, blockSize_);
-        graph_.prepareToPlay(sampleRate_, blockSize_);
         return false;
     }
 
@@ -82,68 +72,37 @@ bool AudioHostEngine::initializeAudio(std::string& errorOut) {
         blockSize_ = device->getCurrentBufferSizeSamples() > 0 ? device->getCurrentBufferSizeSamples() : 512;
     }
 
-    graph_.setPlayConfigDetails(2, 2, sampleRate_, blockSize_);
-    graph_.prepareToPlay(sampleRate_, blockSize_);
-    graphPlayer_.setProcessor(&graph_);
-    deviceManager_.addAudioCallback(&graphPlayer_);
+    deviceManager_.closeAudioDevice();
     audioInitialized_ = true;
     return true;
 }
 
 void AudioHostEngine::shutdown() {
-    // Close any open native plugin editors first on the message thread
-    for (auto& kv : instances_) {
+    std::map<int, std::shared_ptr<HostedPluginEntry>> toDestroy;
+    {
+        std::lock_guard<std::mutex> lock(engineMutex_);
+        toDestroy.swap(instances_);
+        if (audioInitialized_) {
+            deviceManager_.closeAudioDevice();
+            audioInitialized_ = false;
+        }
+    }
+
+    for (auto& kv : toDestroy) {
+        if (!kv.second) continue;
         kv.second->editorWindow.reset();
+        std::lock_guard<std::mutex> procLock(kv.second->processMutex);
+        if (kv.second->processor) {
+            kv.second->processor->releaseResources();
+            kv.second->processor.reset();
+        }
     }
-
-    if (audioInitialized_) {
-        deviceManager_.removeAudioCallback(&graphPlayer_);
-        graphPlayer_.setProcessor(nullptr);
-        deviceManager_.closeAudioDevice();
-        audioInitialized_ = false;
-    }
-
-    instances_.clear();
-    graph_.clear();
 }
 
-void AudioHostEngine::rebuildGraphConnections() {
-    for (const auto& conn : graph_.getConnections()) {
-        graph_.removeConnection(conn);
-    }
-
-    if (!audioOutNode_) return;
-
-    for (const auto& kv : instances_) {
-        const auto& entry = kv.second;
-        if (!entry || !entry->graphNode) continue;
-
-        auto* proc = entry->graphNode->getProcessor();
-        if (!proc) continue;
-
-        const int outCh = std::min(2, proc->getTotalNumOutputChannels());
-        for (int ch = 0; ch < outCh; ++ch) {
-            graph_.addConnection({
-                { entry->graphNode->nodeID, ch },
-                { audioOutNode_->nodeID, ch }
-            });
-        }
-
-        if (entry->isInstrument && midiInNode_) {
-            graph_.addConnection({
-                { midiInNode_->nodeID, juce::AudioProcessorGraph::midiChannelIndex },
-                { entry->graphNode->nodeID, juce::AudioProcessorGraph::midiChannelIndex }
-            });
-        } else if (audioInNode_) {
-            const int inCh = std::min(2, proc->getTotalNumInputChannels());
-            for (int ch = 0; ch < inCh; ++ch) {
-                graph_.addConnection({
-                    { audioInNode_->nodeID, ch },
-                    { entry->graphNode->nodeID, ch }
-                });
-            }
-        }
-    }
+std::shared_ptr<HostedPluginEntry> AudioHostEngine::findEntry(int instanceId) const {
+    std::lock_guard<std::mutex> lock(engineMutex_);
+    auto it = instances_.find(instanceId);
+    return it != instances_.end() ? it->second : nullptr;
 }
 
 nlohmann::json AudioHostEngine::getStatus() const {
@@ -159,6 +118,12 @@ nlohmann::json AudioHostEngine::getStatus() const {
     if (auto* dev = deviceManager_.getCurrentAudioDevice()) {
         deviceName = dev->getName().toStdString();
         deviceType = dev->getTypeName().toStdString();
+    }
+
+    size_t loadedCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(engineMutex_);
+        loadedCount = instances_.size();
     }
 
     return {
@@ -182,7 +147,7 @@ nlohmann::json AudioHostEngine::getStatus() const {
         { "audioDeviceType", deviceType },
         { "sampleRate", sampleRate_ },
         { "blockSize", blockSize_ },
-        { "loadedCount", static_cast<int>(instances_.size()) }
+        { "loadedCount", static_cast<int>(loadedCount) }
     };
 }
 
@@ -344,27 +309,29 @@ nlohmann::json AudioHostEngine::loadPlugin(const std::string& filePath,
     const std::string vendor = desc->manufacturerName.toStdString();
     const std::string fmtName = desc->pluginFormatName.toStdString();
 
+    plugin->setNonRealtime(false);
     plugin->setRateAndBufferSizeDetails(sr, bs);
     plugin->prepareToPlay(sr, bs);
 
     const auto paramsJson = serializePluginParams(plugin.get());
 
-    auto entry = std::make_unique<HostedPluginEntry>();
-    entry->instanceId = nextInstanceId_++;
+    auto entry = std::make_shared<HostedPluginEntry>();
     entry->filePath = filePath;
     entry->format = fmtName;
     entry->name = name;
     entry->vendor = vendor;
     entry->isInstrument = isInstrument;
     entry->hasEditor = hasEditor;
+    entry->preparedSampleRate = sr;
+    entry->preparedBlockSize = bs;
+    entry->processor = std::move(plugin);
 
-    const int assignedId = entry->instanceId;
-    entry->graphNode = graph_.addNode(std::move(plugin));
-
+    int assignedId = 0;
     {
         std::lock_guard<std::mutex> lock(engineMutex_);
-        instances_[assignedId] = std::move(entry);
-        rebuildGraphConnections();
+        assignedId = nextInstanceId_++;
+        entry->instanceId = assignedId;
+        instances_[assignedId] = entry;
     }
 
     return {
@@ -382,39 +349,53 @@ nlohmann::json AudioHostEngine::loadPlugin(const std::string& filePath,
 }
 
 nlohmann::json AudioHostEngine::unloadPlugin(int instanceId) {
-    std::lock_guard<std::mutex> lock(engineMutex_);
-    auto it = instances_.find(instanceId);
-    if (it == instances_.end()) {
-        return { { "ok", false }, { "error", "Plugin instance not found." } };
+    std::shared_ptr<HostedPluginEntry> entry;
+    {
+        std::lock_guard<std::mutex> lock(engineMutex_);
+        auto it = instances_.find(instanceId);
+        if (it == instances_.end()) {
+            return { { "ok", false }, { "error", "Plugin instance not found." } };
+        }
+        entry = it->second;
+        instances_.erase(it);
     }
-    it->second->editorWindow.reset();
-    if (it->second->graphNode) {
-        graph_.removeNode(it->second->graphNode->nodeID);
+
+    if (entry) {
+        entry->editorWindow.reset();
+        std::lock_guard<std::mutex> procLock(entry->processMutex);
+        if (entry->processor) {
+            entry->processor->releaseResources();
+            entry->processor.reset();
+        }
     }
-    instances_.erase(it);
-    rebuildGraphConnections();
     return { { "ok", true } };
 }
 
 nlohmann::json AudioHostEngine::getParams(int instanceId) {
-    std::lock_guard<std::mutex> lock(engineMutex_);
-    auto it = instances_.find(instanceId);
-    if (it == instances_.end() || !it->second->graphNode) {
+    auto entry = findEntry(instanceId);
+    if (!entry) {
+        return { { "ok", false }, { "params", nlohmann::json::array() } };
+    }
+    std::lock_guard<std::mutex> procLock(entry->processMutex);
+    if (!entry->processor) {
         return { { "ok", false }, { "params", nlohmann::json::array() } };
     }
     return {
         { "ok", true },
-        { "params", serializePluginParams(it->second->graphNode->getProcessor()) }
+        { "params", serializePluginParams(entry->processor.get()) }
     };
 }
 
 nlohmann::json AudioHostEngine::setParam(int instanceId, int paramId, double normalizedValue) {
-    std::lock_guard<std::mutex> lock(engineMutex_);
-    auto it = instances_.find(instanceId);
-    if (it == instances_.end() || !it->second->graphNode) {
+    auto entry = findEntry(instanceId);
+    if (!entry) {
         return { { "ok", false }, { "error", "Plugin instance not found." } };
     }
-    auto* proc = it->second->graphNode->getProcessor();
+    std::lock_guard<std::mutex> procLock(entry->processMutex);
+    auto* proc = entry->processor.get();
+    if (!proc) {
+        return { { "ok", false }, { "error", "Plugin instance not found." } };
+    }
     const auto& params = proc->getParameters();
     if (paramId < 0 || paramId >= params.size()) {
         return { { "ok", false }, { "error", "Parameter ID out of range." } };
@@ -425,18 +406,18 @@ nlohmann::json AudioHostEngine::setParam(int instanceId, int paramId, double nor
 }
 
 nlohmann::json AudioHostEngine::sendMidi(int instanceId, const nlohmann::json& eventsJson) {
-    auto it = instances_.find(instanceId);
-    if (it == instances_.end() || !it->second->graphNode) {
+    auto entry = findEntry(instanceId);
+    if (!entry || !entry->processor) {
         return { { "ok", false }, { "error", "Plugin instance not found." } };
     }
     if (eventsJson.is_array()) {
-        std::lock_guard<std::mutex> midiLock(it->second->midiMutex);
+        std::lock_guard<std::mutex> midiLock(entry->midiMutex);
         for (const auto& ev : eventsJson) {
             const int delta = std::max(0, ev.value("deltaFrames", 0));
             const uint8_t status = static_cast<uint8_t>(std::clamp(ev.value("status", 0), 0, 255));
             const uint8_t data1 = static_cast<uint8_t>(std::clamp(ev.value("data1", 0), 0, 127));
             const uint8_t data2 = static_cast<uint8_t>(std::clamp(ev.value("data2", 0), 0, 127));
-            it->second->pendingMidi.addEvent(juce::MidiMessage(status, data1, data2), delta);
+            entry->pendingMidi.addEvent(juce::MidiMessage(status, data1, data2), delta);
         }
     }
     return { { "ok", true } };
@@ -449,31 +430,44 @@ nlohmann::json AudioHostEngine::processBlock(int instanceId,
                                              const nlohmann::json& midiJson,
                                              double,
                                              double,
-                                             bool) {
-    auto it = instances_.find(instanceId);
-    if (it == instances_.end() || !it->second->graphNode) {
+                                             bool,
+                                             bool binaryAudio) {
+    auto entry = findEntry(instanceId);
+    if (!entry) {
         return { { "ok", false }, { "error", "Plugin instance not found." } };
     }
 
-    auto* proc = it->second->graphNode->getProcessor();
+    std::lock_guard<std::mutex> procLock(entry->processMutex);
+    auto* proc = entry->processor.get();
+    if (!proc) {
+        return { { "ok", false }, { "error", "Plugin instance not found." } };
+    }
+
     const int n = std::clamp(numFrames, 1, 8192);
+    if (n > entry->preparedBlockSize) {
+        proc->prepareToPlay(entry->preparedSampleRate, n);
+        entry->preparedBlockSize = n;
+    }
+
     const int numCh = std::max(2, std::max(proc->getTotalNumInputChannels(), proc->getTotalNumOutputChannels()));
     juce::AudioBuffer<float> buf(numCh, n);
     buf.clear();
 
     for (int i = 0; i < n && i < static_cast<int>(inL.size()); ++i) {
-        buf.setSample(0, i, inL[static_cast<size_t>(i)]);
+        const float s = inL[static_cast<size_t>(i)];
+        buf.setSample(0, i, std::isfinite(s) ? s : 0.0f);
     }
     if (numCh > 1) {
         for (int i = 0; i < n && i < static_cast<int>(inR.size()); ++i) {
-            buf.setSample(1, i, inR[static_cast<size_t>(i)]);
+            const float s = inR[static_cast<size_t>(i)];
+            buf.setSample(1, i, std::isfinite(s) ? s : 0.0f);
         }
     }
 
     juce::MidiBuffer midi;
     {
-        std::lock_guard<std::mutex> midiLock(it->second->midiMutex);
-        midi.swapWith(it->second->pendingMidi);
+        std::lock_guard<std::mutex> midiLock(entry->midiMutex);
+        midi.swapWith(entry->pendingMidi);
     }
     if (midiJson.is_array()) {
         for (const auto& ev : midiJson) {
@@ -487,11 +481,28 @@ nlohmann::json AudioHostEngine::processBlock(int instanceId,
 
     proc->processBlock(buf, midi);
 
+    auto sanitize = [](float s) -> float {
+        if (!std::isfinite(s)) return 0.0f;
+        return std::clamp(s, -4.0f, 4.0f);
+    };
+
     std::vector<float> outL(static_cast<size_t>(n));
     std::vector<float> outR(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
-        outL[static_cast<size_t>(i)] = buf.getSample(0, i);
-        outR[static_cast<size_t>(i)] = numCh > 1 ? buf.getSample(1, i) : outL[static_cast<size_t>(i)];
+        const float l = sanitize(buf.getSample(0, i));
+        const float r = numCh > 1 ? sanitize(buf.getSample(1, i)) : l;
+        outL[static_cast<size_t>(i)] = l;
+        outR[static_cast<size_t>(i)] = r;
+    }
+
+    if (binaryAudio) {
+        const size_t byteLen = outL.size() * sizeof(float);
+        return {
+            { "ok", true },
+            { "frames", n },
+            { "leftB64", juce::Base64::toBase64(outL.data(), byteLen).toStdString() },
+            { "rightB64", juce::Base64::toBase64(outR.data(), byteLen).toStdString() }
+        };
     }
 
     return {
@@ -503,12 +514,11 @@ nlohmann::json AudioHostEngine::processBlock(int instanceId,
 }
 
 nlohmann::json AudioHostEngine::openEditor(int instanceId) {
-    auto it = instances_.find(instanceId);
-    if (it == instances_.end() || !it->second->graphNode) {
+    auto entry = findEntry(instanceId);
+    if (!entry || !entry->processor) {
         return { { "ok", false }, { "error", "Plugin instance not found." } };
     }
 
-    auto* entry = it->second.get();
     if (entry->editorWindow) {
         entry->editorWindow->setVisible(true);
         entry->editorWindow->setAlwaysOnTop(true);
@@ -527,7 +537,7 @@ nlohmann::json AudioHostEngine::openEditor(int instanceId) {
         };
     }
 
-    auto* proc = entry->graphNode->getProcessor();
+    auto* proc = entry->processor.get();
     if (!proc || !proc->hasEditor()) {
         return { { "ok", false }, { "error", "This plugin does not expose a native editor GUI." } };
     }
@@ -545,10 +555,8 @@ nlohmann::json AudioHostEngine::openEditor(int instanceId) {
         editor,
         [this, closedId]() {
             juce::MessageManager::callAsync([this, closedId]() {
-                std::lock_guard<std::mutex> lock(engineMutex_);
-                auto found = instances_.find(closedId);
-                if (found != instances_.end() && found->second) {
-                    found->second->editorWindow.reset();
+                if (auto found = findEntry(closedId)) {
+                    found->editorWindow.reset();
                 }
             });
         });
@@ -561,22 +569,25 @@ nlohmann::json AudioHostEngine::openEditor(int instanceId) {
 }
 
 nlohmann::json AudioHostEngine::closeEditor(int instanceId) {
-    auto it = instances_.find(instanceId);
-    if (it == instances_.end()) {
+    auto entry = findEntry(instanceId);
+    if (!entry) {
         return { { "ok", false }, { "error", "Plugin instance not found." } };
     }
-    it->second->editorWindow.reset();
+    entry->editorWindow.reset();
     return { { "ok", true } };
 }
 
 nlohmann::json AudioHostEngine::getState(int instanceId) {
-    std::lock_guard<std::mutex> lock(engineMutex_);
-    auto it = instances_.find(instanceId);
-    if (it == instances_.end() || !it->second->graphNode) {
+    auto entry = findEntry(instanceId);
+    if (!entry) {
+        return { { "ok", false }, { "stateBase64", "" } };
+    }
+    std::lock_guard<std::mutex> procLock(entry->processMutex);
+    if (!entry->processor) {
         return { { "ok", false }, { "stateBase64", "" } };
     }
     juce::MemoryBlock block;
-    it->second->graphNode->getProcessor()->getStateInformation(block);
+    entry->processor->getStateInformation(block);
     const juce::String b64 = juce::Base64::toBase64(block.getData(), block.getSize());
     return {
         { "ok", true },
@@ -585,16 +596,19 @@ nlohmann::json AudioHostEngine::getState(int instanceId) {
 }
 
 nlohmann::json AudioHostEngine::setState(int instanceId, const std::string& stateBase64) {
-    std::lock_guard<std::mutex> lock(engineMutex_);
-    auto it = instances_.find(instanceId);
-    if (it == instances_.end() || !it->second->graphNode) {
+    auto entry = findEntry(instanceId);
+    if (!entry) {
+        return { { "ok", false }, { "error", "Plugin instance not found." } };
+    }
+    std::lock_guard<std::mutex> procLock(entry->processMutex);
+    if (!entry->processor) {
         return { { "ok", false }, { "error", "Plugin instance not found." } };
     }
     juce::MemoryOutputStream mos;
     if (!juce::Base64::convertFromBase64(mos, juce::String::fromUTF8(stateBase64.c_str()))) {
         return { { "ok", false }, { "error", "Invalid base64 plugin state." } };
     }
-    it->second->graphNode->getProcessor()->setStateInformation(mos.getData(), static_cast<int>(mos.getDataSize()));
+    entry->processor->setStateInformation(mos.getData(), static_cast<int>(mos.getDataSize()));
     return { { "ok", true } };
 }
 
@@ -654,7 +668,6 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
     if (auto* dev = deviceManager_.getCurrentAudioDevice()) {
         sampleRate_ = dev->getCurrentSampleRate();
         blockSize_ = dev->getCurrentBufferSizeSamples();
-        graph_.prepareToPlay(sampleRate_, blockSize_);
     }
 
     return listAudioDevices();
@@ -667,9 +680,8 @@ bool AudioHostEngine::runSelfTest(std::string& summaryOut) {
         if (i > 0) fmtList += ",";
         fmtList += formatManager_.getFormat(i)->getName().toStdString();
     }
-    summaryOut = "HEXA_NATIVE_HOST_SELF_TEST_OK formats=" + fmtList +
-                 " graphNodes=" + std::to_string(graph_.getNumNodes());
-    return numFormats > 0 && graph_.getNumNodes() >= 2;
+    summaryOut = "HEXA_NATIVE_HOST_SELF_TEST_OK formats=" + fmtList;
+    return numFormats > 0;
 }
 
 } // namespace hexa
