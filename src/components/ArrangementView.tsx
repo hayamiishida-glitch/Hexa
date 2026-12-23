@@ -289,6 +289,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   const [expandedTrackIds, setExpandedTrackIds] = useState<Record<string, boolean>>({});
   const [openAutoLanesByTrack, setOpenAutoLanesByTrack] = useState<Record<string, AutomationParamId[]>>({});
   const [draggingTrackId, setDraggingTrackId] = useState<string | null>(null);
+  const [armedDragTrackId, setArmedDragTrackId] = useState<string | null>(null);
   const [trackDropIndicator, setTrackDropIndicator] = useState<{
     targetTrackId: string | null;
     position: 'before' | 'after' | 'into';
@@ -306,13 +307,17 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
       setDragOverTrackId(null);
       setFileDropPreview(null);
       setDraggingTrackId(null);
+      setArmedDragTrackId(null);
       setTrackDropIndicator(null);
     };
+    const clearArm = () => setArmedDragTrackId(null);
     window.addEventListener('dragend', clearDrag);
     window.addEventListener('drop', clearDrag);
+    window.addEventListener('pointerup', clearArm);
     return () => {
       window.removeEventListener('dragend', clearDrag);
       window.removeEventListener('drop', clearDrag);
+      window.removeEventListener('pointerup', clearArm);
     };
   }, []);
 
@@ -1792,11 +1797,32 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                 <div
                   key={track.id}
                   data-track-header={track.id}
-                  draggable={Boolean(onMoveTrack) && editingTrackId !== track.id}
-                  onDragStart={(e) => {
-                    if (!onMoveTrack) return;
+                  draggable={Boolean(onMoveTrack) && editingTrackId !== track.id && armedDragTrackId === track.id}
+                  onPointerDownCapture={(e) => {
                     const target = e.target as HTMLElement | null;
-                    if (target?.closest('input, button, select, textarea')) {
+                    const blocked = Boolean(
+                      target?.closest('input, button, select, textarea, [role="slider"], [data-no-track-drag]')
+                    );
+                    const allow = Boolean(onMoveTrack) && editingTrackId !== track.id && !blocked;
+                    e.currentTarget.draggable = allow;
+                    setArmedDragTrackId(allow ? track.id : null);
+                  }}
+                  onMouseDownCapture={(e) => {
+                    const target = e.target as HTMLElement | null;
+                    const blocked = Boolean(
+                      target?.closest('input, button, select, textarea, [role="slider"], [data-no-track-drag]')
+                    );
+                    const allow = Boolean(onMoveTrack) && editingTrackId !== track.id && !blocked;
+                    e.currentTarget.draggable = allow;
+                    if (!allow) setArmedDragTrackId(null);
+                  }}
+                  onDragStart={(e) => {
+                    if (!onMoveTrack || armedDragTrackId !== track.id) {
+                      e.preventDefault();
+                      return;
+                    }
+                    const target = e.target as HTMLElement | null;
+                    if (target?.closest('input, button, select, textarea, [role="slider"], [data-no-track-drag]')) {
                       e.preventDefault();
                       return;
                     }
@@ -1804,7 +1830,9 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                     e.dataTransfer.effectAllowed = 'move';
                     setDraggingTrackId(track.id);
                   }}
-                  onDragEnd={() => {
+                  onDragEnd={(e) => {
+                    e.currentTarget.draggable = false;
+                    setArmedDragTrackId(null);
                     setDraggingTrackId(null);
                     setTrackDropIndicator(null);
                   }}
@@ -2063,44 +2091,20 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                       >
                         <Activity size={11} />
                       </button>
-                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                       {track.type === 'audio' && (
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            triggerAudioUpload(track.id);
-                          }}
-                          className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
-                          title="Import audio to this track"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          <Upload size={11} />
-                        </button>
-                      )}
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDuplicateTrack(track.id);
-                        }}
-                        className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
-                        title="Duplicate track"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        <Copy size={11} />
-                      </button>
-                      </div>
-                      {project.tracks.length > 1 && (
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteTrack(track.id);
-                          }}
-                          className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
-                          title="Delete track"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          <Trash2 size={11} />
-                        </button>
+                        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              triggerAudioUpload(track.id);
+                            }}
+                            className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                            title="Import audio to this track"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <Upload size={11} />
+                          </button>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -2195,6 +2199,20 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                         max={1.2}
                         step={0.01}
                         value={track.volume}
+                        draggable={false}
+                        data-no-track-drag="true"
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          setArmedDragTrackId(null);
+                        }}
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          setArmedDragTrackId(null);
+                        }}
+                        onDragStart={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }}
                         onClick={(e) => e.stopPropagation()}
                         onContextMenu={(e) => {
                           if (!onRequestAddAutomation) return;
@@ -2272,6 +2290,20 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                           max={1}
                           step={0.02}
                           value={track.pan}
+                          draggable={false}
+                          data-no-track-drag="true"
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            setArmedDragTrackId(null);
+                          }}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            setArmedDragTrackId(null);
+                          }}
+                          onDragStart={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
                           onChange={(e) => onUpdateTrack(track.id, { pan: parseFloat(e.target.value) })}
                           onDoubleClick={() => onUpdateTrack(track.id, { pan: 0 })}
                           onContextMenu={(e) => {

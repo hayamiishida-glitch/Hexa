@@ -223,8 +223,15 @@ export default function App() {
   historyRef.current = history;
   const selectedTrackIdRef = useRef(selectedTrackId);
   selectedTrackIdRef.current = selectedTrackId;
+  const selectedTrackIdsRef = useRef(selectedTrackIds);
+  selectedTrackIdsRef.current = selectedTrackIds;
   const selectedClipIdRef = useRef(selectedClipId);
   selectedClipIdRef.current = selectedClipId;
+  const selectedClipIdsRef = useRef(selectedClipIds);
+  selectedClipIdsRef.current = selectedClipIds;
+  const lastSelectedObjectRef = useRef<'clip' | 'track'>(
+    selectedClipId ? 'clip' : 'track'
+  );
   const playheadRef = useRef(playheadBeat);
   playheadRef.current = playheadBeat;
   const isRecordingRef = useRef(isRecording);
@@ -836,6 +843,52 @@ export default function App() {
     setPlayheadBeat(0);
   }, [stopRecordingSession]);
 
+  const handleTransportStop = useCallback(() => {
+    if (isRecordingRef.current) {
+      stopRecordingSession();
+    }
+    if (isPlaying) {
+      audioEngine.pause();
+      setIsPlaying(false);
+      return;
+    }
+    audioEngine.stop();
+    setPlayheadBeat(0);
+  }, [isPlaying, stopRecordingSession]);
+
+  const handleJumpToStart = useCallback(() => {
+    if (isRecordingRef.current) {
+      stopRecordingSession();
+    }
+    audioEngine.setPlayheadBeat(0);
+    setPlayheadBeat(0);
+  }, [stopRecordingSession]);
+
+  const handleJumpToEnd = useCallback(() => {
+    if (isRecordingRef.current) {
+      stopRecordingSession();
+    }
+    const proj = projectRef.current;
+    const beatsPerBar = proj.timeSignature[0] || 4;
+    let furthestClipEnd = 0;
+    for (const tr of proj.tracks) {
+      for (const c of tr.clips) {
+        const end = c.startBeat + c.durationBeats;
+        if (end > furthestClipEnd) furthestClipEnd = end;
+      }
+    }
+    const endBeat = Math.max(
+      proj.totalBars * beatsPerBar,
+      Math.ceil(furthestClipEnd / beatsPerBar) * beatsPerBar
+    );
+    if (isPlaying) {
+      audioEngine.pause();
+      setIsPlaying(false);
+    }
+    audioEngine.setPlayheadBeat(endBeat);
+    setPlayheadBeat(endBeat);
+  }, [isPlaying, stopRecordingSession]);
+
   const handleToggleRecord = useCallback(async () => {
     if (isStartingRecordRef.current) return;
     audioEngine.ensureContext();
@@ -1379,27 +1432,107 @@ export default function App() {
     [mutateProject, showToast]
   );
 
+  const cloneTrackForDuplication = (src: Track): Track => {
+    const newId = uid('trk');
+    return {
+      ...src,
+      id: newId,
+      name: `${src.name} Copy`,
+      effects: {
+        ...src.effects,
+        eq: {
+          ...src.effects.eq,
+          extraBands: src.effects.eq.extraBands?.map((b) => ({ ...b, id: uid('eq') })),
+        },
+        drive: { ...src.effects.drive },
+        compressor: { ...src.effects.compressor },
+        delay: { ...src.effects.delay },
+        reverb: { ...src.effects.reverb },
+        reverse: src.effects.reverse ? { ...src.effects.reverse } : undefined,
+        chain: src.effects.chain ? [...src.effects.chain] : undefined,
+      },
+      sends: src.sends
+        ? {
+            reverb: { ...src.sends.reverb },
+            delay: { ...src.sends.delay },
+          }
+        : undefined,
+      automation: src.automation?.map((lane) => ({
+        ...lane,
+        id: uid('auto'),
+        points: lane.points.map((pt) => ({ ...pt, id: uid('apt') })),
+      })),
+      clips: src.clips.map((c) => ({
+        ...c,
+        id: uid('clip'),
+        trackId: newId,
+        notes: c.notes?.map((n) => ({ ...n, id: uid('n') })),
+      })),
+    };
+  };
+
   const handleDuplicateTrack = useCallback(
     (trackId: string) => {
+      let createdId: string | null = null;
       mutateProject((p) => {
-        const src = p.tracks.find((tr) => tr.id === trackId);
-        if (!src) return p;
-        const newId = uid('trk');
-        const copy: Track = {
-          ...src,
-          id: newId,
-          name: `${src.name} Copy`,
-          clips: src.clips.map((c) => ({ ...c, id: uid('clip'), trackId: newId })),
-        };
         const idx = p.tracks.findIndex((t) => t.id === trackId);
+        if (idx === -1) return p;
+        const copy = cloneTrackForDuplication(p.tracks[idx]);
+        createdId = copy.id;
         const tracks = [...p.tracks];
         tracks.splice(idx + 1, 0, copy);
-        setSelectedTrackId(newId);
         return { ...p, tracks };
       });
+      if (createdId) {
+        lastSelectedObjectRef.current = 'track';
+        setSelectedTrackId(createdId);
+        setSelectedTrackIds([createdId]);
+        setSelectedClipId(null);
+        setSelectedClipIds([]);
+      }
     },
     [mutateProject]
   );
+
+  const handleDuplicateSelectedTracks = useCallback(() => {
+    const rawIds =
+      selectedTrackIdsRef.current.length > 0
+        ? selectedTrackIdsRef.current
+        : selectedTrackIdRef.current
+        ? [selectedTrackIdRef.current]
+        : [];
+    const targetSet = new Set(rawIds);
+    if (targetSet.size === 0) return;
+
+    const createdIds: string[] = [];
+    mutateProject((p) => {
+      const nextTracks: Track[] = [];
+      let changed = false;
+      for (const tr of p.tracks) {
+        nextTracks.push(tr);
+        if (targetSet.has(tr.id)) {
+          const copy = cloneTrackForDuplication(tr);
+          createdIds.push(copy.id);
+          nextTracks.push(copy);
+          changed = true;
+        }
+      }
+      return changed ? { ...p, tracks: nextTracks } : p;
+    });
+
+    if (createdIds.length > 0) {
+      lastSelectedObjectRef.current = 'track';
+      setSelectedTrackIds(createdIds);
+      setSelectedTrackId(createdIds[createdIds.length - 1]);
+      setSelectedClipId(null);
+      setSelectedClipIds([]);
+      showToast(
+        createdIds.length === 1
+          ? 'Duplicated track'
+          : `Duplicated ${createdIds.length} tracks`
+      );
+    }
+  }, [mutateProject, showToast]);
 
   const handleAddClip = useCallback(
     (trackId: string, startBeat: number, durationBeats?: number) => {
@@ -1420,8 +1553,11 @@ export default function App() {
           tr.id === trackId ? { ...tr, clips: [...tr.clips, newClip] } : tr
         ),
       }));
+      lastSelectedObjectRef.current = 'clip';
       setSelectedTrackId(trackId);
+      setSelectedTrackIds([trackId]);
       setSelectedClipId(newClip.id);
+      setSelectedClipIds([newClip.id]);
       setDockTab('editor');
     },
     [mutateProject]
@@ -1576,26 +1712,70 @@ export default function App() {
   }, [mutateProject, selectedClipId, selectedTrackId, showToast]);
 
   const handleDuplicateClip = useCallback(() => {
-    if (!selectedTrackId || !selectedClipId) return;
+    const selIds = new Set(
+      selectedClipIdsRef.current.length > 0
+        ? selectedClipIdsRef.current
+        : selectedClipIdRef.current
+        ? [selectedClipIdRef.current]
+        : []
+    );
+    if (selIds.size === 0) return false;
+
+    const createdIds: string[] = [];
+    let primaryTrackId: string | null = null;
     mutateProject((p) => {
-      const track = p.tracks.find((t) => t.id === selectedTrackId);
-      const clip = track?.clips.find((c) => c.id === selectedClipId);
-      if (!track || !clip) return p;
-      const copy: TimelineClip = {
-        ...clip,
-        id: uid('clip'),
-        startBeat: clip.startBeat + clip.durationBeats,
-        notes: clip.notes?.map((n) => ({ ...n, id: uid('n') })),
-      };
-      setSelectedClipId(copy.id);
-      return {
-        ...p,
-        tracks: p.tracks.map((tr) =>
-          tr.id === selectedTrackId ? { ...tr, clips: [...tr.clips, copy] } : tr
-        ),
-      };
+      let changed = false;
+      const tracks = p.tracks.map((tr) => {
+        const copies: TimelineClip[] = [];
+        for (const c of tr.clips) {
+          if (!selIds.has(c.id)) continue;
+          const copy: TimelineClip = {
+            ...c,
+            id: uid('clip'),
+            startBeat: c.startBeat + c.durationBeats,
+            notes: c.notes?.map((n) => ({ ...n, id: uid('n') })),
+          };
+          copies.push(copy);
+          createdIds.push(copy.id);
+          primaryTrackId = tr.id;
+          changed = true;
+        }
+        return copies.length > 0 ? { ...tr, clips: [...tr.clips, ...copies] } : tr;
+      });
+      return changed ? { ...p, tracks } : p;
     });
-  }, [mutateProject, selectedClipId, selectedTrackId]);
+
+    if (createdIds.length > 0) {
+      lastSelectedObjectRef.current = 'clip';
+      if (primaryTrackId) setSelectedTrackId(primaryTrackId);
+      setSelectedClipIds(createdIds);
+      setSelectedClipId(createdIds[createdIds.length - 1]);
+      showToast(
+        createdIds.length === 1 ? 'Duplicated clip' : `Duplicated ${createdIds.length} clips`
+      );
+      return true;
+    }
+    return false;
+  }, [mutateProject, showToast]);
+
+  const handleDuplicateSelectedObject = useCallback(() => {
+    if (lastSelectedObjectRef.current === 'clip') {
+      const selSet = new Set(
+        selectedClipIdsRef.current.length > 0
+          ? selectedClipIdsRef.current
+          : selectedClipIdRef.current
+          ? [selectedClipIdRef.current]
+          : []
+      );
+      const hasValidClip =
+        selSet.size > 0 &&
+        projectRef.current.tracks.some((tr) => tr.clips.some((c) => selSet.has(c.id)));
+      if (hasValidClip && handleDuplicateClip()) {
+        return;
+      }
+    }
+    handleDuplicateSelectedTracks();
+  }, [handleDuplicateClip, handleDuplicateSelectedTracks]);
 
   const handleDeleteClip = useCallback(() => {
     const idsToDelete = new Set(
@@ -2681,7 +2861,7 @@ export default function App() {
       }
       if ((e.metaKey || e.ctrlKey) && key === 'd') {
         e.preventDefault();
-        handleDuplicateClip();
+        handleDuplicateSelectedObject();
         return;
       }
       if (e.key === 'Escape') {
@@ -2689,6 +2869,7 @@ export default function App() {
         setSelectedNoteIds([]);
         setSelectedClipId(null);
         setSelectedClipIds([]);
+        lastSelectedObjectRef.current = 'track';
         return;
       }
       if (e.code === 'Space') {
@@ -2764,6 +2945,7 @@ export default function App() {
     handleCutNotes,
     handleDeleteClip,
     handleDuplicateClip,
+    handleDuplicateSelectedObject,
     handlePasteClip,
     handlePasteNotes,
     handleQuantizeAction,
@@ -2944,7 +3126,9 @@ export default function App() {
           }
         }}
         onTogglePlay={handleTogglePlay}
-        onStop={handleStop}
+        onStop={handleTransportStop}
+        onJumpToStart={handleJumpToStart}
+        onJumpToEnd={handleJumpToEnd}
         onToggleRecord={handleToggleRecord}
         onToggleLoop={() =>
           mutateProject((p) => ({ ...p, loopEnabled: !p.loopEnabled }), false)
@@ -3003,7 +3187,7 @@ export default function App() {
           aria-hidden={!prefs.showBrowser}
           className="shrink-0 overflow-hidden will-change-[width,opacity]"
           style={{
-            width: prefs.showBrowser ? 224 : 0,
+            width: prefs.showBrowser ? 240 : 0,
             opacity: prefs.showBrowser ? 1 : 0,
             pointerEvents: prefs.showBrowser ? 'auto' : 'none',
             transition:
@@ -3011,7 +3195,7 @@ export default function App() {
           }}
         >
           <div
-            className="w-56 h-full flex flex-col will-change-transform"
+            className="w-60 h-full flex flex-col will-change-transform"
             style={{
               transform: prefs.showBrowser ? 'translate3d(0, 0, 0)' : 'translate3d(-18px, 0, 0)',
               transition: 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
@@ -3071,15 +3255,18 @@ export default function App() {
           </div>
         </div>
 
-        {/* Sleek Edge Arrow Handle to Collapse / Expand Side Bar */}
+        {/* Dedicated Edge Arrow Rail to Collapse / Expand Side Bar (never overlaps track content) */}
         <div
-          className="relative w-0 z-40 shrink-0 flex items-center"
-          style={{ pointerEvents: 'none' }}
+          className="relative w-4 z-30 shrink-0 flex items-center justify-center border-r"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+          }}
         >
           <button
             type="button"
             onClick={() => setPrefs((p) => ({ ...p, showBrowser: !p.showBrowser }))}
-            className="pointer-events-auto flex items-center justify-center w-4 h-12 rounded-r-md border border-l-0 shadow-md cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+            className="flex items-center justify-center w-full h-12 rounded-r-md border border-l-0 shadow-sm cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               borderColor: 'var(--border-strong)',
@@ -3115,10 +3302,12 @@ export default function App() {
             trackLevelsStereo={meters.trackLevelsStereo}
             inputLevel={meters.inputLevel}
             onSelectTracks={(trackIds, primaryId) => {
+              lastSelectedObjectRef.current = 'track';
               setSelectedTrackIds(trackIds);
               setSelectedTrackId(primaryId);
             }}
             onSetSelectedClips={(clipIds, primaryTrackId, primaryClipId) => {
+              lastSelectedObjectRef.current = clipIds.length > 0 ? 'clip' : 'track';
               setSelectedClipIds(clipIds);
               setSelectedClipId(primaryClipId ?? (clipIds[clipIds.length - 1] || null));
               if (primaryTrackId !== undefined && primaryTrackId !== null) {
@@ -3126,6 +3315,7 @@ export default function App() {
               }
             }}
             onSelectTrack={(id) => {
+              lastSelectedObjectRef.current = 'track';
               setSelectedTrackId(id);
               setSelectedTrackIds(id ? [id] : []);
               if (!id) {
@@ -3162,6 +3352,7 @@ export default function App() {
               }
             }}
             onSelectClip={(tid, cid, opts) => {
+              lastSelectedObjectRef.current = cid ? 'clip' : 'track';
               setSelectedTrackId(tid);
               setSelectedTrackIds([tid]);
               if (!cid) {
@@ -3174,6 +3365,7 @@ export default function App() {
                   const exists = prev.includes(cid);
                   const next = exists ? prev.filter((id) => id !== cid) : [...prev, cid];
                   setSelectedClipId(next[next.length - 1] || null);
+                  lastSelectedObjectRef.current = next.length > 0 ? 'clip' : 'track';
                   return next;
                 });
               } else {
@@ -3182,6 +3374,7 @@ export default function App() {
               }
             }}
             onOpenClipEditor={(tid, cid) => {
+              lastSelectedObjectRef.current = 'clip';
               setSelectedTrackId(tid);
               setSelectedTrackIds([tid]);
               setSelectedClipId(cid);
@@ -3445,7 +3638,11 @@ export default function App() {
                         masterPeakL={meters.masterPeakL}
                         masterPeakR={meters.masterPeakR}
                         masterMuted={masterMuted}
-                        onSelectTrack={setSelectedTrackId}
+                        onSelectTrack={(id) => {
+                          lastSelectedObjectRef.current = 'track';
+                          setSelectedTrackId(id);
+                          setSelectedTrackIds(id ? [id] : []);
+                        }}
                         onUpdateTrack={handleUpdateTrack}
                         onUpdateSends={handleUpdateSendBuses}
                         onUpdateMaster={handleUpdateMasterEffects}

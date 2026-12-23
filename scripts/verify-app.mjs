@@ -173,10 +173,10 @@ const distAssetsDir = path.join(rootDir, 'dist', 'assets');
 if (fs.existsSync(distAssetsDir)) {
   const assetFiles = fs.readdirSync(distAssetsDir);
   const woff2Files = assetFiles.filter((f) => f.endsWith('.woff2'));
-  const hasJakarta = woff2Files.some((f) => f.toLowerCase().includes('plus-jakarta-sans'));
-  const hasMono = woff2Files.some((f) => f.toLowerCase().includes('jetbrains-mono'));
-  if (hasJakarta && hasMono) {
-    pass(`Offline fonts bundled (${woff2Files.length} .woff2 files: Plus Jakarta Sans & JetBrains Mono)`);
+  const hasInter = woff2Files.some((f) => f.toLowerCase().includes('inter'));
+  const hasMono = woff2Files.some((f) => f.toLowerCase().includes('ibm-plex-mono'));
+  if (hasInter && hasMono) {
+    pass(`Offline fonts bundled (${woff2Files.length} .woff2 files: Inter & IBM Plex Mono)`);
   } else {
     fail(`Missing offline font bundles in dist/assets (found ${woff2Files.length} .woff2 files)`);
   }

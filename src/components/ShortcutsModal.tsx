@@ -48,7 +48,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: ['Ctrl', 'C'], label: 'Copy Selected Clip(s) or Notes' },
       { keys: ['Ctrl', 'V'], label: 'Paste Clip(s) or Notes at Playhead' },
       { keys: ['Ctrl', 'U'], label: 'Quantize Selected MIDI Notes or Clips' },
-      { keys: ['Ctrl', 'D'], label: 'Duplicate Selected Clip' },
+      { keys: ['Ctrl', 'D'], label: 'Duplicate Selected Clip or Track' },
       { keys: ['Ctrl', 'Z'], label: 'Undo Last Edit' },
       { keys: ['Ctrl', 'Shift', 'Z'], label: 'Redo Edit' },
       { keys: ['Alt', 'Drag'], label: 'Drag Clips / Notes Freely (Bypass Snap)' },

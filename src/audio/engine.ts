@@ -1684,19 +1684,33 @@ class DawAudioEngine {
     buf: Float32Array<ArrayBuffer>,
     gainScale = 1
   ): { peak: number; rms: number } {
-    if (!analyser) return { peak: 0, rms: 0 };
+    if (!analyser || !this.ctx || this.ctx.state !== 'running') return { peak: 0, rms: 0 };
     analyser.getFloatTimeDomainData(buf);
+    const len = buf.length;
+    if (len === 0) return { peak: 0, rms: 0 };
+
+    // Remove any constant DC bias from dynamics/biquad/waveshaper chains
+    let sum = 0;
+    for (let i = 0; i < len; i++) {
+      sum += buf[i];
+    }
+    const mean = sum / len;
+
     let max = 0;
     let sumSq = 0;
-    const len = buf.length;
     for (let i = 0; i < len; i++) {
-      const s = buf[i];
+      const s = buf[i] - mean;
       const a = s < 0 ? -s : s;
       if (a > max) max = a;
       sumSq += s * s;
     }
+
     const peak = Math.min(1.4, max * gainScale);
-    const rms = Math.min(1.4, Math.sqrt(sumSq / Math.max(1, len)) * gainScale);
+    const rms = Math.min(1.4, Math.sqrt(sumSq / len) * gainScale);
+    // Gate sub-audible compressor/reverb numerical noise floor (~ -56 dB)
+    if (peak < 0.0016 && rms < 0.0012) {
+      return { peak: 0, rms: 0 };
+    }
     return { peak, rms };
   }
 

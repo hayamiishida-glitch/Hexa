@@ -116,12 +116,17 @@ export function createImpulseResponse(
 }
 
 export function createDriveCurve(amount: number): Float32Array<ArrayBuffer> {
-  const samples = 512;
+  const samples = 513;
   const ab = new ArrayBuffer(samples * 4);
   const curve = new Float32Array(ab);
   const k = Math.max(0.01, amount) * 28;
+  const mid = (samples - 1) / 2;
   for (let i = 0; i < samples; i++) {
-    const x = (i * 2) / samples - 1;
+    if (i === mid) {
+      curve[i] = 0;
+      continue;
+    }
+    const x = (i * 2) / (samples - 1) - 1;
     curve[i] = ((1 + k) * x) / (1 + k * Math.abs(x));
   }
   return curve;

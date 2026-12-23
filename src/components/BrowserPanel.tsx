@@ -318,7 +318,7 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
 
   return (
     <aside
-      className="w-60 shrink-0 border-r flex flex-col overflow-hidden select-none h-full"
+      className="w-full border-r flex flex-col overflow-hidden select-none h-full"
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border-subtle)',

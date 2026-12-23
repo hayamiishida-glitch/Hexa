@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import {
   Play,
+  Pause,
   Square,
   Circle,
   SkipBack,
+  SkipForward,
   Repeat,
   Upload,
   SlidersHorizontal,
@@ -68,6 +70,8 @@ interface TransportBarProps {
   onWindowMaximize?: () => void;
   onTogglePlay: () => void;
   onStop: () => void;
+  onJumpToStart: () => void;
+  onJumpToEnd: () => void;
   onToggleRecord: () => void;
   onToggleLoop: () => void;
   onToggleMetronome: () => void;
@@ -105,6 +109,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onWindowMaximize,
   onTogglePlay,
   onStop,
+  onJumpToStart,
+  onJumpToEnd,
   onToggleRecord,
   onToggleLoop,
   onToggleMetronome,
@@ -287,7 +293,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
               className="w-5 h-5 rounded-[5px] object-cover shrink-0 border border-white/10"
             />
             <span
-              className="text-[15px] font-bold tracking-tight whitespace-nowrap"
+              className="text-[15px] font-semibold tracking-[-0.025em] whitespace-nowrap"
               style={{ color: 'var(--text-primary)' }}
             >
               Hexa
@@ -509,24 +515,38 @@ export const TransportBar: React.FC<TransportBarProps> = ({
 
       {/* Center Zone: Primary Transport + Clock + BPM */}
       <div className="flex items-center gap-2.5 shrink-0">
-        {/* Transport buttons */}
+        {/* Transport buttons: Start, Stop, Play/Pause, End, Record */}
         <div
-          className="flex items-center p-0.5 rounded-md border"
+          role="group"
+          aria-label="Transport controls"
+          className="flex items-center gap-0.5 p-0.5 rounded-md border"
           style={{
             backgroundColor: 'var(--bg-sunken)',
             borderColor: 'var(--border-subtle)',
           }}
         >
           <button
-            onClick={onStop}
+            type="button"
+            onClick={onJumpToStart}
             className="p-1.5 rounded hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-            title="Return to start (Enter)"
-            aria-label="Return to start"
+            title="Go to start of project"
+            aria-label="Go to start of project"
             style={{ color: 'var(--text-secondary)' }}
           >
-            <SkipBack size={14} />
+            <SkipBack size={13.5} />
           </button>
           <button
+            type="button"
+            onClick={onStop}
+            className="p-1.5 rounded hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+            title={isPlaying || isRecording ? 'Stop playback' : 'Return to start (Enter)'}
+            aria-label="Stop"
+            style={{ color: isPlaying || isRecording ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+          >
+            <Square size={11.5} fill="currentColor" />
+          </button>
+          <button
+            type="button"
             onClick={onTogglePlay}
             className="p-1.5 rounded transition-colors cursor-pointer"
             title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
@@ -536,9 +556,25 @@ export const TransportBar: React.FC<TransportBarProps> = ({
               color: isPlaying ? 'var(--accent-contrast)' : 'var(--text-primary)',
             }}
           >
-            {isPlaying ? <Square size={13} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
+            {isPlaying ? <Pause size={13.5} fill="currentColor" /> : <Play size={13.5} fill="currentColor" />}
           </button>
           <button
+            type="button"
+            onClick={onJumpToEnd}
+            className="p-1.5 rounded hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+            title="Go to end of project"
+            aria-label="Go to end of project"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <SkipForward size={13.5} />
+          </button>
+          <span
+            aria-hidden="true"
+            className="h-3.5 w-px mx-0.5"
+            style={{ backgroundColor: 'var(--border-subtle)' }}
+          />
+          <button
+            type="button"
             onClick={onToggleRecord}
             className="p-1.5 rounded hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
             title="Record armed or selected track (R)"
@@ -597,7 +633,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           <div className="relative">
             <button
               onClick={() => setShowKeyMenu((v) => !v)}
-              className="flex items-center gap-1 px-1.5 py-1 rounded hover:bg-[var(--bg-hover)] text-[11.5px] font-mono font-semibold whitespace-nowrap cursor-pointer transition-colors"
+              className="flex items-center gap-1 px-1.5 py-1 rounded hover:bg-[var(--bg-hover)] text-[11.5px] font-mono font-medium tracking-[-0.015em] whitespace-nowrap cursor-pointer transition-colors"
               style={{
                 color: activeKey.source === 'marker' ? '#b3a6f7' : 'var(--text-primary)',
               }}
@@ -698,21 +734,21 @@ export const TransportBar: React.FC<TransportBarProps> = ({
 
         {/* Position & Time Display */}
         <div
-          className="hidden sm:flex items-center gap-3 px-2.5 py-1 rounded-md border font-mono"
+          className="hidden sm:flex items-center gap-2.5 px-2.5 py-1 rounded-md border font-mono"
           style={{
             backgroundColor: 'var(--bg-sunken)',
             borderColor: 'var(--border-subtle)',
           }}
         >
           <span
-            className="text-[13px] font-semibold tabular-nums tracking-tight whitespace-nowrap"
+            className="text-[13px] font-semibold tracking-[0.01em] tabular-nums whitespace-nowrap"
             style={{ color: 'var(--text-primary)' }}
             title="Bars.Beats.Sixteenths"
           >
             {formatBarBeatTick(playheadBeat, beatsPerBar)}
           </span>
           <span
-            className="text-[11px] tabular-nums whitespace-nowrap"
+            className="text-[11px] font-medium tabular-nums whitespace-nowrap"
             style={{ color: 'var(--text-muted)' }}
           >
             {formatTimeMMSS(currentSec)}
@@ -740,7 +776,10 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             className="w-10 bg-transparent text-right font-mono text-[13px] font-semibold tabular-nums outline-none"
             style={{ color: 'var(--text-primary)' }}
           />
-          <span className="text-[11px] whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
+          <span
+            className="text-[9.5px] font-semibold uppercase tracking-[0.08em] whitespace-nowrap"
+            style={{ color: 'var(--text-muted)' }}
+          >
             BPM
           </span>
           <span
@@ -755,7 +794,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
               onTimeSigChange([n, d]);
             }}
             aria-label="Time signature"
-            className="bg-transparent font-mono text-[12px] outline-none cursor-pointer"
+            className="bg-transparent font-mono text-[12px] font-medium outline-none cursor-pointer"
             style={{ color: 'var(--text-secondary)' }}
           >
             <option value="4/4" style={{ backgroundColor: 'var(--bg-surface)' }}>4/4</option>
