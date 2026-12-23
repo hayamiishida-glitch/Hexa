@@ -51,9 +51,13 @@ import {
   transposePitchBetweenKeys,
 } from './utils/theory';
 import {
+  deleteProjectFromLibrary,
+  listLibraryProjects,
   loadPrefsFromStorage,
+  loadProjectFromLibrary,
   loadProjectFromStorage,
   savePrefsToStorage,
+  saveProjectToLibrary,
   saveProjectToStorage,
 } from './utils/storage';
 import { audioEngine, MeterSnapshot } from './audio/engine';
@@ -68,7 +72,10 @@ import { MasterOutputBar } from './components/MasterOutputBar';
 import { CustomizeModal, PrefTab } from './components/CustomizeModal';
 import { ExportModal } from './components/ExportModal';
 import { ProjectModal } from './components/ProjectModal';
+import { SplashScreen } from './components/SplashScreen';
+import { StartupPage } from './components/StartupPage';
 
+const APP_VERSION_FALLBACK = '0.2.0-alpha.1';
 const MIN_BOTTOM_DOCK_HEIGHT = 348;
 const MAX_BOTTOM_DOCK_HEIGHT = 600;
 
@@ -97,6 +104,9 @@ export default function App() {
 
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(
     () => project.tracks[0]?.id || null
+  );
+  const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>(() =>
+    project.tracks[0]?.id ? [project.tracks[0].id] : []
   );
   const [selectedClipId, setSelectedClipId] = useState<string | null>(
     () => project.tracks[0]?.clips[0]?.id || null
@@ -146,6 +156,11 @@ export default function App() {
   const [isWindowMinimized, setIsWindowMinimized] = useState(false);
   const [isWindowMaximized, setIsWindowMaximized] = useState(false);
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
+  const [showSplash, setShowSplash] = useState(true);
+  const [showStartupPage, setShowStartupPage] = useState(false);
+  const [hasOpenedWorkspace, setHasOpenedWorkspace] = useState(false);
+  const [libraryProjects, setLibraryProjects] = useState<HexaSavedProjectEntry[]>([]);
+  const [storageConfig, setStorageConfig] = useState<HexaStorageConfig | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [appDragKind, setAppDragKind] = useState<Exclude<DragItemKind, 'none'> | null>(null);
 
@@ -203,7 +218,14 @@ export default function App() {
   useEffect(() => {
     if (window.hexaWindow?.isDesktop) {
       window.hexaWindow.isMaximized().then((m) => setIsWindowMaximized(Boolean(m))).catch(() => {});
-      return window.hexaWindow.onMaximizeChange((m) => setIsWindowMaximized(Boolean(m)));
+      const offMax = window.hexaWindow.onMaximizeChange((m) => setIsWindowMaximized(Boolean(m)));
+      const offClose = window.hexaWindow.onCloseRequested?.(() => {
+        setShowCloseConfirm(true);
+      });
+      return () => {
+        offMax?.();
+        offClose?.();
+      };
     }
     const onFsChange = () => {
       setIsWindowMaximized(Boolean(document.fullscreenElement));
@@ -211,6 +233,39 @@ export default function App() {
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
+
+  const refreshLibraryProjects = useCallback(async () => {
+    try {
+      const list = await listLibraryProjects();
+      setLibraryProjects(list);
+    } catch {
+      // Ignore refresh failure
+    }
+    if (window.hexaStorage) {
+      try {
+        const cfg = await window.hexaStorage.getConfig();
+        setStorageConfig(cfg);
+      } catch {
+        // Ignore config read failure
+      }
+    }
+  }, []);
+
+  const handleSaveCurrentProjectToLibrary = useCallback(async () => {
+    const snap = projectRef.current;
+    saveProjectToStorage(snap);
+    const res = await saveProjectToLibrary(snap);
+    await refreshLibraryProjects();
+    if (res.ok) {
+      showToast(
+        window.hexaStorage
+          ? `Saved "${snap.name}" to Hexa Studio/Projects`
+          : `Saved "${snap.name}" to Hexa Studio library`
+      );
+    } else {
+      showToast(res.error || 'Could not save project file');
+    }
+  }, [refreshLibraryProjects, showToast]);
 
   // Subscribe to GitHub Releases desktop updater when running inside Electron
   useEffect(() => {
@@ -1084,14 +1139,39 @@ export default function App() {
           .filter((tr) => tr.id !== trackId)
           .map((tr) => (tr.groupId === trackId ? { ...tr, groupId: null } : tr));
         if (selectedTrackId === trackId) {
-          setSelectedTrackId(remaining[0]?.id || null);
+          const nextId = remaining[0]?.id || null;
+          setSelectedTrackId(nextId);
+          setSelectedTrackIds(nextId ? [nextId] : []);
           setSelectedClipId(remaining[0]?.clips[0]?.id || null);
           setSelectedClipIds(remaining[0]?.clips[0]?.id ? [remaining[0].clips[0].id] : []);
+        } else {
+          setSelectedTrackIds((prev) => prev.filter((id) => id !== trackId));
         }
         return { ...p, tracks: remaining };
       });
     },
     [mutateProject, selectedTrackId]
+  );
+
+  const handleDeleteSelectedTracks = useCallback(
+    (trackIds: string[]) => {
+      if (trackIds.length === 0) return;
+      const dropSet = new Set(trackIds);
+      mutateProject((p) => {
+        const remaining = p.tracks
+          .filter((tr) => !dropSet.has(tr.id))
+          .map((tr) => (tr.groupId && dropSet.has(tr.groupId) ? { ...tr, groupId: null } : tr));
+        if (remaining.length === 0) return p;
+        const nextId = remaining[0]?.id || null;
+        setSelectedTrackId(nextId);
+        setSelectedTrackIds(nextId ? [nextId] : []);
+        setSelectedClipId(remaining[0]?.clips[0]?.id || null);
+        setSelectedClipIds(remaining[0]?.clips[0]?.id ? [remaining[0].clips[0].id] : []);
+        return { ...p, tracks: remaining };
+      });
+      showToast(`Deleted ${trackIds.length} tracks`);
+    },
+    [mutateProject, showToast]
   );
 
   const handleDuplicateTrack = useCallback(
@@ -1411,19 +1491,29 @@ export default function App() {
 
   const handleQuickSave = useCallback(async () => {
     saveProjectToStorage(projectRef.current);
+    const libRes = await saveProjectToLibrary(projectRef.current);
+    await refreshLibraryProjects();
     if (savedFileHandleRef.current) {
       try {
         const writable = await savedFileHandleRef.current.createWritable();
         await writable.write(JSON.stringify({ ...projectRef.current, updatedAt: Date.now() }, null, 2));
         await writable.close();
-        showToast('Saved changes to file');
+        showToast('Saved changes to file & Hexa Studio');
         return;
       } catch {
-        // Fallback to localStorage confirmation if handle permissions lapsed
+        // Fallback to local library confirmation if handle permissions lapsed
       }
     }
-    showToast('Project saved');
-  }, [showToast]);
+    if (libRes.ok) {
+      showToast(
+        window.hexaStorage
+          ? `Saved "${projectRef.current.name}" to Hexa Studio/Projects`
+          : `Saved "${projectRef.current.name}" to Hexa Studio library`
+      );
+    } else {
+      showToast('Project saved locally');
+    }
+  }, [refreshLibraryProjects, showToast]);
 
   const handleImportAudioFile = useCallback(
     async (trackId: string | null, file: File, startBeat?: number) => {
@@ -2146,9 +2236,16 @@ export default function App() {
         updateAvailable={
           updateState?.status === 'available' || updateState?.status === 'downloaded'
         }
-        appVersion={updateState?.currentVersion}
+        appVersion={updateState?.currentVersion || APP_VERSION_FALLBACK}
         onOpenExport={() => setShowExport(true)}
         onOpenProjectMenu={() => setShowProject(true)}
+        onOpenStartScreen={() => {
+          void refreshLibraryProjects();
+          setShowStartupPage(true);
+        }}
+        onSaveProject={() => {
+          void handleSaveCurrentProjectToLibrary();
+        }}
         onImportAudio={() => globalAudioFileRef.current?.click()}
       />
 
@@ -2216,6 +2313,7 @@ export default function App() {
             project={project}
             prefs={prefs}
             selectedTrackId={selectedTrackId}
+            selectedTrackIds={selectedTrackIds}
             selectedClipId={selectedClipId}
             selectedClipIds={selectedClipIds}
             playheadBeat={playheadBeat}
@@ -2224,8 +2322,20 @@ export default function App() {
             trackLevels={meters.tracks}
             trackLevelsStereo={meters.trackLevelsStereo}
             inputLevel={meters.inputLevel}
+            onSelectTracks={(trackIds, primaryId) => {
+              setSelectedTrackIds(trackIds);
+              setSelectedTrackId(primaryId);
+            }}
+            onSetSelectedClips={(clipIds, primaryTrackId, primaryClipId) => {
+              setSelectedClipIds(clipIds);
+              setSelectedClipId(primaryClipId ?? (clipIds[clipIds.length - 1] || null));
+              if (primaryTrackId !== undefined && primaryTrackId !== null) {
+                setSelectedTrackId(primaryTrackId);
+              }
+            }}
             onSelectTrack={(id) => {
               setSelectedTrackId(id);
+              setSelectedTrackIds(id ? [id] : []);
               if (!id) {
                 setSelectedClipId(null);
                 setSelectedClipIds([]);
@@ -2261,6 +2371,7 @@ export default function App() {
             }}
             onSelectClip={(tid, cid, opts) => {
               setSelectedTrackId(tid);
+              setSelectedTrackIds([tid]);
               if (!cid) {
                 setSelectedClipId(null);
                 setSelectedClipIds([]);
@@ -2280,6 +2391,7 @@ export default function App() {
             }}
             onOpenClipEditor={(tid, cid) => {
               setSelectedTrackId(tid);
+              setSelectedTrackIds([tid]);
               setSelectedClipId(cid);
               setSelectedClipIds([cid]);
               setPrefs((p) => ({ ...p, showBottomDock: true }));
@@ -2304,6 +2416,7 @@ export default function App() {
             }}
             onUpdateTrack={handleUpdateTrack}
             onDeleteTrack={handleDeleteTrack}
+            onDeleteSelectedTracks={handleDeleteSelectedTracks}
             onDuplicateTrack={handleDuplicateTrack}
             onMoveTrack={handleMoveTrack}
             onAddClip={handleAddClip}
@@ -2478,6 +2591,7 @@ export default function App() {
                         onNoteOn={(pitch) => triggerNoteOn(pitch, 0.82)}
                         onNoteOff={(pitch) => triggerNoteOff(pitch)}
                         onAddAutomation={handleRequestAddAutomation}
+                        onNotify={showToast}
                       />
                     )}
                     {dockTab === 'effects' && (
@@ -2489,6 +2603,7 @@ export default function App() {
                         onUpdateTrackEffects={handleUpdateTrackEffects}
                         onUpdateMasterEffects={handleUpdateMasterEffects}
                         onAddAutomation={handleRequestAddAutomation}
+                        onNotify={showToast}
                       />
                     )}
                     {dockTab === 'mixer' && (
@@ -2642,22 +2757,32 @@ export default function App() {
             return { ok: Boolean(res?.ok), error: res?.error };
           }}
           onChange={(patch) => setPrefs((p) => ({ ...p, ...patch }))}
-          onClose={() => setShowCustomize(false)}
+          onClose={() => {
+            setShowCustomize(false);
+            void refreshLibraryProjects();
+          }}
         />
       )}
       {showExport && <ExportModal project={project} onClose={() => setShowExport(false)} />}
       {showProject && (
         <ProjectModal
           project={project}
+          onSaveToLibrary={handleSaveCurrentProjectToLibrary}
           onNewBlank={() => {
             handleStop();
             const fresh = createBlankProject();
             projectRef.current = fresh;
             historyRef.current = { past: [], future: [] };
             setProject(fresh);
-            setSelectedTrackId(fresh.tracks[0]?.id || null);
-            setSelectedClipId(fresh.tracks[0]?.clips[0]?.id || null);
+            const firstTrack = fresh.tracks[0]?.id || null;
+            setSelectedTrackId(firstTrack);
+            setSelectedTrackIds(firstTrack ? [firstTrack] : []);
+            const firstClip = fresh.tracks[0]?.clips[0]?.id || null;
+            setSelectedClipId(firstClip);
+            setSelectedClipIds(firstClip ? [firstClip] : []);
             setHistory({ past: [], future: [] });
+            setHasOpenedWorkspace(true);
+            setShowStartupPage(false);
             showToast('Created new blank project');
           }}
           onLoadStarter={() => {
@@ -2666,9 +2791,15 @@ export default function App() {
             projectRef.current = demo;
             historyRef.current = { past: [], future: [] };
             setProject(demo);
-            setSelectedTrackId(demo.tracks[0]?.id || null);
-            setSelectedClipId(demo.tracks[0]?.clips[0]?.id || null);
+            const firstTrack = demo.tracks[0]?.id || null;
+            setSelectedTrackId(firstTrack);
+            setSelectedTrackIds(firstTrack ? [firstTrack] : []);
+            const firstClip = demo.tracks[0]?.clips[0]?.id || null;
+            setSelectedClipId(firstClip);
+            setSelectedClipIds(firstClip ? [firstClip] : []);
             setHistory({ past: [], future: [] });
+            setHasOpenedWorkspace(true);
+            setShowStartupPage(false);
             showToast('Loaded starter demo session');
           }}
           onImportJson={(loaded) => {
@@ -2676,9 +2807,15 @@ export default function App() {
             projectRef.current = loaded;
             historyRef.current = { past: [], future: [] };
             setProject(loaded);
-            setSelectedTrackId(loaded.tracks[0]?.id || null);
-            setSelectedClipId(loaded.tracks[0]?.clips[0]?.id || null);
+            const firstTrack = loaded.tracks[0]?.id || null;
+            setSelectedTrackId(firstTrack);
+            setSelectedTrackIds(firstTrack ? [firstTrack] : []);
+            const firstClip = loaded.tracks[0]?.clips[0]?.id || null;
+            setSelectedClipId(firstClip);
+            setSelectedClipIds(firstClip ? [firstClip] : []);
             setHistory({ past: [], future: [] });
+            setHasOpenedWorkspace(true);
+            setShowStartupPage(false);
             showToast(`Opened ${loaded.name}`);
           }}
           onClose={() => setShowProject(false)}
@@ -2757,49 +2894,147 @@ export default function App() {
         </div>
       )}
 
-      {/* macOS-style Close Window Confirmation Sheet */}
+      {/* Startup Hub Page */}
+      {!showSplash && showStartupPage && (
+        <StartupPage
+          projects={libraryProjects}
+          storageConfig={storageConfig}
+          appVersion={updateState?.currentVersion || APP_VERSION_FALLBACK}
+          hasActiveProject={hasOpenedWorkspace}
+          activeProjectName={project.name}
+          onReturnToActive={() => setShowStartupPage(false)}
+          onCreateBlank={() => {
+            handleStop();
+            const fresh = createBlankProject();
+            projectRef.current = fresh;
+            historyRef.current = { past: [], future: [] };
+            setProject(fresh);
+            const firstTrack = fresh.tracks[0]?.id || null;
+            setSelectedTrackId(firstTrack);
+            setSelectedTrackIds(firstTrack ? [firstTrack] : []);
+            const firstClip = fresh.tracks[0]?.clips[0]?.id || null;
+            setSelectedClipId(firstClip);
+            setSelectedClipIds(firstClip ? [firstClip] : []);
+            setHistory({ past: [], future: [] });
+            setHasOpenedWorkspace(true);
+            setShowStartupPage(false);
+            showToast('Created new blank project');
+          }}
+          onOpenStarter={() => {
+            handleStop();
+            const demo = createStarterProject();
+            projectRef.current = demo;
+            historyRef.current = { past: [], future: [] };
+            setProject(demo);
+            const firstTrack = demo.tracks[0]?.id || null;
+            setSelectedTrackId(firstTrack);
+            setSelectedTrackIds(firstTrack ? [firstTrack] : []);
+            const firstClip = demo.tracks[0]?.clips[0]?.id || null;
+            setSelectedClipId(firstClip);
+            setSelectedClipIds(firstClip ? [firstClip] : []);
+            setHistory({ past: [], future: [] });
+            setHasOpenedWorkspace(true);
+            setShowStartupPage(false);
+            showToast('Loaded starter demo session');
+          }}
+          onOpenProject={async (entry) => {
+            const res = await loadProjectFromLibrary(entry);
+            if (!res.ok || !res.project) {
+              showToast(res.error || `Could not open "${entry.name}"`);
+              return;
+            }
+            const loaded = res.project;
+            handleStop();
+            projectRef.current = loaded;
+            historyRef.current = { past: [], future: [] };
+            setProject(loaded);
+            const firstTrack = loaded.tracks[0]?.id || null;
+            setSelectedTrackId(firstTrack);
+            setSelectedTrackIds(firstTrack ? [firstTrack] : []);
+            const firstClip = loaded.tracks[0]?.clips[0]?.id || null;
+            setSelectedClipId(firstClip);
+            setSelectedClipIds(firstClip ? [firstClip] : []);
+            setHistory({ past: [], future: [] });
+            setHasOpenedWorkspace(true);
+            setShowStartupPage(false);
+            showToast(`Opened "${loaded.name}"`);
+          }}
+          onDeleteProject={async (entry) => {
+            const res = await deleteProjectFromLibrary(entry);
+            await refreshLibraryProjects();
+            showToast(res.ok ? `Deleted "${entry.name}"` : res.error || `Could not delete "${entry.name}"`);
+          }}
+          onImportProjectFile={(loaded) => {
+            handleStop();
+            projectRef.current = loaded;
+            historyRef.current = { past: [], future: [] };
+            setProject(loaded);
+            const firstTrack = loaded.tracks[0]?.id || null;
+            setSelectedTrackId(firstTrack);
+            setSelectedTrackIds(firstTrack ? [firstTrack] : []);
+            const firstClip = loaded.tracks[0]?.clips[0]?.id || null;
+            setSelectedClipId(firstClip);
+            setSelectedClipIds(firstClip ? [firstClip] : []);
+            setHistory({ past: [], future: [] });
+            setHasOpenedWorkspace(true);
+            setShowStartupPage(false);
+            showToast(`Opened "${loaded.name}"`);
+          }}
+          onOpenStorageSettings={() => {
+            setCustomizeTab('storage');
+            setShowCustomize(true);
+          }}
+          onOpenFolder={(kind) => {
+            window.hexaStorage?.openFolder(kind).catch(() => {});
+          }}
+        />
+      )}
+
+      {/* Ableton-style Startup Loading Splash Screen */}
+      {showSplash && (
+        <SplashScreen
+          appVersion={updateState?.currentVersion || APP_VERSION_FALLBACK}
+          onComplete={({ projects, storageConfig: cfg }) => {
+            setLibraryProjects(projects);
+            if (cfg) setStorageConfig(cfg);
+            setShowSplash(false);
+            setShowStartupPage(true);
+          }}
+        />
+      )}
+
+      {/* Close Window Confirmation Dialog (Save & Quit / Quit / Cancel) */}
       {showCloseConfirm && (
         <div
           className="fixed inset-0 z-[150] flex items-center justify-center p-4 backdrop-blur-sm"
-          style={{ backgroundColor: 'rgba(0, 0, 0, 0.55)' }}
+          style={{ backgroundColor: 'rgba(0, 0, 0, 0.58)' }}
           onClick={() => setShowCloseConfirm(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-xs rounded-2xl border p-5 text-center shadow-2xl select-none"
+            className="w-full max-w-sm rounded-2xl border p-5 text-center shadow-2xl select-none"
             style={{
-              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 94%, transparent)',
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 95%, transparent)',
               borderColor: 'var(--border-strong)',
-              boxShadow: '0 24px 60px rgba(0, 0, 0, 0.6)',
+              boxShadow: '0 24px 60px rgba(0, 0, 0, 0.62)',
             }}
           >
-            <div className="text-[14px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Close “{project.name}”?
+            <div className="text-[14.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Quit Hexa Studio?
             </div>
-            <p className="text-[12px] mt-1.5" style={{ color: 'var(--text-muted)' }}>
-              Your latest changes will be saved automatically before closing.
+            <p className="text-[12px] mt-1.5 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              Do you want to save <span style={{ color: 'var(--text-primary)' }}>“{project.name}”</span> before quitting?
             </p>
-            <div className="flex items-center gap-2 mt-4">
+            <div className="flex flex-col gap-2 mt-4">
               <button
                 type="button"
-                onClick={() => setShowCloseConfirm(false)}
-                className="flex-1 py-1.5 rounded-lg border text-[12px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
-                style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-strong)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
+                onClick={async () => {
                   handleStop();
                   saveProjectToStorage(projectRef.current);
+                  await saveProjectToLibrary(projectRef.current);
                   setShowCloseConfirm(false);
-                  if (window.hexaWindow?.isDesktop) {
-                    window.hexaWindow.close().catch(() => {});
+                  if (window.hexaWindow?.forceClose) {
+                    window.hexaWindow.forceClose().catch(() => {});
                     return;
                   }
                   try {
@@ -2809,11 +3044,50 @@ export default function App() {
                   }
                   showToast('Project saved — you can safely close this tab');
                 }}
-                className="flex-1 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer"
-                style={{ backgroundColor: '#ff5f57', color: '#ffffff' }}
+                className="w-full py-2 rounded-lg text-[12px] font-semibold cursor-pointer transition-opacity hover:opacity-90"
+                style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}
               >
-                Save & Close
+                Save &amp; Quit
               </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCloseConfirm(false)}
+                  className="flex-1 py-1.5 rounded-lg border text-[12px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleStop();
+                    setShowCloseConfirm(false);
+                    if (window.hexaWindow?.forceClose) {
+                      window.hexaWindow.forceClose().catch(() => {});
+                      return;
+                    }
+                    try {
+                      window.close();
+                    } catch {
+                      // ignore
+                    }
+                    showToast('Closed without saving');
+                  }}
+                  className="flex-1 py-1.5 rounded-lg border text-[12px] font-semibold cursor-pointer hover:opacity-90"
+                  style={{
+                    backgroundColor: 'rgba(239, 75, 83, 0.16)',
+                    borderColor: 'rgba(239, 75, 83, 0.5)',
+                    color: '#ff7b82',
+                  }}
+                >
+                  Quit
+                </button>
+              </div>
             </div>
           </div>
         </div>

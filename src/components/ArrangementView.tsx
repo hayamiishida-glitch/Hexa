@@ -123,6 +123,7 @@ interface ArrangementViewProps {
   project: ProjectData;
   prefs: WorkspacePreferences;
   selectedTrackId: string | null;
+  selectedTrackIds?: string[];
   selectedClipId: string | null;
   selectedClipIds?: string[];
   playheadBeat: number;
@@ -132,7 +133,9 @@ interface ArrangementViewProps {
   trackLevelsStereo?: Record<string, { l: number; r: number }>;
   inputLevel: number;
   onSelectTrack: (trackId: string | null) => void;
+  onSelectTracks?: (trackIds: string[], primaryId: string | null) => void;
   onSelectClip: (trackId: string, clipId: string | null, opts?: { additive?: boolean }) => void;
+  onSetSelectedClips?: (clipIds: string[], primaryTrackId?: string | null, primaryClipId?: string | null) => void;
   onOpenClipEditor: (trackId: string, clipId: string) => void;
   onSeek: (beat: number) => void;
   onUpdateLoop: (startBeat: number, endBeat: number) => void;
@@ -143,6 +146,7 @@ interface ArrangementViewProps {
   onOpenTrackFx?: (trackId: string) => void;
   onUpdateTrack: (trackId: string, patch: Partial<Track>) => void;
   onDeleteTrack: (trackId: string) => void;
+  onDeleteSelectedTracks?: (trackIds: string[]) => void;
   onDuplicateTrack: (trackId: string) => void;
   onAddClip: (trackId: string, startBeat: number, durationBeats?: number) => void;
   onUpdateClip: (trackId: string, clipId: string, patch: Partial<TimelineClip>) => void;
@@ -175,6 +179,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   project,
   prefs,
   selectedTrackId,
+  selectedTrackIds = [],
   selectedClipId,
   selectedClipIds = [],
   playheadBeat,
@@ -184,7 +189,9 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   trackLevelsStereo,
   inputLevel,
   onSelectTrack,
+  onSelectTracks,
   onSelectClip,
+  onSetSelectedClips,
   onOpenClipEditor,
   onSeek,
   onUpdateLoop,
@@ -195,6 +202,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   onOpenTrackFx,
   onUpdateTrack,
   onDeleteTrack,
+  onDeleteSelectedTracks,
   onDuplicateTrack,
   onAddClip,
   onUpdateClip,
@@ -785,14 +793,26 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     valid: boolean;
   } | null>(null);
 
+  const [marqueeBox, setMarqueeBox] = useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    hitCount: number;
+  } | null>(null);
+
   const dragStateRef = useRef<{
-    mode: 'move' | 'resize' | 'loop-start' | 'loop-end' | 'scrub';
+    mode: 'move' | 'resize' | 'loop-start' | 'loop-end' | 'scrub' | 'marquee';
     trackId?: string;
     clipId?: string;
     clipName?: string;
     clipType?: TimelineClip['type'];
     startX: number;
     startY: number;
+    startTimelineX?: number;
+    startTimelineY?: number;
+    additive?: boolean;
+    baseClipIds?: string[];
     originBeat: number;
     originDur?: number;
     targetTrackId?: string;
@@ -1016,6 +1036,37 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     return Math.max(0, x / pxPerBeat);
   };
 
+  const timelineCoordsFromClient = (clientX: number, clientY: number) => {
+    const hEl = lanesViewportRef.current || rulerViewportRef.current;
+    const vEl = vScrollRef.current;
+    const hRect = hEl?.getBoundingClientRect();
+    const vRect = vEl?.getBoundingClientRect();
+    const x = hRect ? Math.max(0, clientX - hRect.left + scrollLeftRef.current) : 0;
+    const y = vRect ? Math.max(0, clientY - vRect.top + (vEl?.scrollTop || 0)) : 0;
+    return { x, y };
+  };
+
+  const findClipsInMarquee = (x1: number, y1: number, x2: number, y2: number) => {
+    const minX = Math.min(x1, x2);
+    const maxX = Math.max(x1, x2);
+    const minY = Math.min(y1, y2);
+    const maxY = Math.max(y1, y2);
+    const hits: { trackId: string; clipId: string }[] = [];
+    for (const tr of visibleTracks) {
+      const trTop = trackOffsetTop(tr.id) + 4;
+      const trBottom = trTop + Math.max(24, getMainTrackHeight(tr.id) - 8);
+      if (trBottom < minY || trTop > maxY) continue;
+      for (const clip of tr.clips) {
+        const cLeft = clip.startBeat * pxPerBeat;
+        const cRight = cLeft + Math.max(20, clip.durationBeats * pxPerBeat);
+        if (cRight >= minX && cLeft <= maxX) {
+          hits.push({ trackId: tr.id, clipId: clip.id });
+        }
+      }
+    }
+    return hits;
+  };
+
   const startScrubAt = (e: React.PointerEvent, captureEl?: HTMLElement | null) => {
     const beat = Math.max(0, beatFromClientX(e.clientX));
     scrubBeatRef.current = beat;
@@ -1137,6 +1188,33 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
       return;
     }
 
+    if (d.mode === 'marquee') {
+      if (!d.moved && Math.abs(dx) < 5 && Math.abs(dy) < 5) {
+        return;
+      }
+      d.moved = true;
+      const startX = d.startTimelineX ?? 0;
+      const startY = d.startTimelineY ?? 0;
+      const cur = timelineCoordsFromClient(e.clientX, e.clientY);
+      const hits = findClipsInMarquee(startX, startY, cur.x, cur.y);
+      const hitIds = hits.map((h) => h.clipId);
+      const nextIds = d.additive
+        ? Array.from(new Set([...(d.baseClipIds || []), ...hitIds]))
+        : hitIds;
+      setMarqueeBox({
+        x1: startX,
+        y1: startY,
+        x2: cur.x,
+        y2: cur.y,
+        hitCount: nextIds.length,
+      });
+      if (onSetSelectedClips) {
+        const lastHit = hits[hits.length - 1];
+        onSetSelectedClips(nextIds, lastHit?.trackId ?? null, lastHit?.clipId ?? null);
+      }
+      return;
+    }
+
     if (d.mode === 'resize' && d.trackId && d.clipId && typeof d.originDur === 'number') {
       const rawDur = d.originDur + dBeats;
       const snapped = prefs.snapBeats ? Math.round(rawDur / prefs.snapBeats) * prefs.snapBeats : rawDur;
@@ -1148,6 +1226,20 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
 
   const handleGlobalPointerUp = () => {
     const d = dragStateRef.current;
+    if (d && d.mode === 'marquee') {
+      if (!d.moved) {
+        // Simple click on empty lane: select track, clear clip selection, and place playhead
+        if (d.trackId) {
+          onSelectTrack(d.trackId);
+          if (!d.additive) onSelectClip(d.trackId, null);
+        }
+        applyPlayheadDomPosition(d.originBeat);
+        onSeekRef.current(d.originBeat);
+      }
+      setMarqueeBox(null);
+      dragStateRef.current = null;
+      return;
+    }
     if (d && d.mode === 'scrub' && scrubBeatRef.current !== null) {
       const finalBeat = scrubBeatRef.current;
       scrubBeatRef.current = null;
@@ -1175,6 +1267,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     }
     dragStateRef.current = null;
     setDragPreview(null);
+    setMarqueeBox(null);
   };
 
   const triggerAudioUpload = (trackId: string) => {
@@ -1185,7 +1278,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   const renderClipPreview = (clip: TimelineClip, color: string) => {
     if (clip.type === 'audio' && clip.peaks && clip.peaks.length > 0) {
       const peaks = clip.peaks;
-      const barCount = Math.min(peaks.length, 160);
+      const barCount = Math.min(peaks.length, 180);
       const step = peaks.length / barCount;
       return (
         <svg
@@ -1193,19 +1286,28 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
           viewBox={`0 0 ${barCount} 40`}
           preserveAspectRatio="none"
         >
+          <line
+            x1={0}
+            y1={20}
+            x2={barCount}
+            y2={20}
+            stroke={color}
+            strokeOpacity={0.2}
+            strokeWidth={0.5}
+          />
           {Array.from({ length: barCount }).map((_, i) => {
             const p = peaks[Math.floor(i * step)] || 0;
-            const h = Math.max(1.5, p * 34);
+            const h = Math.max(1.2, p * 34);
             return (
               <rect
                 key={i}
-                x={i + 0.15}
+                x={i + 0.14}
                 y={20 - h / 2}
-                width={0.65}
+                width={0.68}
                 height={h}
-                rx={0.2}
+                rx={0.22}
                 fill={color}
-                fillOpacity={0.78}
+                fillOpacity={0.86}
               />
             );
           })}
@@ -1216,10 +1318,10 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     if (!clip.notes || clip.notes.length === 0) {
       return (
         <div
-          className="flex items-center justify-center w-full h-full text-[10px] pointer-events-none"
-          style={{ color: 'var(--text-muted)' }}
+          className="flex items-center justify-center w-full h-full text-[9.5px] font-medium tracking-wide pointer-events-none"
+          style={{ color: 'var(--text-muted)', opacity: 0.72 }}
         >
-          Double-click to edit
+          Empty · 2× click to edit
         </div>
       );
     }
@@ -1235,6 +1337,19 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
         viewBox={`0 0 ${Math.max(1, clip.durationBeats)} ${range}`}
         preserveAspectRatio="none"
       >
+        {[0.25, 0.5, 0.75].map((frac) => (
+          <line
+            key={frac}
+            x1={0}
+            y1={range * frac}
+            x2={Math.max(1, clip.durationBeats)}
+            y2={range * frac}
+            stroke="currentColor"
+            strokeOpacity={0.07}
+            strokeWidth={0.05}
+            style={{ color: 'var(--text-primary)' }}
+          />
+        ))}
         {clip.notes.map((note) => {
           const y = range - (note.pitch - minP) - 1;
           return (
@@ -1242,11 +1357,11 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               key={note.id}
               x={note.startBeat}
               y={Math.max(0, y)}
-              width={Math.max(0.12, note.durationBeats * 0.94)}
-              height={clip.type === 'drum' ? Math.max(0.65, range * 0.08) : Math.max(0.8, range * 0.09)}
-              rx={0.08}
+              width={Math.max(0.11, note.durationBeats * 0.94)}
+              height={clip.type === 'drum' ? Math.max(0.55, range * 0.075) : Math.max(0.68, range * 0.085)}
+              rx={0.09}
               fill={color}
-              fillOpacity={0.45 + note.velocity * 0.55}
+              fillOpacity={0.55 + note.velocity * 0.45}
             />
           );
         })}
@@ -1601,7 +1716,8 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               >
 
             {visibleTracks.map((track) => {
-              const isSelected = track.id === selectedTrackId;
+              const isSelected = track.id === selectedTrackId || selectedTrackIds.includes(track.id);
+              const isMultiSelected = selectedTrackIds.length > 1 && selectedTrackIds.includes(track.id);
               const isExpanded = !!expandedTrackIds[track.id];
               const isGroup = track.type === 'group';
               const parentGroup = !isGroup && track.groupId ? groupTrackMap.get(track.groupId) : undefined;
@@ -1642,9 +1758,33 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                     setDraggingTrackId(null);
                     setTrackDropIndicator(null);
                   }}
-                  onClick={() => onSelectTrack(track.id)}
+                  onClick={(e) => {
+                    const isAdditive = e.ctrlKey || e.metaKey;
+                    if (isAdditive && onSelectTracks) {
+                      const current = selectedTrackIds.length > 0
+                        ? selectedTrackIds
+                        : selectedTrackId
+                        ? [selectedTrackId]
+                        : [];
+                      const exists = current.includes(track.id);
+                      const next = exists
+                        ? current.filter((id) => id !== track.id)
+                        : [...current, track.id];
+                      const safeNext = next.length > 0 ? next : [track.id];
+                      onSelectTracks(safeNext, safeNext[safeNext.length - 1]);
+                      return;
+                    }
+                    if (onSelectTracks) {
+                      onSelectTracks([track.id], track.id);
+                    } else {
+                      onSelectTrack(track.id);
+                    }
+                  }}
                   onContextMenu={(e) => {
-                    onSelectTrack(track.id);
+                    if (!selectedTrackIds.includes(track.id)) {
+                      if (onSelectTracks) onSelectTracks([track.id], track.id);
+                      else onSelectTrack(track.id);
+                    }
                     openContextMenu(e, { kind: 'track', trackId: track.id });
                   }}
                   onDragOver={(e) => {
@@ -1695,6 +1835,8 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                       ? isSelected
                         ? `color-mix(in srgb, ${track.color} 18%, var(--bg-elevated))`
                         : `color-mix(in srgb, ${track.color} 10%, var(--bg-surface))`
+                      : isMultiSelected
+                      ? 'color-mix(in srgb, var(--accent) 14%, var(--bg-elevated))'
                       : isSelected
                       ? 'var(--bg-elevated)'
                       : 'var(--bg-surface)',
@@ -1705,6 +1847,8 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                       ? fileDropPreview.valid
                         ? 'inset 0 0 0 1.5px var(--accent)'
                         : 'inset 0 0 0 1.5px rgba(239,75,83,0.7)'
+                      : isMultiSelected
+                      ? 'inset 0 0 0 1px color-mix(in srgb, var(--accent) 65%, transparent)'
                       : track.armed
                       ? 'inset 3px 0 0 var(--rec-color)'
                       : parentGroup
@@ -2548,9 +2692,26 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                     onPointerDown={(e) => {
                       if (e.button !== 0) return;
                       e.stopPropagation();
-                      onSelectTrack(track.id);
-                      onSelectClip(track.id, null);
-                      startScrubAt(e, e.currentTarget);
+                      const beat = Math.max(0, beatFromClientX(e.clientX));
+                      const coords = timelineCoordsFromClient(e.clientX, e.clientY);
+                      const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+                      try {
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                      } catch {
+                        // ignore
+                      }
+                      dragStateRef.current = {
+                        mode: 'marquee',
+                        trackId: track.id,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        startTimelineX: coords.x,
+                        startTimelineY: coords.y,
+                        additive,
+                        baseClipIds: selectedClipIds.length > 0 ? [...selectedClipIds] : selectedClipId ? [selectedClipId] : [],
+                        originBeat: beat,
+                        moved: false,
+                      };
                     }}
                     onContextMenu={(e) => {
                       const beat = Math.max(0, snapValue(beatFromClientX(e.clientX), prefs.snapBeats || beatsPerBar));
@@ -2683,6 +2844,17 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                       const clipLeft = clip.startBeat * pxPerBeat;
                       const clipWidth = Math.max(20, clip.durationBeats * pxPerBeat);
                       const clipColor = isLiveTakeClip ? '#ef4b53' : clip.color || track.color;
+                      const barsDur = clip.durationBeats / beatsPerBar;
+                      const barsLabel = Number.isInteger(barsDur) ? `${barsDur}b` : `${clip.durationBeats.toFixed(1)}bt`;
+                      const metaLabel =
+                        clip.type === 'audio'
+                          ? `${(clip.audioDurationSec ?? (clip.durationBeats * 60) / project.bpm).toFixed(1)}s`
+                          : clip.notes && clip.notes.length > 0
+                          ? `${clip.notes.length}n · ${barsLabel}`
+                          : barsLabel;
+                      const gainPct = typeof clip.gain === 'number' && Math.abs(clip.gain - 1) > 0.02
+                        ? `${Math.round(clip.gain * 100)}%`
+                        : null;
 
                       return (
                         <div
@@ -2694,15 +2866,22 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                               justDraggedRef.current = false;
                               return;
                             }
+                            if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                              onSelectTrack(track.id);
+                              onSelectClip(track.id, clip.id, { additive: true });
+                              return;
+                            }
                             // Clicking or dragging the clip body smoothly moves the insert marker (playhead)
                             startScrubAt(e, e.currentTarget);
                           }}
                           onContextMenu={(e) => {
                             onSelectTrack(track.id);
-                            onSelectClip(track.id, clip.id);
+                            if (!selectedClipIds.includes(clip.id)) {
+                              onSelectClip(track.id, clip.id);
+                            }
                             openContextMenu(e, { kind: 'clip', trackId: track.id, clipId: clip.id });
                           }}
-                          className="group/clip absolute top-1 rounded-[5px] overflow-hidden border flex flex-col transition-shadow"
+                          className="group/clip absolute top-[4px] rounded-[6px] overflow-hidden border flex flex-col transition-[box-shadow,border-color,background-color]"
                           style={{
                             left: clipLeft,
                             width: clipWidth,
@@ -2710,23 +2889,23 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                             backgroundColor: isLiveTakeClip
                               ? 'rgba(239, 75, 83, 0.14)'
                               : isClipSelected
-                              ? 'var(--bg-elevated)'
-                              : 'var(--bg-surface)',
+                              ? `color-mix(in srgb, ${clipColor} 20%, var(--bg-elevated))`
+                              : `color-mix(in srgb, ${clipColor} 10%, var(--bg-surface))`,
                             borderColor: isLiveTakeClip
                               ? 'var(--rec-color)'
                               : isClipSelected
                               ? 'var(--text-primary)'
-                              : clipColor,
+                              : `color-mix(in srgb, ${clipColor} 46%, var(--border-subtle))`,
                             boxShadow: isLiveTakeClip
-                              ? '0 0 0 1.5px rgba(239, 75, 83, 0.65), 0 4px 12px rgba(0,0,0,0.38)'
+                              ? '0 0 0 1px rgba(239, 75, 83, 0.7), 0 4px 14px rgba(0,0,0,0.34)'
                               : isClipSelected
-                              ? `0 0 0 1.5px ${clipColor}, 0 4px 12px rgba(0,0,0,0.38)`
-                              : '0 1px 2px rgba(0,0,0,0.2)',
+                              ? `0 0 0 1.5px ${clipColor}, 0 6px 16px rgba(0,0,0,0.36)`
+                              : '0 1px 3px rgba(0,0,0,0.22)',
                             opacity: isBeingDragged ? 0.32 : track.muted ? 0.45 : 1,
                             zIndex: isLiveTakeClip ? 20 : isClipSelected ? 5 : 1,
                           }}
                         >
-                          {/* Clip Header bar — only the head selects, drags, or double-click opens editor */}
+                          {/* Clean Clip Header bar — drag to move, Ctrl+Click to multi-select, double-click to edit */}
                           <div
                             onClick={(e) => {
                               e.stopPropagation();
@@ -2744,44 +2923,45 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                               e.stopPropagation();
                               onOpenClipEditor(track.id, clip.id);
                             }}
-                            title="Click to select · Drag to move · Double-click to open editor"
-                            className="flex items-center justify-between gap-1 px-1.5 h-[19px] shrink-0 cursor-grab active:cursor-grabbing hover:brightness-110 transition-[filter]"
+                            title="Click to select · Ctrl+Click to multi-select · Drag to move · Double-click to open editor"
+                            className="flex items-center justify-between gap-1.5 px-2 h-[19px] shrink-0 cursor-grab active:cursor-grabbing hover:brightness-110 transition-[filter]"
                             style={{
                               backgroundColor: isLiveTakeClip
                                 ? 'rgba(239, 75, 83, 0.38)'
                                 : isClipSelected
-                                ? `${clipColor}55`
-                                : `${clipColor}2a`,
-                              borderBottom: `1px solid ${clipColor}44`,
+                                ? `color-mix(in srgb, ${clipColor} 40%, transparent)`
+                                : `color-mix(in srgb, ${clipColor} 22%, transparent)`,
+                              borderBottom: `1px solid color-mix(in srgb, ${clipColor} 28%, transparent)`,
                             }}
                           >
-                            <div className="flex items-center gap-1 min-w-0">
-                              {isLiveTakeClip ? (
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {isLiveTakeClip && (
                                 <span
                                   className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
                                   style={{ backgroundColor: '#ffffff' }}
                                 />
-                              ) : (
-                                isClipSelected && (
-                                  <span
-                                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                                    style={{ backgroundColor: 'var(--text-primary)' }}
-                                  />
-                                )
                               )}
                               <span
-                                className="text-[10px] font-semibold truncate"
+                                className="text-[10.5px] font-semibold truncate tracking-[0.01em]"
                                 style={{ color: 'var(--text-primary)' }}
                               >
                                 {clip.name}
                               </span>
                             </div>
+                            {clipWidth >= 82 && (
+                              <span
+                                className="font-mono text-[9px] tabular-nums shrink-0 whitespace-nowrap"
+                                style={{ color: 'var(--text-secondary)', opacity: 0.85 }}
+                              >
+                                {gainPct ? `${gainPct} · ${metaLabel}` : metaLabel}
+                              </span>
+                            )}
                           </div>
 
                           {/* Clip Waveform / MIDI Preview — clicking places the insert marker */}
                           <div
-                            className="flex-1 min-h-0 px-0.5 py-0.5 cursor-text"
-                            title="Click to move insert marker"
+                            className="flex-1 min-h-0 px-1 py-0.5 cursor-text"
+                            title="Click to move insert marker · Drag on empty lane to box-select"
                           >
                             <div className="w-full h-full pointer-events-none">
                               {renderClipPreview(clip, clipColor)}
@@ -2972,6 +3152,34 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                   </>
                 );
               })()}
+
+              {/* Marquee Click-and-Hold Box Multi-Select Overlay */}
+              {marqueeBox && (
+                <div
+                  className="absolute pointer-events-none z-50 rounded-[4px] border"
+                  style={{
+                    left: Math.min(marqueeBox.x1, marqueeBox.x2),
+                    top: Math.min(marqueeBox.y1, marqueeBox.y2),
+                    width: Math.max(2, Math.abs(marqueeBox.x2 - marqueeBox.x1)),
+                    height: Math.max(2, Math.abs(marqueeBox.y2 - marqueeBox.y1)),
+                    backgroundColor: 'color-mix(in srgb, var(--accent) 16%, transparent)',
+                    borderColor: 'var(--accent)',
+                    boxShadow: 'inset 0 0 0 0.5px rgba(255,255,255,0.18)',
+                  }}
+                >
+                  {marqueeBox.hitCount > 0 && (
+                    <span
+                      className="absolute right-1.5 bottom-1 px-1.5 py-0.5 rounded text-[9.5px] font-mono font-semibold whitespace-nowrap"
+                      style={{
+                        backgroundColor: 'var(--accent)',
+                        color: 'var(--accent-contrast)',
+                      }}
+                    >
+                      {marqueeBox.hitCount} selected
+                    </span>
+                  )}
+                </div>
+              )}
 
               {/* Cross-track Drag Preview Ghost */}
               {dragPreview && (() => {
@@ -3472,6 +3680,37 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                         <Copy size={12.5} style={{ color: 'var(--text-secondary)' }} />
                         <span>Duplicate Track</span>
                       </button>
+                      {onAddGroupTrack && selectedTrackIds.length > 1 && (
+                        <button
+                          onClick={() => {
+                            const memberIds = selectedTrackIds.filter((id) => {
+                              const t = project.tracks.find((tr) => tr.id === id);
+                              return t && t.type !== 'group';
+                            });
+                            close();
+                            if (memberIds.length > 0) onAddGroupTrack(memberIds);
+                          }}
+                          className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          <Layers size={12.5} style={{ color: '#8b7be8' }} />
+                          <span>Group Selected Tracks ({selectedTrackIds.length})</span>
+                        </button>
+                      )}
+                      {onDeleteSelectedTracks && selectedTrackIds.length > 1 && project.tracks.length > selectedTrackIds.length && (
+                        <button
+                          onClick={() => {
+                            const ids = [...selectedTrackIds];
+                            close();
+                            onDeleteSelectedTracks(ids);
+                          }}
+                          className="flex items-center gap-2 w-full px-2.5 py-1.5 text-[11.5px] text-left rounded hover:bg-[rgba(239,75,83,0.16)] cursor-pointer transition-colors"
+                          style={{ color: '#f06a71' }}
+                        >
+                          <Trash2 size={12.5} />
+                          <span>Delete Selected Tracks ({selectedTrackIds.length})</span>
+                        </button>
+                      )}
                       {project.tracks.length > 1 && (
                         <button
                           onClick={() => {

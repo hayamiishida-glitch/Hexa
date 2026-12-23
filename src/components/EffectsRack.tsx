@@ -17,6 +17,7 @@ import {
 import { createDefaultEffects, createDefaultMasterEffects } from '../data/presets';
 import { audioEngine } from '../audio/engine';
 import { Knob } from './Knob';
+import { UserPresetButton } from './UserPresetButton';
 
 interface EffectsRackProps {
   target: 'track' | 'master';
@@ -26,6 +27,7 @@ interface EffectsRackProps {
   onUpdateTrackEffects: (trackId: string, effects: TrackEffects) => void;
   onUpdateMasterEffects: (patch: Partial<MasterEffects>) => void;
   onAddAutomation?: (trackId: string, param: AutomationParamId, currentNorm: number) => void;
+  onNotify?: (msg: string) => void;
 }
 
 type BuiltinBandId = 'low' | 'mid' | 'high';
@@ -953,6 +955,16 @@ const ParametricEqModule: React.FC<ParametricEqModuleProps> = ({
           Custom
         </option>
       </select>
+
+      <UserPresetButton<Partial<EQEffect>>
+        scope="effect"
+        category="eq"
+        label="Save"
+        accent={accentColor}
+        compact
+        getCurrentData={() => ({ ...eq })}
+        onLoadData={(data, name) => onChange({ ...data, presetName: name })}
+      />
 
       <button
         onClick={() => onChange({ enabled: !eq.enabled })}
@@ -1943,6 +1955,16 @@ const DetailedReverbModule: React.FC<DetailedReverbModuleProps> = ({
             </option>
           </select>
 
+          <UserPresetButton<Partial<ReverbEffect>>
+            scope="effect"
+            category="reverb"
+            label="Save"
+            accent={accentColor}
+            compact
+            getCurrentData={() => ({ ...reverb })}
+            onLoadData={(data, name) => onChange({ ...data, presetName: name })}
+          />
+
           <button
             onClick={() => onChange({ enabled: !reverb.enabled })}
             className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer"
@@ -2157,6 +2179,15 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               Warm Drive
             </span>
             <div className="flex items-center gap-1">
+              <UserPresetButton
+                scope="effect"
+                category="drive"
+                label="Save"
+                accent={trackColor}
+                compact
+                getCurrentData={() => ({ ...fx.drive })}
+                onLoadData={(data) => onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, ...(data as Partial<typeof fx.drive>) } })}
+              />
               {renderToggle(
                 fx.drive.enabled,
                 () => onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, enabled: !fx.drive.enabled } }),
@@ -2227,6 +2258,15 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               Compressor
             </span>
             <div className="flex items-center gap-1">
+              <UserPresetButton
+                scope="effect"
+                category="compressor"
+                label="Save"
+                accent={trackColor}
+                compact
+                getCurrentData={() => ({ ...fx.compressor })}
+                onLoadData={(data) => onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, ...(data as Partial<typeof fx.compressor>) } })}
+              />
               {renderToggle(
                 fx.compressor.enabled,
                 () => onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, enabled: !fx.compressor.enabled } }),
@@ -2315,6 +2355,15 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               Echo Delay
             </span>
             <div className="flex items-center gap-1">
+              <UserPresetButton
+                scope="effect"
+                category="delay"
+                label="Save"
+                accent={trackColor}
+                compact
+                getCurrentData={() => ({ ...fx.delay })}
+                onLoadData={(data) => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, ...(data as Partial<typeof fx.delay>) } })}
+              />
               {renderToggle(
                 fx.delay.enabled,
                 () => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, enabled: !fx.delay.enabled } }),
@@ -2427,6 +2476,15 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               Limiter / Glue
             </span>
             <div className="flex items-center gap-1">
+              <UserPresetButton
+                scope="effect"
+                category="compressor"
+                label="Save"
+                accent="var(--accent)"
+                compact
+                getCurrentData={() => ({ ...master.compressor })}
+                onLoadData={(data) => onUpdateMasterEffects({ compressor: { ...master.compressor, ...(data as Partial<typeof master.compressor>) } })}
+              />
               {renderToggle(
                 master.compressor.enabled,
                 () => onUpdateMasterEffects({ compressor: { ...master.compressor, enabled: !master.compressor.enabled } }),

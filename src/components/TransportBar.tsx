@@ -15,6 +15,8 @@ import {
   Plus,
   ChevronDown,
   RefreshCw,
+  Home,
+  Save,
 } from 'lucide-react';
 import { ProjectData, ScaleId, WorkspacePreferences } from '../types/daw';
 import { beatsToSeconds, formatBarBeatTick, formatTimeMMSS, NOTE_NAMES } from '../utils/music';
@@ -76,6 +78,8 @@ interface TransportBarProps {
   appVersion?: string;
   onOpenExport: () => void;
   onOpenProjectMenu: () => void;
+  onOpenStartScreen?: () => void;
+  onSaveProject?: () => void;
   onImportAudio?: () => void;
 }
 
@@ -107,6 +111,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   appVersion,
   onOpenExport,
   onOpenProjectMenu,
+  onOpenStartScreen,
+  onSaveProject,
   onImportAudio,
 }) => {
   const [editingTitle, setEditingTitle] = useState(false);
@@ -327,9 +333,47 @@ export const TransportBar: React.FC<TransportBarProps> = ({
                 >
                   <span>Hexa Studio</span>
                   <span className="font-mono text-[9px] opacity-75">
-                    {appVersion ? `v${appVersion}` : 'v0.1 Alpha'}
+                    {appVersion ? `v${appVersion}` : 'v0.2 Alpha'}
                   </span>
                 </div>
+                {onOpenStartScreen && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setShowHexaMenu(false);
+                      onOpenStartScreen();
+                    }}
+                    className="flex items-center gap-2.5 w-full px-2.5 py-2 rounded-md text-[12px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer transition-colors text-left"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <Home size={14} style={{ color: 'var(--accent)' }} />
+                    <div className="flex flex-col min-w-0">
+                      <span className="leading-tight">Start Screen / Projects…</span>
+                      <span className="text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                        Browse saved Hexa Studio projects
+                      </span>
+                    </div>
+                  </button>
+                )}
+                {onSaveProject && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setShowHexaMenu(false);
+                      onSaveProject();
+                    }}
+                    className="flex items-center gap-2.5 w-full px-2.5 py-2 rounded-md text-[12px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer transition-colors text-left"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <Save size={14} style={{ color: 'var(--text-secondary)' }} />
+                    <div className="flex flex-col min-w-0">
+                      <span className="leading-tight">Save Project</span>
+                      <span className="text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                        Save to Documents/Hexa Studio (Ctrl+S)
+                      </span>
+                    </div>
+                  </button>
+                )}
                 <button
                   role="menuitem"
                   onClick={() => {

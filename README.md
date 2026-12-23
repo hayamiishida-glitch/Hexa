@@ -55,6 +55,10 @@ npm run dist:mac   # macOS .dmg installers (arm64 + x64)
 npm run dist:all   # Both platforms
 ```
 
+## Code Signing Policy
+
+Free code signing on Windows is provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See the full [Code Signing Policy](CODE_SIGNING_POLICY.md) for build provenance, scope, and privacy details.
+
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).

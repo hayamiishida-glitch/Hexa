@@ -2,6 +2,7 @@ const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, systemPrefere
 const fs = require('fs');
 const path = require('path');
 const { createUpdater } = require('./updater.cjs');
+const { createStorageManager } = require('./storage.cjs');
 
 app.setName('Hexa');
 // Allow Web Audio playback and previews without gesture blocks in the desktop app.
@@ -9,6 +10,8 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 let mainWindow = null;
 let updater = null;
+let storageManager = null;
+let allowForceClose = false;
 const isMac = process.platform === 'darwin';
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -173,6 +176,12 @@ function createWindow() {
     }
   });
 
+  mainWindow.on('close', (event) => {
+    if (allowForceClose || !mainWindow || mainWindow.isDestroyed()) return;
+    event.preventDefault();
+    mainWindow.webContents.send('hexa-window:close-requested');
+  });
+
   mainWindow.on('closed', () => {
     clearTimeout(fallbackShowTimer);
     mainWindow = null;
@@ -240,6 +249,29 @@ if (hasSingleInstanceLock) {
     ipcMain.handle('hexa-window:close', () => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
     });
+
+    ipcMain.handle('hexa-window:force-close', () => {
+      allowForceClose = true;
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+    });
+
+    storageManager = createStorageManager({ getMainWindow: () => mainWindow });
+
+    ipcMain.handle('hexa-storage:get-config', () => storageManager.getResolvedConfig());
+    ipcMain.handle('hexa-storage:scan-startup', () => storageManager.scanStartup());
+    ipcMain.handle('hexa-storage:list-projects', () => storageManager.listProjects());
+    ipcMain.handle('hexa-storage:save-project', (_event, project) => storageManager.saveProject(project));
+    ipcMain.handle('hexa-storage:load-project', (_event, filePath) => storageManager.loadProject(filePath));
+    ipcMain.handle('hexa-storage:delete-project', (_event, filePath) => storageManager.deleteProject(filePath));
+    ipcMain.handle('hexa-storage:list-presets', () => storageManager.listPresets());
+    ipcMain.handle('hexa-storage:save-preset', (_event, preset) => storageManager.savePreset(preset));
+    ipcMain.handle('hexa-storage:delete-preset', (_event, id, scope) => storageManager.deletePreset(id, scope));
+    ipcMain.handle('hexa-storage:pick-folder', (_event, kind, moveExisting) =>
+      storageManager.pickAndMoveFolder(kind, moveExisting)
+    );
+    ipcMain.handle('hexa-storage:reset-folders', () => storageManager.resetFolders());
+    ipcMain.handle('hexa-storage:open-folder', (_event, kind) => storageManager.openFolder(kind));
+    ipcMain.handle('hexa-storage:clear-cache', () => storageManager.clearCache());
 
     updater = createUpdater({ getMainWindow: () => mainWindow });
 

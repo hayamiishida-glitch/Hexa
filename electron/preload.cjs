@@ -6,11 +6,33 @@ contextBridge.exposeInMainWorld('hexaWindow', {
   toggleMaximize: () => ipcRenderer.invoke('hexa-window:toggle-maximize'),
   isMaximized: () => ipcRenderer.invoke('hexa-window:is-maximized'),
   close: () => ipcRenderer.invoke('hexa-window:close'),
+  forceClose: () => ipcRenderer.invoke('hexa-window:force-close'),
   onMaximizeChange: (callback) => {
     const listener = (_event, maximized) => callback(Boolean(maximized));
     ipcRenderer.on('hexa-window:maximize-changed', listener);
     return () => ipcRenderer.removeListener('hexa-window:maximize-changed', listener);
   },
+  onCloseRequested: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('hexa-window:close-requested', listener);
+    return () => ipcRenderer.removeListener('hexa-window:close-requested', listener);
+  },
+});
+
+contextBridge.exposeInMainWorld('hexaStorage', {
+  getConfig: () => ipcRenderer.invoke('hexa-storage:get-config'),
+  scanStartup: () => ipcRenderer.invoke('hexa-storage:scan-startup'),
+  listProjects: () => ipcRenderer.invoke('hexa-storage:list-projects'),
+  saveProject: (project) => ipcRenderer.invoke('hexa-storage:save-project', project),
+  loadProject: (filePath) => ipcRenderer.invoke('hexa-storage:load-project', filePath),
+  deleteProject: (filePath) => ipcRenderer.invoke('hexa-storage:delete-project', filePath),
+  listPresets: () => ipcRenderer.invoke('hexa-storage:list-presets'),
+  savePreset: (preset) => ipcRenderer.invoke('hexa-storage:save-preset', preset),
+  deletePreset: (id, scope) => ipcRenderer.invoke('hexa-storage:delete-preset', id, scope),
+  pickFolder: (kind, moveExisting = true) => ipcRenderer.invoke('hexa-storage:pick-folder', kind, moveExisting),
+  resetFolders: () => ipcRenderer.invoke('hexa-storage:reset-folders'),
+  openFolder: (kind) => ipcRenderer.invoke('hexa-storage:open-folder', kind),
+  clearCache: () => ipcRenderer.invoke('hexa-storage:clear-cache'),
 });
 
 contextBridge.exposeInMainWorld('hexaUpdater', {

@@ -5,6 +5,7 @@ import { INSTRUMENT_LABELS, INSTRUMENT_PRESETS } from '../data/presets';
 import { isBlackKey, NOTE_KEY_LABELS } from '../utils/music';
 import { audioEngine } from '../audio/engine';
 import { Knob } from './Knob';
+import { UserPresetButton } from './UserPresetButton';
 
 interface InstrumentPanelProps {
   track: Track | null;
@@ -18,6 +19,7 @@ interface InstrumentPanelProps {
   onNoteOn: (pitch: number) => void;
   onNoteOff: (pitch: number) => void;
   onAddAutomation?: (trackId: string, param: AutomationParamId, currentNorm: number) => void;
+  onNotify?: (msg: string) => void;
 }
 
 const WaveformIcon: React.FC<{ wave: SynthWaveform; color: string }> = ({ wave, color }) => {
@@ -117,6 +119,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
   onNoteOn,
   onNoteOff,
   onAddAutomation,
+  onNotify,
 }) => {
   const [mouseDownPitch, setMouseDownPitch] = useState<number | null>(null);
   const automatedParams = useMemo(() => {
@@ -218,14 +221,35 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
         >
           <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: accent, opacity: 0.9 }} />
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-1.5">
               <span className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
                 <Waves size={11} style={{ color: accent }} />
                 <span>Voice</span>
               </span>
-              <span className="font-mono text-[9.5px] px-1.5 py-0.5 rounded" style={{ backgroundColor: 'var(--bg-sunken)', color: 'var(--text-muted)' }}>
-                {track.name}
-              </span>
+              <UserPresetButton<InstrumentParams>
+                scope="instrument"
+                category={inst.kind}
+                label="Save / Load"
+                accent={accent}
+                compact
+                getCurrentData={() => ({ ...inst })}
+                onLoadData={(data, name) => {
+                  const nextPreset: InstrumentParams = {
+                    ...inst,
+                    ...data,
+                    kind: inst.kind,
+                    presetName: name,
+                  };
+                  onApplyPreset(track.id, nextPreset);
+                  audioEngine.previewNote(
+                    { ...track, instrument: nextPreset },
+                    inst.kind === 'drum-kit' ? 36 : 60,
+                    0.8,
+                    0.35
+                  );
+                }}
+                onNotify={onNotify}
+              />
             </div>
 
             <select

@@ -5,6 +5,7 @@ import { exportDawProjectBlob, importDawProjectFile } from '../utils/dawproject'
 
 interface ProjectModalProps {
   project: ProjectData;
+  onSaveToLibrary?: () => Promise<void>;
   onNewBlank: () => void;
   onLoadStarter: () => void;
   onImportJson: (project: ProjectData) => void;
@@ -13,13 +14,14 @@ interface ProjectModalProps {
 
 export const ProjectModal: React.FC<ProjectModalProps> = ({
   project,
+  onSaveToLibrary,
   onNewBlank,
   onLoadStarter,
   onImportJson,
   onClose,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const [busy, setBusy] = useState<'save' | 'load' | null>(null);
+  const [busy, setBusy] = useState<'save' | 'library' | 'load' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const handleSaveDawProject = async () => {
@@ -117,6 +119,37 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
             </div>
           )}
 
+          {onSaveToLibrary && (
+            <button
+              onClick={async () => {
+                setBusy('library');
+                setErrorMsg(null);
+                try {
+                  await onSaveToLibrary();
+                  onClose();
+                } catch {
+                  setErrorMsg('Could not save project to Hexa Studio folder.');
+                } finally {
+                  setBusy(null);
+                }
+              }}
+              disabled={busy !== null}
+              className="flex items-center gap-2.5 w-full px-3 py-2.5 rounded-md border text-[13px] font-medium hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-60"
+              style={{
+                backgroundColor: 'var(--accent)',
+                borderColor: 'var(--accent)',
+                color: 'var(--accent-contrast)',
+              }}
+            >
+              {busy === 'library' ? (
+                <Loader2 size={15} className="animate-spin" />
+              ) : (
+                <Save size={15} />
+              )}
+              <span>Save to Hexa Studio Folder</span>
+            </button>
+          )}
+
           <button
             onClick={handleSaveDawProject}
             disabled={busy !== null}
@@ -132,7 +165,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
             ) : (
               <Save size={15} style={{ color: 'var(--accent)' }} />
             )}
-            <span>Save Project (.dawproject)</span>
+            <span>Export Project (.dawproject)</span>
           </button>
 
           <button

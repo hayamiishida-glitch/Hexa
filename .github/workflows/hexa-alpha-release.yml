@@ -15,6 +15,11 @@ jobs:
   build-windows:
     name: Windows Installer (.exe)
     runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      artifact-id: ${{ steps.upload-win.outputs.artifact-id }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -81,10 +86,39 @@ jobs:
           }
 
       - name: Upload Windows installer artifact
+        id: upload-win
         uses: actions/upload-artifact@v6
         with:
           name: Hexa-v${{ steps.meta.outputs.version }}-windows-x64-setup
           path: release/Hexa-v${{ steps.meta.outputs.version }}-windows-x64-setup.exe
+          if-no-files-found: error
+
+  # Signs release installers via SignPath Foundation once repository variables/secrets are configured.
+  # Required GitHub Secret:   SIGNPATH_API_TOKEN
+  # Required GitHub Variable: SIGNPATH_ORG_ID
+  # Optional GitHub Variables: SIGNPATH_PROJECT_SLUG (default: hexa), SIGNPATH_SIGNING_POLICY_SLUG (default: release-signing)
+  sign-windows:
+    name: Sign Windows Installer (SignPath)
+    needs: [build-windows]
+    if: needs.build-windows.result == 'success' && vars.SIGNPATH_ORG_ID != '' && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Submit signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'hexa' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ needs.build-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-release
+
+      - name: Upload signed Windows installer artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: Hexa-v${{ needs.build-windows.outputs.version }}-windows-x64-setup-signed
+          path: signed-release/*.exe
           if-no-files-found: error
 
   # Paused for now while focusing on Windows releases. Re-enable by removing `if: false`.
@@ -166,16 +200,23 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows]
-    if: startsWith(github.ref, 'refs/tags/v') && !cancelled() && needs.build-windows.result == 'success'
+    needs: [build-windows, sign-windows]
+    if: startsWith(github.ref, 'refs/tags/v') && !cancelled() && needs.build-windows.result == 'success' && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
-      - name: Download Windows artifact
+      - name: Download signed Windows artifact
+        if: needs.sign-windows.result == 'success'
         uses: actions/download-artifact@v7
         with:
-          pattern: "*-windows-x64-setup"
+          name: Hexa-v${{ needs.build-windows.outputs.version }}-windows-x64-setup-signed
           path: release-files
-          merge-multiple: true
+
+      - name: Download unsigned Windows artifact (SignPath not configured yet)
+        if: needs.sign-windows.result != 'success'
+        uses: actions/download-artifact@v7
+        with:
+          name: Hexa-v${{ needs.build-windows.outputs.version }}-windows-x64-setup
+          path: release-files
 
       - name: Generate SHA-256 checksums
         shell: bash

@@ -12,12 +12,15 @@ import {
   CheckCircle2,
   ExternalLink,
   ShieldCheck,
+  FolderOpen,
+  HardDrive,
+  Trash2,
 } from 'lucide-react';
 import { AccentId, DensityId, ThemeId, WorkspacePreferences } from '../types/daw';
 import { DEFAULT_PREFERENCES } from '../data/starterProject';
 import { audioEngine, AudioHardwareInfo } from '../audio/engine';
 
-export type PrefTab = 'general' | 'appearance' | 'audio' | 'updates';
+export type PrefTab = 'general' | 'appearance' | 'audio' | 'storage' | 'updates';
 
 interface CustomizeModalProps {
   prefs: WorkspacePreferences;
@@ -108,12 +111,20 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   const [hwMessage, setHwMessage] = useState<string | null>(null);
   const [repoDraft, setRepoDraft] = useState(updateState?.githubRepo ?? '');
   const [repoFeedback, setRepoFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [storageCfg, setStorageCfg] = useState<HexaStorageConfig | null>(null);
+  const [storageMsg, setStorageMsg] = useState<string | null>(null);
+  const [storageBusy, setStorageBusy] = useState<string | null>(null);
 
   useEffect(() => {
     if (updateState?.githubRepo !== undefined) {
       setRepoDraft(updateState.githubRepo);
     }
   }, [updateState?.githubRepo]);
+
+  useEffect(() => {
+    if (tab !== 'storage' || !window.hexaStorage) return;
+    window.hexaStorage.getConfig().then(setStorageCfg).catch(() => {});
+  }, [tab]);
 
   const refreshDevices = useCallback(async (requestPermission = false) => {
     setHwLoading(true);
@@ -155,7 +166,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-[140] flex items-center justify-center p-4"
       style={{ backgroundColor: 'rgba(0,0,0,0.52)' }}
       onClick={onClose}
     >
@@ -195,6 +206,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
               { id: 'general', label: 'General', icon: Sliders },
               { id: 'appearance', label: 'Appearance', icon: Palette },
               { id: 'audio', label: 'Audio', icon: Volume2 },
+              { id: 'storage', label: 'Storage', icon: HardDrive },
               { id: 'updates', label: 'Updates', icon: Download },
             ] as const
           ).map((item) => {
@@ -611,6 +623,202 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                   </select>
                 </label>
               </div>
+            </div>
+          )}
+
+          {tab === 'storage' && (
+            <div className="space-y-4">
+              <div className="text-[11.5px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                By default, Hexa stores saved projects, custom VST presets, and cache files inside{' '}
+                <span className="font-mono" style={{ color: 'var(--text-secondary)' }}>
+                  Documents/Hexa Studio
+                </span>
+                . You can relocate any folder and move existing files automatically.
+              </div>
+
+              {storageMsg && (
+                <div
+                  className="px-3 py-2 rounded-md border text-[11.5px]"
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    borderColor: 'var(--accent)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  {storageMsg}
+                </div>
+              )}
+
+              {!window.hexaStorage ? (
+                <div
+                  className="p-4 rounded-lg border text-[12px] leading-relaxed space-y-2"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    Default location: Documents/Hexa Studio
+                  </div>
+                  <p className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                    Folder relocation and direct PC disk access are enabled in the installed Hexa desktop app.
+                    In the web preview, projects and custom presets are saved locally in your browser storage.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {(
+                    [
+                      {
+                        kind: 'projects',
+                        label: 'Projects Folder',
+                        desc: 'Saved .hexa.json project sessions',
+                        dir: storageCfg?.projectsDir || '',
+                        stats: storageCfg?.stats.projects,
+                      },
+                      {
+                        kind: 'presets',
+                        label: 'Custom VST Presets Folder',
+                        desc: 'Saved instrument and effect customizations',
+                        dir: storageCfg?.presetsDir || '',
+                        stats: storageCfg?.stats.presets,
+                      },
+                      {
+                        kind: 'cache',
+                        label: 'Cache Folder',
+                        desc: 'Temporary audio & workspace cache',
+                        dir: storageCfg?.cacheDir || '',
+                        stats: storageCfg?.stats.cache,
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <div
+                      key={item.kind}
+                      className="p-3 rounded-lg border space-y-2"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            {item.label}
+                          </div>
+                          <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            {item.desc}
+                            {item.stats
+                              ? ` · ${item.stats.fileCount} file${item.stats.fileCount === 1 ? '' : 's'} · ${formatBytesMB(item.stats.totalBytes)}`
+                              : ''}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div
+                        className="px-2.5 py-1.5 rounded border font-mono text-[11px] break-all"
+                        style={{
+                          backgroundColor: 'var(--bg-sunken)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        {item.dir || 'Loading…'}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={storageBusy !== null}
+                          onClick={async () => {
+                            if (!window.hexaStorage) return;
+                            setStorageBusy(item.kind);
+                            setStorageMsg(null);
+                            try {
+                              const res = await window.hexaStorage.pickFolder(item.kind, true);
+                              if (res.ok && res.config) {
+                                setStorageCfg(res.config);
+                                setStorageMsg(
+                                  res.movedCount
+                                    ? `Updated ${item.label} and copied ${res.movedCount} existing file(s).`
+                                    : `Updated ${item.label}.`
+                                );
+                              } else if (res.error) {
+                                setStorageMsg(res.error);
+                              }
+                            } finally {
+                              setStorageBusy(null);
+                            }
+                          }}
+                          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          <FolderOpen size={12} style={{ color: 'var(--accent)' }} />
+                          <span>{storageBusy === item.kind ? 'Moving…' : 'Change & Move…'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void window.hexaStorage?.openFolder(item.kind);
+                          }}
+                          className="px-2.5 py-1 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          Open Folder
+                        </button>
+
+                        {item.kind === 'cache' && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!window.hexaStorage) return;
+                              const res = await window.hexaStorage.clearCache();
+                              if (res.ok) {
+                                setStorageCfg(res.config);
+                                setStorageMsg(`Cleared ${res.removed} cached item(s).`);
+                              }
+                            }}
+                            className="flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[rgba(239,75,83,0.12)]"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              borderColor: 'var(--border-subtle)',
+                              color: '#f06a71',
+                            }}
+                          >
+                            <Trash2 size={11} />
+                            <span>Clear Cache</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+
+                  <div className="flex items-center justify-between pt-1">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!window.hexaStorage) return;
+                        const res = await window.hexaStorage.resetFolders();
+                        if (res.ok) {
+                          setStorageCfg(res.config);
+                          setStorageMsg('Restored default Documents/Hexa Studio locations.');
+                        }
+                      }}
+                      className="flex items-center gap-1.5 text-[11.5px] font-medium hover:underline cursor-pointer"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      <RotateCcw size={11} />
+                      <span>Reset folders to Documents/Hexa Studio</span>
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
