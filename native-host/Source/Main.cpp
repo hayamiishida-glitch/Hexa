@@ -4,11 +4,85 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
+#else
+  #include <unistd.h>
+#endif
+
+namespace {
+
+// Low-level pipe writer that works reliably in Windows /SUBSYSTEM:WINDOWS GUI apps
+// where MSVC std::cout may be unbound or buffered unexpectedly.
+bool writeAllToStdoutPipe(const std::string& data) {
+    if (data.empty()) return true;
+#if defined(_WIN32)
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut == nullptr || hOut == INVALID_HANDLE_VALUE) return false;
+    const char* ptr = data.data();
+    size_t remaining = data.size();
+    while (remaining > 0) {
+        DWORD toWrite = static_cast<DWORD>(remaining > 65536 ? 65536 : remaining);
+        DWORD written = 0;
+        if (!WriteFile(hOut, ptr, toWrite, &written, nullptr) || written == 0) {
+            return false;
+        }
+        ptr += written;
+        remaining -= written;
+    }
+    return true;
+#else
+    const char* ptr = data.data();
+    size_t remaining = data.size();
+    while (remaining > 0) {
+        ssize_t written = ::write(STDOUT_FILENO, ptr, remaining);
+        if (written <= 0) return false;
+        ptr += written;
+        remaining -= static_cast<size_t>(written);
+    }
+    return true;
+#endif
+}
+
+bool readChunkFromStdinPipe(char* buffer, size_t maxBytes, size_t& outBytes) {
+    outBytes = 0;
+#if defined(_WIN32)
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (hIn == nullptr || hIn == INVALID_HANDLE_VALUE) return false;
+    DWORD bytesRead = 0;
+    if (!ReadFile(hIn, buffer, static_cast<DWORD>(maxBytes), &bytesRead, nullptr)) {
+        return false;
+    }
+    outBytes = static_cast<size_t>(bytesRead);
+    return bytesRead > 0;
+#else
+    ssize_t n = ::read(STDIN_FILENO, buffer, maxBytes);
+    if (n <= 0) return false;
+    outBytes = static_cast<size_t>(n);
+    return true;
+#endif
+}
+
+bool hasValidStdinPipe() {
+#if defined(_WIN32)
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    return hIn != nullptr && hIn != INVALID_HANDLE_VALUE;
+#else
+    return true;
+#endif
+}
+
+} // namespace
 
 class HexaNativeHostApp final : public juce::JUCEApplication {
 public:
@@ -22,21 +96,29 @@ public:
         if (commandLine.contains("--self-test")) {
             std::string summary;
             const bool ok = engine_->runSelfTest(summary);
-            std::cout << summary << std::endl;
-            std::fflush(stdout);
+            writeAllToStdoutPipe(summary + "\n");
             setApplicationReturnValue(ok ? 0 : 1);
             quit();
             return;
         }
 
-        std::string audioErr;
-        engine_->initializeAudio(audioErr);
-        if (!audioErr.empty()) {
-            std::cerr << "[HexaNativeHost] Audio init warning: " << audioErr << std::endl;
-        }
-
+        // Start IPC loop immediately so Electron never waits on slow audio drivers
         running_.store(true);
+        sendJson({
+            { "event", "ready" },
+            { "backend", "juce" },
+            { "juceVersion", "8.0.4" },
+            { "stdinValid", hasValidStdinPipe() }
+        });
+
         ipcThread_ = std::thread([this]() { runStdinLoop(); });
+
+        // Initialize audio hardware asynchronously after ready handshake
+        juce::MessageManager::callAsync([this]() {
+            if (!engine_) return;
+            std::string audioErr;
+            engine_->initializeAudio(audioErr);
+        });
     }
 
     void shutdown() override {
@@ -57,47 +139,64 @@ public:
 private:
     void sendJson(const nlohmann::json& msg) {
         std::lock_guard<std::mutex> lock(stdoutMutex_);
-        std::cout << msg.dump() << "\n";
-        std::cout.flush();
+        writeAllToStdoutPipe(msg.dump() + "\n");
     }
 
     void runStdinLoop() {
-        std::string line;
-        while (running_.load() && std::getline(std::cin, line)) {
-            if (line.empty()) continue;
+        if (!hasValidStdinPipe()) {
+            // Stay alive rather than silently exiting when launched without stdin handle
+            return;
+        }
 
-            nlohmann::json req;
-            try {
-                req = nlohmann::json::parse(line);
-            } catch (const std::exception& e) {
-                sendJson({ { "ok", false }, { "error", std::string("Invalid JSON: ") + e.what() } });
-                continue;
-            }
+        std::string pending;
+        char chunk[4096];
+        size_t n = 0;
 
-            const int reqId = req.value("id", 0);
-            const std::string cmd = req.value("cmd", "");
+        while (running_.load() && readChunkFromStdinPipe(chunk, sizeof(chunk), n)) {
+            pending.append(chunk, n);
 
-            if (cmd == "shutdown") {
-                sendJson({ { "id", reqId }, { "ok", true } });
-                juce::MessageManager::callAsync([this]() { quit(); });
-                break;
-            }
+            size_t newlinePos = std::string::npos;
+            while ((newlinePos = pending.find('\n')) != std::string::npos) {
+                std::string line = pending.substr(0, newlinePos);
+                pending.erase(0, newlinePos + 1);
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                if (line.empty()) continue;
 
-            // Commands that mutate AudioProcessorGraph or open native HWNDs MUST run on JUCE Message Thread
-            const bool needsMessageThread =
-                (cmd == "load" || cmd == "unload" || cmd == "open_editor" || cmd == "close_editor" ||
-                 cmd == "scan" || cmd == "set_audio_device" || cmd == "get_state" || cmd == "set_state");
+                nlohmann::json req;
+                try {
+                    req = nlohmann::json::parse(line);
+                } catch (const std::exception& e) {
+                    sendJson({ { "ok", false }, { "error", std::string("Invalid JSON: ") + e.what() } });
+                    continue;
+                }
 
-            if (needsMessageThread) {
-                juce::MessageManager::callAsync([this, reqId, cmd, req]() {
+                const int reqId = req.value("id", 0);
+                const std::string cmd = req.value("cmd", "");
+
+                if (cmd == "shutdown") {
+                    sendJson({ { "id", reqId }, { "ok", true } });
+                    juce::MessageManager::callAsync([this]() { quit(); });
+                    return;
+                }
+
+                // Commands that mutate AudioProcessorGraph or open native HWNDs MUST run on JUCE Message Thread
+                const bool needsMessageThread =
+                    (cmd == "load" || cmd == "unload" || cmd == "open_editor" || cmd == "close_editor" ||
+                     cmd == "scan" || cmd == "set_audio_device" || cmd == "get_state" || cmd == "set_state");
+
+                if (needsMessageThread) {
+                    juce::MessageManager::callAsync([this, reqId, cmd, req]() {
+                        nlohmann::json resp = handleCommand(cmd, req);
+                        resp["id"] = reqId;
+                        sendJson(resp);
+                    });
+                } else {
                     nlohmann::json resp = handleCommand(cmd, req);
                     resp["id"] = reqId;
                     sendJson(resp);
-                });
-            } else {
-                nlohmann::json resp = handleCommand(cmd, req);
-                resp["id"] = reqId;
-                sendJson(resp);
+                }
             }
         }
 

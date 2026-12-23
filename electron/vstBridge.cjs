@@ -95,7 +95,13 @@ class BinaryBridgeClient {
   }
 
   isRunning() {
-    return Boolean(this.proc && !this.proc.killed && this.proc.exitCode === null);
+    return Boolean(
+      this.proc &&
+        !this.proc.killed &&
+        this.proc.exitCode === null &&
+        this.proc.stdin &&
+        !this.proc.stdin.destroyed
+    );
   }
 
   ensureStarted() {
@@ -105,6 +111,7 @@ class BinaryBridgeClient {
     this.starting = new Promise((resolve) => {
       try {
         const proc = spawn(this.exePath, [], {
+          cwd: path.dirname(this.exePath),
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
         });
@@ -316,21 +323,45 @@ class JuceHostClient {
     this.nextReqId = 1;
     this.pending = new Map();
     this.starting = null;
+    this.lastError = null;
+    this.lastStderr = '';
+    this.lastExitCode = null;
   }
 
   isRunning() {
-    return Boolean(this.proc && !this.proc.killed && this.proc.exitCode === null);
+    return Boolean(
+      this.proc &&
+        !this.proc.killed &&
+        this.proc.exitCode === null &&
+        this.proc.stdin &&
+        !this.proc.stdin.destroyed
+    );
+  }
+
+  describeFailure(fallback) {
+    const parts = [fallback];
+    if (this.lastExitCode !== null && this.lastExitCode !== undefined) {
+      parts.push(`exit code ${this.lastExitCode}`);
+    }
+    if (this.lastError) parts.push(this.lastError);
+    if (this.lastStderr) parts.push(this.lastStderr.slice(0, 200));
+    return parts.join(' — ');
   }
 
   ensureStarted() {
     if (this.isRunning()) return Promise.resolve(true);
     if (this.starting) return this.starting;
 
+    this.lastError = null;
+    this.lastStderr = '';
+    this.lastExitCode = null;
+
     this.starting = new Promise((resolve) => {
       try {
         const proc = spawn(this.exePath, [], {
+          cwd: path.dirname(this.exePath),
           stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: false,
+          windowsHide: true,
         });
         this.proc = proc;
         this.rl = readline.createInterface({ input: proc.stdout });
@@ -355,21 +386,30 @@ class JuceHostClient {
 
         proc.stderr.on('data', (chunk) => {
           const msg = chunk.toString('utf8').trim();
-          if (msg) console.error(`[HexaNativeHost] ${msg}`);
+          if (msg) {
+            this.lastStderr = this.lastStderr ? `${this.lastStderr} ${msg}` : msg;
+            console.error(`[HexaNativeHost] ${msg}`);
+          }
         });
         proc.on('error', (err) => {
-          console.error('[HexaNativeHost] spawn error:', err?.message || err);
-          this._rejectAll(new Error(`JUCE native host failed to start: ${err?.message || err}`));
+          const detail = err?.message || String(err);
+          this.lastError = detail;
+          console.error('[HexaNativeHost] spawn error:', detail);
+          this._rejectAll(new Error(`JUCE native host failed to start: ${detail}`));
           this.proc = null;
         });
-        proc.on('exit', (code) => {
-          this._rejectAll(new Error(`JUCE native host exited (code ${code})`));
+        proc.on('exit', (code, signal) => {
+          this.lastExitCode = code;
+          const why = signal ? `signal ${signal}` : `code ${code}`;
+          const extra = this.lastStderr ? ` (${this.lastStderr.slice(0, 160)})` : '';
+          this._rejectAll(new Error(`JUCE native host exited (${why})${extra}`));
           this.proc = null;
         });
 
         resolve(true);
       } catch (err) {
-        console.error('[HexaNativeHost] start exception:', err?.message || err);
+        this.lastError = err?.message || String(err);
+        console.error('[HexaNativeHost] start exception:', this.lastError);
         this.proc = null;
         resolve(false);
       } finally {
@@ -389,15 +429,15 @@ class JuceHostClient {
 
   async send(cmd, body = {}, timeoutMs = 20000) {
     const ok = await this.ensureStarted();
-    if (!ok || !this.proc || !this.proc.stdin) {
-      throw new Error('Hexa Native Host (JUCE) executable is not running');
+    if (!ok || !this.isRunning()) {
+      throw new Error(this.describeFailure('Hexa Native Host (JUCE) could not start'));
     }
     const id = this.nextReqId++;
     const line = JSON.stringify({ id, cmd, ...body }) + '\n';
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`JUCE host request timed out (cmd=${cmd})`));
+        reject(new Error(this.describeFailure(`JUCE host request timed out (cmd=${cmd})`)));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
@@ -554,7 +594,7 @@ function createVstBridgeManager() {
         };
       }
 
-      let lastError = 'Failed to load plugin.';
+      const errors = [];
       for (const backend of attempts) {
         try {
           let res;
@@ -578,13 +618,13 @@ function createVstBridgeManager() {
               backend,
             };
           }
-          lastError = res?.error || `${backend} could not load ${path.basename(filePath)}`;
+          errors.push(`[${backend}] ${res?.error || `Could not load ${path.basename(filePath)}`}`);
         } catch (err) {
-          lastError = err?.message || String(err);
+          errors.push(`[${backend}] ${err?.message || String(err)}`);
         }
       }
 
-      return { ok: false, error: lastError };
+      return { ok: false, error: errors.join(' | ') || 'Failed to load plugin.' };
     },
 
     async unloadPlugin(instanceId) {
