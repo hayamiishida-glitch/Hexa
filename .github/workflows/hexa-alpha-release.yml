@@ -40,6 +40,17 @@ jobs:
         shell: pwsh
         run: npm install --legacy-peer-deps
 
+      - name: Build native C++ VST host bridge
+        shell: pwsh
+        run: |
+          cmake -S native/hexa-vst-bridge -B native/hexa-vst-bridge/build-win -A x64
+          cmake --build native/hexa-vst-bridge/build-win --config Release
+          if (-not (Test-Path "native/hexa-vst-bridge/dist/hexa-vst-bridge.exe")) {
+            Write-Error "Missing native/hexa-vst-bridge/dist/hexa-vst-bridge.exe after CMake build"
+            exit 1
+          }
+          & "native/hexa-vst-bridge/dist/hexa-vst-bridge.exe" --self-test
+
       - name: Lint, build, and verify Hexa
         shell: pwsh
         run: |
@@ -50,6 +61,7 @@ jobs:
           node --check electron/updater.cjs
           node --check electron/storage.cjs
           node --check electron/plugins.cjs
+          node --check electron/vstBridge.cjs
           npm run verify
 
       - name: Embed release update source
@@ -74,7 +86,8 @@ jobs:
           $unpackedExe = "release/win-unpacked/Hexa.exe"
           $asar = "release/win-unpacked/resources/app.asar"
           $icon = "release/win-unpacked/resources/icons/icon.ico"
-          foreach ($path in @($installer, $unpackedExe, $asar, $icon)) {
+          $vstBridge = "release/win-unpacked/resources/bin/hexa-vst-bridge.exe"
+          foreach ($path in @($installer, $unpackedExe, $asar, $icon, $vstBridge)) {
             if (-not (Test-Path $path)) {
               Write-Error "Missing expected packaged file: $path"
               exit 1

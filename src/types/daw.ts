@@ -223,6 +223,31 @@ export interface TrackRouteSend {
   enabled: boolean;
 }
 
+export interface ExternalVstParam {
+  id: number;
+  name: string;
+  label?: string;
+  value: number; // normalized 0..1
+  defaultValue?: number;
+  stepCount?: number;
+}
+
+export interface TrackExternalVstConfig {
+  pluginId: string;
+  name: string;
+  format: 'VST2' | 'VST3' | 'AU' | 'AAX';
+  vendor: string;
+  filePath: string;
+  enabled: boolean;
+  isInstrument: boolean;
+  hasEditor?: boolean;
+  params?: ExternalVstParam[];
+  stateBase64?: string;
+  instanceId?: number | null;
+  bridgeStatus?: 'idle' | 'loading' | 'active' | 'error' | 'unavailable';
+  bridgeError?: string;
+}
+
 export interface Track {
   id: string;
   name: string;
@@ -236,6 +261,7 @@ export interface Track {
   armed: boolean;
   monitor: boolean;
   instrument: InstrumentParams;
+  vstPlugin?: TrackExternalVstConfig;
   effects: TrackEffects;
   sends?: TrackSends;
   trackSendRoutes?: TrackRouteSend[]; // arbitrary track-to-track signal sends

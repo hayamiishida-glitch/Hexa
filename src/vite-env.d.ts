@@ -210,10 +210,82 @@ interface HexaUpdaterBridge {
   onOpenUpdates: (callback: () => void) => () => void;
 }
 
+interface HexaVstStatus {
+  ok: boolean;
+  available: boolean;
+  running: boolean;
+  binaryPath: string | null;
+  activeInstances: number;
+  platform: string;
+  arch: string;
+  capabilities?: string[];
+  reason?: string | null;
+}
+
+interface HexaVstParamInfo {
+  id: number;
+  name: string;
+  label?: string;
+  value: number;
+  defaultValue?: number;
+  stepCount?: number;
+}
+
+interface HexaVstLoadResult {
+  ok: boolean;
+  instanceId?: number;
+  format?: string;
+  name?: string;
+  vendor?: string;
+  isInstrument?: boolean;
+  hasEditor?: boolean;
+  numInputs?: number;
+  numOutputs?: number;
+  params?: HexaVstParamInfo[];
+  error?: string;
+}
+
+interface HexaVstMidiEvent {
+  deltaFrames: number;
+  status: number;
+  data1: number;
+  data2: number;
+  flags?: number;
+}
+
+interface HexaVstBridge {
+  getStatus: () => Promise<HexaVstStatus>;
+  loadPlugin: (opts: {
+    path: string;
+    format?: string;
+    sampleRate?: number;
+    blockSize?: number;
+  }) => Promise<HexaVstLoadResult>;
+  unloadPlugin: (instanceId: number) => Promise<{ ok: boolean; error?: string }>;
+  processBlock: (opts: {
+    instanceId: number;
+    numFrames: number;
+    midi?: HexaVstMidiEvent[];
+    samplePos?: number;
+    bpm?: number;
+    isPlaying?: boolean;
+    left: Float32Array;
+    right: Float32Array;
+  }) => Promise<{ ok: boolean; frames?: number; left?: Float32Array; right?: Float32Array; error?: string }>;
+  sendMidi: (instanceId: number, events: HexaVstMidiEvent[]) => Promise<{ ok: boolean; error?: string }>;
+  setParam: (instanceId: number, paramId: number, value: number) => Promise<{ ok: boolean; error?: string }>;
+  getParams: (instanceId: number) => Promise<{ ok: boolean; params: HexaVstParamInfo[]; error?: string }>;
+  openEditor: (instanceId: number) => Promise<{ ok: boolean; width?: number; height?: number; error?: string }>;
+  closeEditor: (instanceId: number) => Promise<{ ok: boolean; error?: string }>;
+  getState: (instanceId: number) => Promise<{ ok: boolean; stateBase64?: string; error?: string }>;
+  setState: (instanceId: number, stateBase64: string) => Promise<{ ok: boolean; error?: string }>;
+}
+
 interface Window {
   hexaWindow?: HexaWindowBridge;
   hexaUpdater?: HexaUpdaterBridge;
   hexaStorage?: HexaStorageBridge;
   hexaPlugins?: HexaPluginsBridge;
+  hexaVst?: HexaVstBridge;
   hexaSystem?: HexaSystemBridge;
 }

@@ -1,5 +1,6 @@
 import { EQEffect, MAX_EXTRA_EQ_BANDS, TrackEffects, TrackRouteSend } from '../types/daw';
 import { createReverseDspNode, resolveReverseWindowMs, ReverseDspHandle } from './reverseProcessor';
+import { createVstPluginInsertNode, VstPluginNodeHandle } from './vstPluginNode';
 
 export function createExtraEqPool(ctx: BaseAudioContext): BiquadFilterNode[] {
   const pool: BiquadFilterNode[] = [];
@@ -134,6 +135,7 @@ export function createDriveCurve(amount: number): Float32Array<ArrayBuffer> {
 
 export interface TrackChannelNodes {
   input: GainNode;
+  vstInsert: VstPluginNodeHandle;
   eqLow: BiquadFilterNode;
   eqMid: BiquadFilterNode;
   eqHigh: BiquadFilterNode;
@@ -195,6 +197,7 @@ export function buildTrackChannel(
   bpm = 120
 ): TrackChannelNodes {
   const input = ctx.createGain();
+  const vstInsert = createVstPluginInsertNode(ctx);
 
   // 3-band EQ
   const eqLow = ctx.createBiquadFilter();
@@ -215,7 +218,8 @@ export function buildTrackChannel(
   const eqTrim = ctx.createGain();
   eqTrim.gain.value = 1;
 
-  input.connect(eqLow);
+  input.connect(vstInsert.input);
+  vstInsert.output.connect(eqLow);
   eqLow.connect(eqMid);
   eqMid.connect(eqHigh);
   let lastEqNode: AudioNode = eqHigh;
@@ -395,6 +399,7 @@ export function buildTrackChannel(
 
   const nodes: TrackChannelNodes = {
     input,
+    vstInsert,
     eqLow,
     eqMid,
     eqHigh,
@@ -662,6 +667,7 @@ export function rerouteTrackChannel(nodes: TrackChannelNodes, nextDestination: A
 export function disconnectTrackChannel(nodes: TrackChannelNodes): void {
   try {
     nodes.input.disconnect();
+    nodes.vstInsert.disconnect();
     nodes.reverseDsp.disconnect();
     nodes.reverseDry.disconnect();
     nodes.reverseWet.disconnect();

@@ -57,8 +57,12 @@ const requiredFiles = [
   'electron/main.cjs',
   'electron/preload.cjs',
   'electron/updater.cjs',
+  'electron/vstBridge.cjs',
   'electron/icons/icon.ico',
   'electron/icons/icon.png',
+  'native/hexa-vst-bridge/CMakeLists.txt',
+  'native/hexa-vst-bridge/vst_abi.hpp',
+  'native/hexa-vst-bridge/hexa_vst_bridge.cpp',
   'public/logo.png',
   'public/favicon.ico',
   'electron-builder.yml',
@@ -242,6 +246,7 @@ if (exists('electron/main.cjs')) {
     ['process.resourcesPath', 'Packaged extraResources icon fallback present'],
     ['hexa-updater:check', 'GitHub Releases update check IPC handler registered'],
     ['scheduleStartupCheck', 'Automatic startup update check scheduled'],
+    ['hexa-vst:load', 'Native C++ VST host IPC handlers registered'],
   ];
   for (const [token, desc] of requiredTokens) {
     if (mainCjs.includes(token)) {
@@ -258,6 +263,11 @@ if (exists('electron/preload.cjs')) {
     pass('Preload script exposes window.hexaUpdater bridge');
   } else {
     fail('electron/preload.cjs missing window.hexaUpdater bridge');
+  }
+  if (preloadCjs.includes('hexaVst') && preloadCjs.includes('hexa-vst:process-block')) {
+    pass('Preload script exposes window.hexaVst C++ bridge');
+  } else {
+    fail('electron/preload.cjs missing window.hexaVst C++ bridge');
   }
 }
 
@@ -284,10 +294,10 @@ if (exists('electron-builder.yml')) {
   } else {
     fail('electron-builder.yml missing electron/icons/icon.ico');
   }
-  if (yml.includes('extraResources:')) {
-    pass('electron-builder.yml bundles icons via extraResources');
+  if (yml.includes('extraResources:') && yml.includes('native/hexa-vst-bridge/dist')) {
+    pass('electron-builder.yml bundles icons and C++ VST bridge via extraResources');
   } else {
-    fail('electron-builder.yml missing extraResources section');
+    fail('electron-builder.yml missing extraResources for icons or native/hexa-vst-bridge/dist');
   }
   if (yml.includes('compression: normal')) {
     pass('electron-builder.yml uses reliable normal compression');

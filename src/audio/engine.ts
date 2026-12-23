@@ -1,4 +1,4 @@
-import { AutomationParamId, InstrumentParams, ProjectData, Track } from '../types/daw';
+import { AutomationParamId, InstrumentParams, ProjectData, Track, TrackExternalVstConfig } from '../types/daw';
 import {
   applyExtraEqPool,
   applyTrackEffects,
@@ -18,6 +18,14 @@ import {
   startLiveInstrumentVoice,
 } from './instruments';
 import { ensureReverseWorklet, resolveReverseWindowMs } from './reverseProcessor';
+import {
+  buildVstConfigKey,
+  ensureVstBridgeWorklet,
+  LoadedNativeVstSession,
+  queryVstBridgeStatus,
+  renderExternalVstOfflineBuffer,
+  VstBridgeStatusSnapshot,
+} from './vstPluginNode';
 import { BUILTIN_SAMPLE_SPECS } from '../utils/builtinSamples';
 import { beatsToSeconds, computeWaveformPeaks, encodeWavFromAudioBuffer } from '../utils/music';
 import { evaluateAutomationLane, normToAutoValue } from '../utils/theory';
@@ -167,6 +175,10 @@ class DawAudioEngine {
   private audioBuffers = new Map<string, AudioBuffer>();
   private liveVoices = new Map<string, LiveVoice>();
   private activeAudioSources: AudioBufferSourceNode[] = [];
+  private vstSessions = new Map<string, LoadedNativeVstSession>();
+  private vstLoadingPromises = new Map<string, Promise<void>>();
+  private scheduledVstMidiTimers: number[] = [];
+  private onVstSessionUpdated: ((trackId: string, patch: Partial<TrackExternalVstConfig>) => void) | null = null;
 
   // Transport scheduler state
   private project: ProjectData | null = null;
@@ -207,11 +219,13 @@ class DawAudioEngine {
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
-      ensureReverseWorklet(this.ctx).then((ok) => {
-        if (ok && this.project) {
-          this.rebuildAllTrackChannels();
+      Promise.all([ensureReverseWorklet(this.ctx), ensureVstBridgeWorklet(this.ctx)]).then(
+        ([revOk, vstOk]) => {
+          if ((revOk || vstOk) && this.project) {
+            this.rebuildAllTrackChannels();
+          }
         }
-      });
+      );
 
       this.masterEqLow = this.ctx.createBiquadFilter();
       this.masterEqLow.type = 'lowshelf';
@@ -510,15 +524,262 @@ class DawAudioEngine {
       );
 
       this.applyTrackAutomationAtBeat(track, ch, anySolo, this.playheadBeat, t, 0.02, targetTrack);
+
+      this.syncTrackVstChannel(track, ch, project.bpm);
     });
 
-    // Clean up deleted tracks
+    // Clean up deleted tracks & stale VST instances
     this.channels.forEach((ch, id) => {
       if (!activeIds.has(id)) {
         disconnectTrackChannel(ch);
         this.channels.delete(id);
       }
     });
+    this.vstSessions.forEach((session, id) => {
+      if (!activeIds.has(id)) {
+        if (window.hexaVst && session.instanceId) {
+          window.hexaVst.unloadPlugin(session.instanceId).catch(() => {});
+        }
+        this.vstSessions.delete(id);
+      }
+    });
+  }
+
+  public setVstSessionListener(cb: ((trackId: string, patch: Partial<TrackExternalVstConfig>) => void) | null): void {
+    this.onVstSessionUpdated = cb;
+  }
+
+  public async getVstBridgeStatus(): Promise<VstBridgeStatusSnapshot> {
+    return queryVstBridgeStatus();
+  }
+
+  private syncTrackVstChannel(track: Track, ch: TrackChannelNodes, bpm: number): void {
+    const vst = track.vstPlugin;
+    const existing = this.vstSessions.get(track.id);
+
+    if (!vst) {
+      if (existing) {
+        if (window.hexaVst && existing.instanceId) {
+          window.hexaVst.unloadPlugin(existing.instanceId).catch(() => {});
+        }
+        this.vstSessions.delete(track.id);
+      }
+      ch.vstInsert.setActive(false, false, null);
+      return;
+    }
+
+    const desiredKey = buildVstConfigKey(vst);
+    if (existing && existing.configKey !== desiredKey) {
+      if (window.hexaVst && existing.instanceId) {
+        window.hexaVst.unloadPlugin(existing.instanceId).catch(() => {});
+      }
+      this.vstSessions.delete(track.id);
+    }
+
+    const activeSession = this.vstSessions.get(track.id);
+    if (activeSession) {
+      ch.vstInsert.setTransportContext(0, bpm, this.isPlaying);
+      ch.vstInsert.setActive(Boolean(vst.enabled && activeSession.instanceId), activeSession.isInstrument, activeSession.instanceId);
+      return;
+    }
+
+    ch.vstInsert.setActive(false, vst.isInstrument, null);
+
+    if (!window.hexaVst) {
+      if (vst.bridgeStatus !== 'unavailable') {
+        this.onVstSessionUpdated?.(track.id, {
+          bridgeStatus: 'unavailable',
+          bridgeError: 'Native C++ VST host requires Hexa desktop runtime.',
+          instanceId: null,
+        });
+      }
+      return;
+    }
+
+    if (vst.bridgeStatus === 'error') {
+      return;
+    }
+
+    if (!this.vstLoadingPromises.has(track.id)) {
+      const loader = this.loadNativeVstForTrack(track.id, vst).finally(() => {
+        this.vstLoadingPromises.delete(track.id);
+      });
+      this.vstLoadingPromises.set(track.id, loader);
+    }
+  }
+
+  private async loadNativeVstForTrack(trackId: string, vst: TrackExternalVstConfig): Promise<void> {
+    if (!window.hexaVst) return;
+    const sr = this.ctx?.sampleRate ?? 48000;
+    const key = buildVstConfigKey(vst);
+
+    try {
+      const res = await window.hexaVst.loadPlugin({
+        path: vst.filePath,
+        format: vst.format,
+        sampleRate: sr,
+        blockSize: 512,
+      });
+
+      if (!res?.ok || !res.instanceId) {
+        this.onVstSessionUpdated?.(trackId, {
+          bridgeStatus: 'error',
+          bridgeError: res?.error || 'Failed to load C++ VST binary',
+          instanceId: null,
+        });
+        return;
+      }
+
+      if (vst.stateBase64) {
+        await window.hexaVst.setState(res.instanceId, vst.stateBase64).catch(() => {});
+      } else if (Array.isArray(vst.params) && vst.params.length > 0) {
+        for (const p of vst.params) {
+          await window.hexaVst.setParam(res.instanceId, p.id, p.value).catch(() => {});
+        }
+      }
+
+      const freshParams = await window.hexaVst.getParams(res.instanceId).catch(() => null);
+      const params = Array.isArray(freshParams?.params) && freshParams.params.length > 0
+        ? freshParams.params
+        : res.params || [];
+
+      const session: LoadedNativeVstSession = {
+        trackId,
+        configKey: key,
+        instanceId: res.instanceId,
+        isInstrument: Boolean(res.isInstrument ?? vst.isInstrument),
+        hasEditor: Boolean(res.hasEditor),
+        params,
+      };
+      this.vstSessions.set(trackId, session);
+
+      const ch = this.channels.get(trackId);
+      if (ch) {
+        ch.vstInsert.setActive(Boolean(vst.enabled), session.isInstrument, session.instanceId);
+      }
+
+      this.onVstSessionUpdated?.(trackId, {
+        instanceId: session.instanceId,
+        isInstrument: session.isInstrument,
+        hasEditor: session.hasEditor,
+        vendor: res.vendor || vst.vendor,
+        name: res.name || vst.name,
+        params,
+        bridgeStatus: 'active',
+        bridgeError: undefined,
+      });
+    } catch (err) {
+      this.onVstSessionUpdated?.(trackId, {
+        bridgeStatus: 'error',
+        bridgeError: err instanceof Error ? err.message : 'Unable to initialize native VST plugin',
+        instanceId: null,
+      });
+    }
+  }
+
+  public async loadTrackExternalPlugin(
+    trackId: string,
+    config: TrackExternalVstConfig
+  ): Promise<TrackExternalVstConfig> {
+    this.ensureContext();
+    const existing = this.vstSessions.get(trackId);
+    if (existing && window.hexaVst && existing.instanceId) {
+      await window.hexaVst.unloadPlugin(existing.instanceId).catch(() => {});
+      this.vstSessions.delete(trackId);
+    }
+
+    if (!window.hexaVst) {
+      return {
+        ...config,
+        enabled: true,
+        instanceId: null,
+        bridgeStatus: 'unavailable',
+        bridgeError: 'Native C++ VST host runs inside the Hexa desktop build (hexa-vst-bridge).',
+      };
+    }
+
+    const res = await window.hexaVst.loadPlugin({
+      path: config.filePath,
+      format: config.format,
+      sampleRate: this.ctx?.sampleRate ?? 48000,
+      blockSize: 512,
+    });
+
+    if (!res?.ok || !res.instanceId) {
+      return {
+        ...config,
+        enabled: false,
+        instanceId: null,
+        bridgeStatus: 'error',
+        bridgeError: res?.error || 'Could not load native C++ VST plugin.',
+      };
+    }
+
+    const params = Array.isArray(res.params) ? res.params : [];
+    const session: LoadedNativeVstSession = {
+      trackId,
+      configKey: buildVstConfigKey(config),
+      instanceId: res.instanceId,
+      isInstrument: Boolean(res.isInstrument ?? config.isInstrument),
+      hasEditor: Boolean(res.hasEditor),
+      params,
+    };
+    this.vstSessions.set(trackId, session);
+
+    const ch = this.channels.get(trackId);
+    if (ch) {
+      ch.vstInsert.setActive(true, session.isInstrument, session.instanceId);
+    }
+
+    return {
+      ...config,
+      name: res.name || config.name,
+      vendor: res.vendor || config.vendor,
+      enabled: true,
+      isInstrument: session.isInstrument,
+      hasEditor: session.hasEditor,
+      params,
+      instanceId: session.instanceId,
+      bridgeStatus: 'active',
+      bridgeError: undefined,
+    };
+  }
+
+  public async unloadTrackExternalPlugin(trackId: string): Promise<void> {
+    const ch = this.channels.get(trackId);
+    if (ch) {
+      ch.vstInsert.setActive(false, false, null);
+    }
+    const existing = this.vstSessions.get(trackId);
+    if (existing) {
+      this.vstSessions.delete(trackId);
+      if (window.hexaVst && existing.instanceId) {
+        await window.hexaVst.unloadPlugin(existing.instanceId).catch(() => {});
+      }
+    }
+  }
+
+  public async setTrackVstParam(trackId: string, paramId: number, value: number): Promise<boolean> {
+    const session = this.vstSessions.get(trackId);
+    if (!session || !window.hexaVst || !session.instanceId) return false;
+    const norm = Math.max(0, Math.min(1, value));
+    const res = await window.hexaVst.setParam(session.instanceId, paramId, norm);
+    return Boolean(res?.ok);
+  }
+
+  public async openTrackVstEditor(trackId: string): Promise<{ ok: boolean; error?: string }> {
+    const session = this.vstSessions.get(trackId);
+    if (!session || !window.hexaVst || !session.instanceId) {
+      return { ok: false, error: 'Native C++ VST instance is not active on this track.' };
+    }
+    return window.hexaVst.openEditor(session.instanceId);
+  }
+
+  public async getTrackVstState(trackId: string): Promise<string> {
+    const session = this.vstSessions.get(trackId);
+    if (!session || !window.hexaVst || !session.instanceId) return '';
+    const res = await window.hexaVst.getState(session.instanceId).catch(() => null);
+    return res?.stateBase64 || '';
   }
 
   private rebuildAllTrackChannels(): void {
@@ -879,6 +1140,18 @@ class DawAudioEngine {
       }
     });
     this.liveVoices.clear();
+    for (const timer of this.scheduledVstMidiTimers) {
+      clearTimeout(timer);
+    }
+    this.scheduledVstMidiTimers = [];
+    if (window.hexaVst) {
+      this.vstSessions.forEach((session) => {
+        if (session.instanceId) {
+          // MIDI CC 123 (All Notes Off)
+          window.hexaVst!.sendMidi(session.instanceId, [{ deltaFrames: 0, status: 0xb0, data1: 123, data2: 0 }]).catch(() => {});
+        }
+      });
+    }
   }
 
   public pause(): void {
@@ -1104,15 +1377,40 @@ class DawAudioEngine {
             const delaySec = Math.max(0, beatsToSeconds(absStart - this.playheadBeat, bpm));
             const maxDurBeats = Math.max(0.05, Math.min(note.durationBeats, clipEnd - absStart));
             const durSec = beatsToSeconds(maxDurBeats, bpm);
-            scheduleInstrumentNote(
-              ctx,
-              ch.input,
-              this.getEffectiveInstrumentAtBeat(track, absStart),
-              note.pitch,
-              note.velocity,
-              baseAudioTime + delaySec,
-              durSec
+            const vstSession = this.vstSessions.get(track.id);
+            const useExternalVst = Boolean(
+              track.vstPlugin?.enabled &&
+                track.vstPlugin.isInstrument &&
+                vstSession?.instanceId &&
+                window.hexaVst
             );
+
+            if (useExternalVst && vstSession && window.hexaVst) {
+              const instId = vstSession.instanceId;
+              const pitch = Math.max(0, Math.min(127, Math.round(note.pitch)));
+              const vel = Math.max(1, Math.min(127, Math.round(note.velocity * 127)));
+              const delayMs = Math.max(0, Math.round(delaySec * 1000));
+              const durMs = Math.max(25, Math.round(durSec * 1000));
+
+              const onTimer = window.setTimeout(() => {
+                if (!this.isPlaying) return;
+                window.hexaVst?.sendMidi(instId, [{ deltaFrames: 0, status: 0x90, data1: pitch, data2: vel }]).catch(() => {});
+              }, delayMs);
+              const offTimer = window.setTimeout(() => {
+                window.hexaVst?.sendMidi(instId, [{ deltaFrames: 0, status: 0x80, data1: pitch, data2: 0 }]).catch(() => {});
+              }, delayMs + durMs);
+              this.scheduledVstMidiTimers.push(onTimer, offTimer);
+            } else {
+              scheduleInstrumentNote(
+                ctx,
+                ch.input,
+                this.getEffectiveInstrumentAtBeat(track, absStart),
+                note.pitch,
+                note.velocity,
+                baseAudioTime + delaySec,
+                durSec
+              );
+            }
           }
         });
       });
@@ -1123,6 +1421,15 @@ class DawAudioEngine {
   public noteOn(track: Track, pitch: number, velocity = 0.82): void {
     const ctx = this.ensureContext();
     const ch = this.getOrCreateChannel(track);
+    const vstSession = this.vstSessions.get(track.id);
+    if (track.vstPlugin?.enabled && track.vstPlugin.isInstrument && vstSession?.instanceId && window.hexaVst) {
+      const vel = Math.max(1, Math.min(127, Math.round(velocity * 127)));
+      window.hexaVst.sendMidi(vstSession.instanceId, [
+        { deltaFrames: 0, status: 0x90, data1: Math.max(0, Math.min(127, Math.round(pitch))), data2: vel },
+      ]).catch(() => {});
+      return;
+    }
+
     const key = `${track.id}_${pitch}`;
     if (this.liveVoices.has(key)) {
       this.liveVoices.get(key)?.stop(0.02);
@@ -1133,6 +1440,15 @@ class DawAudioEngine {
   }
 
   public noteOff(trackId: string, pitch: number): void {
+    const vstSession = this.vstSessions.get(trackId);
+    const track = this.project?.tracks.find((t) => t.id === trackId);
+    if (track?.vstPlugin?.enabled && track.vstPlugin.isInstrument && vstSession?.instanceId && window.hexaVst) {
+      window.hexaVst.sendMidi(vstSession.instanceId, [
+        { deltaFrames: 0, status: 0x80, data1: Math.max(0, Math.min(127, Math.round(pitch))), data2: 0 },
+      ]).catch(() => {});
+      return;
+    }
+
     const key = `${trackId}_${pitch}`;
     const voice = this.liveVoices.get(key);
     if (voice) {
@@ -1144,6 +1460,16 @@ class DawAudioEngine {
   public previewNote(track: Track, pitch: number, velocity = 0.78, durationSec = 0.3): void {
     const ctx = this.ensureContext();
     const ch = this.getOrCreateChannel(track);
+    const vstSession = this.vstSessions.get(track.id);
+    if (track.vstPlugin?.enabled && track.vstPlugin.isInstrument && vstSession?.instanceId && window.hexaVst) {
+      const p = Math.max(0, Math.min(127, Math.round(pitch)));
+      const vel = Math.max(1, Math.min(127, Math.round(velocity * 127)));
+      window.hexaVst.sendMidi(vstSession.instanceId, [{ deltaFrames: 0, status: 0x90, data1: p, data2: vel }]).catch(() => {});
+      window.setTimeout(() => {
+        window.hexaVst?.sendMidi(vstSession.instanceId, [{ deltaFrames: 0, status: 0x80, data1: p, data2: 0 }]).catch(() => {});
+      }, Math.max(50, Math.round(durationSec * 1000)));
+      return;
+    }
     scheduleInstrumentNote(ctx, ch.input, track.instrument, pitch, velocity, ctx.currentTime, durationSec);
   }
 
@@ -2119,53 +2445,139 @@ class DawAudioEngine {
         scheduleOfflineParam(lanes.find((l) => l.param === 'fx.reverb.damping'), ch.reverbDamp.frequency, (n) => Math.max(1200, Math.min(18000, normToAutoValue('fx.reverb.damping', n))));
         scheduleOfflineParam(lanes.find((l) => l.param === 'fx.reverb.lowCut'), ch.reverbLowCut.frequency, (n) => Math.max(20, Math.min(600, normToAutoValue('fx.reverb.lowCut', n))));
       }
+    });
 
-      track.clips.forEach((clip) => {
-        const clipEnd = clip.startBeat + clip.durationBeats;
-        if (clipEnd <= rangeStartBeat || clip.startBeat >= rangeEndBeat) return;
+    const preRenderedVstTracks = new Map<string, AudioBuffer>();
+    const totalOfflineSamples = Math.ceil(totalSec * sampleRate);
 
-        if (clip.type === 'audio' && clip.audioId) {
-          const buf = this.audioBuffers.get(clip.audioId);
-          if (!buf) return;
-          const overlapStart = Math.max(clip.startBeat, rangeStartBeat);
-          const overlapEnd = Math.min(clipEnd, rangeEndBeat);
-          const whenSec = beatsToSeconds(overlapStart - rangeStartBeat, project.bpm);
-          const offsetSec =
-            (clip.audioOffsetSec || 0) + beatsToSeconds(overlapStart - clip.startBeat, project.bpm);
-          const durSec = Math.min(
-            buf.duration - offsetSec,
-            beatsToSeconds(overlapEnd - overlapStart, project.bpm)
-          );
-          if (durSec <= 0.01) return;
+      for (const track of project.tracks) {
+        if (!track.vstPlugin?.enabled) continue;
+        const vstSession = this.vstSessions.get(track.id);
+        if (!vstSession?.instanceId || !window.hexaVst) continue;
 
-          const src = offline.createBufferSource();
-          src.buffer = buf;
-          const g = offline.createGain();
-          g.gain.value = clip.gain ?? 1;
-          src.connect(g);
-          g.connect(ch.input);
-          src.start(whenSec, offsetSec, durSec);
+        let sourceAudio: AudioBuffer | null = null;
+        if (!track.vstPlugin.isInstrument) {
+          const preCtx = new OfflineAudioContext(2, totalOfflineSamples, sampleRate);
+          let hasSource = false;
+          for (const clip of track.clips) {
+            const clipEnd = clip.startBeat + clip.durationBeats;
+            if (clipEnd <= rangeStartBeat || clip.startBeat >= rangeEndBeat) continue;
+            if (clip.type === 'audio' && clip.audioId) {
+              const buf = this.audioBuffers.get(clip.audioId);
+              if (!buf) continue;
+              const overlapStart = Math.max(clip.startBeat, rangeStartBeat);
+              const overlapEnd = Math.min(clipEnd, rangeEndBeat);
+              const whenSec = beatsToSeconds(overlapStart - rangeStartBeat, project.bpm);
+              const offsetSec = (clip.audioOffsetSec || 0) + beatsToSeconds(overlapStart - clip.startBeat, project.bpm);
+              const durSec = Math.min(buf.duration - offsetSec, beatsToSeconds(overlapEnd - overlapStart, project.bpm));
+              if (durSec <= 0.01) continue;
+              const src = preCtx.createBufferSource();
+              src.buffer = buf;
+              const g = preCtx.createGain();
+              g.gain.value = clip.gain ?? 1;
+              src.connect(g);
+              g.connect(preCtx.destination);
+              src.start(whenSec, offsetSec, durSec);
+              hasSource = true;
+            } else if (clip.notes) {
+              for (const note of clip.notes) {
+                const absStart = clip.startBeat + note.startBeat;
+                if (absStart < rangeStartBeat || absStart >= Math.min(clipEnd, rangeEndBeat)) continue;
+                const whenSec = beatsToSeconds(absStart - rangeStartBeat, project.bpm);
+                const maxDur = Math.min(note.durationBeats, clipEnd - absStart, rangeEndBeat - absStart);
+                scheduleInstrumentNote(
+                  preCtx,
+                  preCtx.destination,
+                  this.getEffectiveInstrumentAtBeat(track, absStart),
+                  note.pitch,
+                  note.velocity,
+                  whenSec,
+                  beatsToSeconds(Math.max(0.05, maxDur), project.bpm)
+                );
+                hasSource = true;
+              }
+            }
+          }
+          if (hasSource) {
+            sourceAudio = await preCtx.startRendering();
+          }
+        }
+
+        const renderedVst = await renderExternalVstOfflineBuffer({
+          track,
+          instanceId: vstSession.instanceId,
+          bpm: project.bpm,
+          sampleRate,
+          rangeStartBeat,
+          rangeEndBeat,
+          totalSamples: totalOfflineSamples,
+          sourceAudio,
+        });
+        if (renderedVst) {
+          preRenderedVstTracks.set(track.id, renderedVst);
+        }
+      }
+
+      // Schedule track clips (using pre-rendered C++ VST audio when active)
+      project.tracks.forEach((track) => {
+        const ch = offlineChannels.get(track.id);
+        if (!ch) return;
+
+        const preVstBuf = preRenderedVstTracks.get(track.id);
+        if (preVstBuf) {
+          const vstSrc = offline.createBufferSource();
+          vstSrc.buffer = preVstBuf;
+          vstSrc.connect(ch.input);
+          vstSrc.start(0);
           return;
         }
 
-        if (!clip.notes) return;
-        clip.notes.forEach((note) => {
-          const absStart = clip.startBeat + note.startBeat;
-          if (absStart < rangeStartBeat || absStart >= Math.min(clipEnd, rangeEndBeat)) return;
-          const whenSec = beatsToSeconds(absStart - rangeStartBeat, project.bpm);
-          const maxDur = Math.min(note.durationBeats, clipEnd - absStart, rangeEndBeat - absStart);
-          scheduleInstrumentNote(
-            offline,
-            ch.input,
-            this.getEffectiveInstrumentAtBeat(track, absStart),
-            note.pitch,
-            note.velocity,
-            whenSec,
-            beatsToSeconds(Math.max(0.05, maxDur), project.bpm)
-          );
+        track.clips.forEach((clip) => {
+          const clipEnd = clip.startBeat + clip.durationBeats;
+          if (clipEnd <= rangeStartBeat || clip.startBeat >= rangeEndBeat) return;
+
+          if (clip.type === 'audio' && clip.audioId) {
+            const buf = this.audioBuffers.get(clip.audioId);
+            if (!buf) return;
+            const overlapStart = Math.max(clip.startBeat, rangeStartBeat);
+            const overlapEnd = Math.min(clipEnd, rangeEndBeat);
+            const whenSec = beatsToSeconds(overlapStart - rangeStartBeat, project.bpm);
+            const offsetSec =
+              (clip.audioOffsetSec || 0) + beatsToSeconds(overlapStart - clip.startBeat, project.bpm);
+            const durSec = Math.min(
+              buf.duration - offsetSec,
+              beatsToSeconds(overlapEnd - overlapStart, project.bpm)
+            );
+            if (durSec <= 0.01) return;
+
+            const src = offline.createBufferSource();
+            src.buffer = buf;
+            const g = offline.createGain();
+            g.gain.value = clip.gain ?? 1;
+            src.connect(g);
+            g.connect(ch.input);
+            src.start(whenSec, offsetSec, durSec);
+            return;
+          }
+
+          if (!clip.notes) return;
+          clip.notes.forEach((note) => {
+            const absStart = clip.startBeat + note.startBeat;
+            if (absStart < rangeStartBeat || absStart >= Math.min(clipEnd, rangeEndBeat)) return;
+            const whenSec = beatsToSeconds(absStart - rangeStartBeat, project.bpm);
+            const maxDur = Math.min(note.durationBeats, clipEnd - absStart, rangeEndBeat - absStart);
+            scheduleInstrumentNote(
+              offline,
+              ch.input,
+              this.getEffectiveInstrumentAtBeat(track, absStart),
+              note.pitch,
+              note.velocity,
+              whenSec,
+              beatsToSeconds(Math.max(0.05, maxDur), project.bpm)
+            );
+          });
         });
       });
-    });
 
     const rendered = await offline.startRendering();
     return encodeWavFromAudioBuffer(rendered);
