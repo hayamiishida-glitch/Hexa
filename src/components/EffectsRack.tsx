@@ -1,12 +1,30 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ExternalLink, Loader2, Minimize2, Plus, Power, RotateCcw, Sliders, Trash2, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  Check,
+  ChevronRight,
+  ExternalLink,
+  Keyboard,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Plus,
+  Power,
+  RotateCcw,
+  Sliders,
+  Trash2,
+  Volume2,
+  X,
+} from 'lucide-react';
 import {
   AutomationParamId,
   EQEffect,
   EQExtraBand,
   EQExtraBandType,
   EffectSlotId,
+  InstrumentKind,
+  InstrumentParams,
   MAX_EXTRA_EQ_BANDS,
   MasterEffectSlotId,
   MasterEffects,
@@ -17,20 +35,37 @@ import {
   Track,
   TrackEffects,
 } from '../types/daw';
-import { createDefaultEffects, createDefaultMasterEffects, createDefaultReverseEffect } from '../data/presets';
+import {
+  createDefaultEffects,
+  createDefaultMasterEffects,
+  createDefaultReverseEffect,
+  INSTRUMENT_LABELS,
+  INSTRUMENT_PRESETS,
+} from '../data/presets';
 import { audioEngine } from '../audio/engine';
 import { Knob } from './Knob';
 import { UserPresetButton } from './UserPresetButton';
+import { InstrumentPanel } from './InstrumentPanel';
 
 interface EffectsRackProps {
   target: 'track' | 'master';
   track: Track | null;
   master: MasterEffects;
+  masterWaveform?: number[];
+  octave?: number;
+  activeNotes?: Set<number>;
+  onOctaveChange?: (oct: number) => void;
+  onUpdateInstrument?: (trackId: string, patch: Partial<InstrumentParams>) => void;
+  onSelectInstrumentKind?: (trackId: string, kind: InstrumentKind) => void;
+  onApplyPreset?: (trackId: string, preset: InstrumentParams) => void;
+  onNoteOn?: (pitch: number) => void;
+  onNoteOff?: (pitch: number) => void;
   onSelectTarget: (t: 'track' | 'master') => void;
   onUpdateTrackEffects: (trackId: string, effects: TrackEffects) => void;
   onUpdateMasterEffects: (patch: Partial<MasterEffects>) => void;
   onToggleExternalVst?: (trackId: string, enabled: boolean) => void;
   onRemoveExternalVst?: (trackId: string) => void;
+  onDropExternalPlugin?: (plugin: HexaExternalPlugin, trackId: string) => void;
   onSetExternalVstParam?: (trackId: string, paramId: number, value: number) => void;
   onOpenExternalVstEditor?: (trackId: string) => void;
   onCloseExternalVstEditor?: (trackId: string) => void;
@@ -2344,23 +2379,137 @@ const ReverseModule: React.FC<ReverseModuleProps> = ({
   );
 };
 
+const CompactInstrumentViz: React.FC<{
+  inst: InstrumentParams;
+  color: string;
+}> = ({ inst, color }) => {
+  const w = 220;
+  const h = 44;
+
+  if (inst.kind === 'drum-kit') {
+    const pts: string[] = [];
+    const samples = 36;
+    const rate = 2.2 + (1 - Math.min(1, inst.decay / 0.8)) * 5.2;
+    for (let i = 0; i <= samples; i++) {
+      const t = i / samples;
+      const env = Math.exp(-t * rate);
+      const harmonic = Math.sin(t * (10 + inst.tone * 26) * Math.PI * 0.35);
+      const shaped = Math.tanh(env * (0.75 + 0.25 * harmonic) * (1 + inst.drive * 2.5));
+      const x = 4 + t * (w - 8);
+      const y = h - 5 - Math.abs(shaped) * (h - 10);
+      pts.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`);
+    }
+    const line = pts.join(' ');
+    const fill = `${line} L ${w - 4} ${h - 5} L 4 ${h - 5} Z`;
+    return (
+      <div
+        className="relative rounded-md border overflow-hidden px-1.5 py-1"
+        style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)' }}
+      >
+        <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[42px] block" preserveAspectRatio="none">
+          <line x1={0} y1={h - 5} x2={w} y2={h - 5} stroke="var(--border-subtle)" strokeWidth={1} />
+          <path d={fill} fill={`color-mix(in srgb, ${color} 18%, transparent)`} />
+          <path d={line} fill="none" stroke={color} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        <span
+          className="absolute top-1 right-1.5 font-mono text-[8.5px] uppercase pointer-events-none"
+          style={{ color: 'var(--text-muted)' }}
+        >
+          8-Pad Kit
+        </span>
+      </div>
+    );
+  }
+
+  // Split preview: left half ADSR envelope, right half LP12 filter cutoff/resonance curve
+  const adsrW = 104;
+  const aNorm = Math.min(0.28, Math.max(0.04, Math.sqrt(inst.attack / 1.2) * 0.28));
+  const dNorm = Math.min(0.3, Math.max(0.06, Math.sqrt(inst.decay / 1.5) * 0.3));
+  const rNorm = Math.min(0.28, Math.max(0.06, Math.sqrt(inst.release / 2.4) * 0.28));
+  const sHold = Math.max(0.12, 1 - aNorm - dNorm - rNorm);
+  const topY = 6;
+  const botY = h - 5;
+  const usableW = adsrW - 8;
+  const x0 = 4;
+  const x1 = x0 + aNorm * usableW;
+  const x2 = x1 + dNorm * usableW;
+  const x3 = x2 + sHold * usableW;
+  const x4 = adsrW - 4;
+  const sY = botY - Math.max(0, Math.min(1, inst.sustain)) * (botY - topY);
+  const adsrLine = `M ${x0} ${botY} L ${x1.toFixed(1)} ${topY} L ${x2.toFixed(1)} ${sY.toFixed(1)} L ${x3.toFixed(1)} ${sY.toFixed(1)} L ${x4} ${botY}`;
+  const adsrFill = `${adsrLine} L ${x4} ${botY} L ${x0} ${botY} Z`;
+
+  const fltX0 = 116;
+  const fltW = w - fltX0 - 4;
+  const minLog = Math.log10(120);
+  const maxLog = Math.log10(14000);
+  const fc = Math.max(120, Math.min(12000, inst.cutoff));
+  const q = Math.max(0.5, Math.min(10, inst.resonance));
+  const fltPts: string[] = [];
+  for (let i = 0; i <= 28; i++) {
+    const t = i / 28;
+    const f = Math.pow(10, minLog + t * (maxLog - minLog));
+    const ratio = f / fc;
+    const denom = Math.sqrt(Math.pow(1 - ratio * ratio, 2) + Math.pow(ratio / q, 2));
+    const mag = 1 / Math.max(0.08, denom);
+    const db = Math.max(-24, Math.min(14, 20 * Math.log10(mag)));
+    const fx = fltX0 + t * fltW;
+    const fy = h - 4 - ((db + 24) / 38) * (h - 9);
+    fltPts.push(`${i === 0 ? 'M' : 'L'} ${fx.toFixed(1)} ${fy.toFixed(1)}`);
+  }
+  const fltLine = fltPts.join(' ');
+  const fltFill = `${fltLine} L ${fltX0 + fltW} ${h} L ${fltX0} ${h} Z`;
+
+  return (
+    <div
+      className="relative rounded-md border overflow-hidden px-1 py-0.5"
+      style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)' }}
+    >
+      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[42px] block" preserveAspectRatio="none">
+        <line x1={110} y1={4} x2={110} y2={h - 4} stroke="var(--border-subtle)" strokeWidth={0.8} strokeDasharray="2 2" />
+        <path d={adsrFill} fill={`color-mix(in srgb, ${color} 18%, transparent)`} />
+        <path d={adsrLine} fill="none" stroke={color} strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" />
+        <path d={fltFill} fill={`color-mix(in srgb, ${color} 14%, transparent)`} />
+        <path d={fltLine} fill="none" stroke={color} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" opacity={0.9} />
+      </svg>
+      <div className="flex items-center justify-between px-1 pb-0.5 font-mono text-[8px] uppercase pointer-events-none" style={{ color: 'var(--text-muted)' }}>
+        <span>Env · {inst.waveform.slice(0, 3)}</span>
+        <span>LP12 · {inst.cutoff >= 1000 ? `${(inst.cutoff / 1000).toFixed(1)}k` : Math.round(inst.cutoff)}Hz</span>
+      </div>
+    </div>
+  );
+};
+
 export const EffectsRack: React.FC<EffectsRackProps> = ({
   target,
   track,
   master,
+  masterWaveform = [],
+  octave = 4,
+  activeNotes = new Set(),
+  onOctaveChange,
+  onUpdateInstrument,
+  onSelectInstrumentKind,
+  onApplyPreset,
+  onNoteOn,
+  onNoteOff,
   onSelectTarget,
   onUpdateTrackEffects,
   onUpdateMasterEffects,
   onToggleExternalVst,
   onRemoveExternalVst,
+  onDropExternalPlugin,
   onSetExternalVstParam,
   onOpenExternalVstEditor,
   onCloseExternalVstEditor,
   openingVstEditorTrackIds,
   openVstEditorTrackIds,
   onAddAutomation,
+  onNotify,
 }) => {
   const activeTarget = target === 'master' || !track ? 'master' : 'track';
+  const [showFullSynthView, setShowFullSynthView] = useState(false);
+
   const automatedParams = React.useMemo(() => {
     const s = new Set<AutomationParamId>();
     if (activeTarget === 'track' && track?.automation) {
@@ -2374,8 +2523,28 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
     activeTarget === 'track' && track && onAddAutomation
       ? (param: AutomationParamId, currentNorm: number) => onAddAutomation(track.id, param, currentNorm)
       : undefined;
-  const [isDragOver, setIsDragOver] = useState(false);
+  const [dropFeedback, setDropFeedback] = useState<{
+    valid: boolean;
+    label: string;
+    reason?: string;
+  } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    const clear = () => setDropFeedback(null);
+    window.addEventListener('dragend', clear);
+    window.addEventListener('drop', clear);
+    return () => {
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('drop', clear);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeTarget === 'master' || !track || track.vstPlugin || (track.type !== 'midi' && track.type !== 'drum')) {
+      setShowFullSynthView(false);
+    }
+  }, [activeTarget, track?.id, track?.vstPlugin, track?.type]);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -2398,8 +2567,20 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   const trackChain: EffectSlotId[] = fx?.chain ?? [];
   const masterChain: MasterEffectSlotId[] = master.chain ?? [];
   const externalVst = activeTarget === 'track' ? track?.vstPlugin ?? null : null;
+  const hasBuiltinInstrumentCard = Boolean(
+    activeTarget === 'track' &&
+      track &&
+      !externalVst &&
+      (track.type === 'midi' || track.type === 'drum') &&
+      track.instrument &&
+      onUpdateInstrument
+  );
   const currentChainLength =
     activeTarget === 'master' ? masterChain.length : trackChain.length + (externalVst ? 1 : 0);
+  const hasAnyRenderedModule =
+    activeTarget === 'master'
+      ? masterChain.length > 0
+      : trackChain.length > 0 || Boolean(externalVst) || hasBuiltinInstrumentCard;
 
   const insertTrackFx = (slot: EffectSlotId) => {
     if (!track || !fx) return;
@@ -2952,266 +3133,763 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               Master Bus
             </button>
           </div>
-          <span className="hidden md:inline truncate min-w-0" style={{ color: 'var(--text-muted)' }}>
-            · Drag FX from Side bar or right-click empty space to add · Double-click EQ for Big Mode
-          </span>
+          {showFullSynthView && hasBuiltinInstrumentCard ? (
+            <button
+              type="button"
+              onClick={() => setShowFullSynthView(false)}
+              className="flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-semibold cursor-pointer hover:bg-[var(--bg-hover)] whitespace-nowrap"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--accent)',
+                color: 'var(--accent)',
+              }}
+            >
+              <ArrowLeft size={11} />
+              <span>Back to Plug-ins Chain</span>
+            </button>
+          ) : (
+            <span className="hidden md:inline truncate min-w-0" style={{ color: 'var(--text-muted)' }}>
+              · Drag plug-ins from Side bar or right-click empty space to add · Double-click EQ for Big Mode
+            </span>
+          )}
         </div>
 
-        {currentChainLength > 0 && (
-          <button
-            onClick={handleClearChain}
-            className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 whitespace-nowrap"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            <RotateCcw size={11} />
-            <span>Clear Chain</span>
-          </button>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          {hasBuiltinInstrumentCard && !showFullSynthView && (
+            <button
+              type="button"
+              onClick={() => setShowFullSynthView(true)}
+              className="flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer whitespace-nowrap"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+              title="Open full synth ADSR curves & playable keyboard"
+            >
+              <Maximize2 size={10} style={{ color: trackColor }} />
+              <span>Full Synth &amp; Keys</span>
+            </button>
+          )}
+          {currentChainLength > 0 && !showFullSynthView && (
+            <button
+              onClick={handleClearChain}
+              className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 whitespace-nowrap"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <RotateCcw size={11} />
+              <span>Clear Plug-ins</span>
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Drop Zone & Right-Click Empty Space FX Chain Canvas */}
-      <div
-        className="relative flex-1 min-h-0 overflow-x-auto overflow-y-auto p-2.5 transition-colors"
-        style={{
-          backgroundColor: isDragOver ? 'color-mix(in srgb, var(--accent) 8%, var(--bg-canvas))' : 'var(--bg-canvas)',
-          boxShadow: isDragOver ? 'inset 0 0 0 2px var(--accent)' : undefined,
-        }}
-        onDragOver={(e) => {
-          const types = e.dataTransfer.types;
-          if (types.includes('application/x-hexa-fx') || types.includes('text/plain')) {
+      {/* Expanded Full Synth & Keyboard Drawer View (accessible inside Plug-ins without a separate tab) */}
+      {showFullSynthView &&
+      hasBuiltinInstrumentCard &&
+      track &&
+      onUpdateInstrument &&
+      onSelectInstrumentKind &&
+      onApplyPreset &&
+      onOctaveChange &&
+      onNoteOn &&
+      onNoteOff ? (
+        <div className="flex-1 min-h-0 overflow-hidden">
+          <InstrumentPanel
+            track={track}
+            masterWaveform={masterWaveform}
+            octave={octave}
+            activeNotes={activeNotes}
+            onOctaveChange={onOctaveChange}
+            onUpdateInstrument={onUpdateInstrument}
+            onSelectInstrumentKind={onSelectInstrumentKind}
+            onApplyPreset={onApplyPreset}
+            onNoteOn={onNoteOn}
+            onNoteOff={onNoteOff}
+            onAddAutomation={onAddAutomation}
+            onNotify={onNotify}
+          />
+        </div>
+      ) : (
+        /* Drop Zone & Right-Click Empty Space Plug-ins Chain Canvas */
+        <div
+          className="relative flex-1 min-h-0 overflow-x-auto overflow-y-auto p-2.5 transition-colors"
+          style={{
+            backgroundColor: dropFeedback
+              ? dropFeedback.valid
+                ? 'color-mix(in srgb, var(--accent) 8%, var(--bg-canvas))'
+                : 'rgba(239,75,83,0.08)'
+              : 'var(--bg-canvas)',
+            boxShadow: dropFeedback
+              ? dropFeedback.valid
+                ? 'inset 0 0 0 2px var(--accent)'
+                : 'inset 0 0 0 2px rgba(239,75,83,0.78)'
+              : undefined,
+          }}
+          onDragOver={(e) => {
+            const types = Array.from(e.dataTransfer.types || []);
+            if (types.includes('application/x-hexa-vst')) {
+              const isInst = types.includes('application/x-hexa-vst-inst');
+              if (activeTarget === 'master' || !track) {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'none';
+                setDropFeedback({
+                  valid: false,
+                  label: 'Track Required',
+                  reason: 'External VST plug-ins can only be dropped on a Track (switch from Master Bus)',
+                });
+                return;
+              }
+              if (isInst && track.type !== 'midi') {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'none';
+                setDropFeedback({
+                  valid: false,
+                  label: 'MIDI Track Only',
+                  reason: `Instrument VSTs can only be dropped on a MIDI track ("${track.name}" is ${track.type})`,
+                });
+                return;
+              }
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              setDropFeedback({
+                valid: true,
+                label: isInst
+                  ? `Drop Instrument VST onto ${track.name}`
+                  : `Drop FX VST onto ${track.name}`,
+              });
+              return;
+            }
+            if (types.includes('application/x-hexa-fx') || types.includes('text/plain')) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              setDropFeedback({
+                valid: true,
+                label: 'Drop to insert Plug-in',
+              });
+            }
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDropFeedback(null);
+            }
+          }}
+          onDrop={(e) => {
             e.preventDefault();
-            e.dataTransfer.dropEffect = 'copy';
-            if (!isDragOver) setIsDragOver(true);
-          }
-        }}
-        onDragLeave={(e) => {
-          if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node | null)) {
-            setIsDragOver(false);
-          }
-        }}
-        onDrop={(e) => {
-          e.preventDefault();
-          setIsDragOver(false);
-          let fxId = e.dataTransfer.getData('application/x-hexa-fx');
-          if (!fxId) {
-            const txt = e.dataTransfer.getData('text/plain');
-            if (txt.startsWith('hexa-fx:')) fxId = txt.slice('hexa-fx:'.length);
-          }
-          if (fxId) handleInsertAny(fxId);
-        }}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          const menuW = 220;
-          const menuH = 220;
-          const x = Math.min(window.innerWidth - menuW - 8, Math.max(8, e.clientX));
-          const y = Math.min(window.innerHeight - menuH - 8, Math.max(8, e.clientY));
-          setCtxMenu({ x, y });
-        }}
-      >
-        {currentChainLength === 0 ? (
-          <div
-            className="flex flex-col items-center justify-center gap-2 h-full w-full rounded-lg border border-dashed select-none"
-            style={{
-              borderColor: isDragOver ? 'var(--accent)' : 'var(--border-strong)',
-              backgroundColor: isDragOver ? 'color-mix(in srgb, var(--accent) 6%, transparent)' : 'rgba(255,255,255,0.01)',
-              color: 'var(--text-muted)',
-            }}
-          >
-            <Sliders size={18} style={{ color: isDragOver ? 'var(--accent)' : 'var(--text-muted)', opacity: 0.7 }} />
-            <div className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-              {isDragOver ? 'Drop to insert FX' : `No effects on ${activeTarget === 'master' ? 'Master Bus' : track?.name || 'Track'}`}
+            setDropFeedback(null);
+            const vstRaw = e.dataTransfer.getData('application/x-hexa-vst');
+            if (vstRaw) {
+              try {
+                const plugin = JSON.parse(vstRaw) as HexaExternalPlugin;
+                if (activeTarget === 'master' || !track) {
+                  onNotify?.('Select a Track (not Master Bus) to drop an external VST plug-in.');
+                  return;
+                }
+                if (plugin.isInstrument && track.type !== 'midi') {
+                  onNotify?.(`"${plugin.name}" is an Instrument VST and can only be dropped on a MIDI track.`);
+                  return;
+                }
+                onDropExternalPlugin?.(plugin, track.id);
+              } catch {
+                // ignore invalid JSON payload
+              }
+              return;
+            }
+            let fxId = e.dataTransfer.getData('application/x-hexa-fx');
+            if (!fxId) {
+              const txt = e.dataTransfer.getData('text/plain');
+              if (txt.startsWith('hexa-fx:')) fxId = txt.slice('hexa-fx:'.length);
+            }
+            if (fxId) handleInsertAny(fxId);
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const menuW = 220;
+            const menuH = 220;
+            const x = Math.min(window.innerWidth - menuW - 8, Math.max(8, e.clientX));
+            const y = Math.min(window.innerHeight - menuH - 8, Math.max(8, e.clientY));
+            setCtxMenu({ x, y });
+          }}
+        >
+          {dropFeedback && hasAnyRenderedModule && (
+            <div
+              className="pointer-events-none sticky top-1 z-30 mx-auto mb-1.5 w-fit px-3 py-1 rounded border text-[11px] font-medium shadow-md"
+              style={{
+                backgroundColor: dropFeedback.valid ? 'var(--bg-elevated)' : 'rgba(42,16,20,0.94)',
+                borderColor: dropFeedback.valid ? 'var(--accent)' : 'rgba(239,75,83,0.8)',
+                color: dropFeedback.valid ? 'var(--accent)' : '#ff9ca2',
+              }}
+            >
+              {dropFeedback.reason || dropFeedback.label}
             </div>
-            <div className="text-[11px]">
-              Drag an FX from the Side bar or right-click here to add a plugin
-            </div>
-          </div>
-        ) : (
-          <div className="flex items-stretch gap-2.5 h-full min-h-[224px] min-w-max pr-16">
-            {activeTarget === 'track' && track && externalVst && (
-              <div
-                className="flex flex-col w-[290px] shrink-0 rounded-xl border p-2.5 gap-2"
+          )}
+          {!hasAnyRenderedModule ? (
+            <div
+              className="flex flex-col items-center justify-center gap-2 h-full w-full rounded-lg border border-dashed select-none"
+              style={{
+                borderColor: dropFeedback
+                  ? dropFeedback.valid
+                    ? 'var(--accent)'
+                    : 'rgba(239,75,83,0.8)'
+                  : 'var(--border-strong)',
+                backgroundColor: dropFeedback
+                  ? dropFeedback.valid
+                    ? 'color-mix(in srgb, var(--accent) 6%, transparent)'
+                    : 'rgba(239,75,83,0.08)'
+                  : 'rgba(255,255,255,0.01)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              <Sliders
+                size={18}
                 style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  borderColor: externalVst.bridgeStatus === 'error' ? '#f06a71' : externalVst.enabled ? 'var(--accent)' : 'var(--border-strong)',
+                  color: dropFeedback
+                    ? dropFeedback.valid
+                      ? 'var(--accent)'
+                      : '#f06a71'
+                    : 'var(--text-muted)',
+                  opacity: 0.75,
+                }}
+              />
+              <div
+                className="text-[12px] font-medium text-center px-4"
+                style={{
+                  color: dropFeedback && !dropFeedback.valid ? '#ff9ca2' : 'var(--text-secondary)',
                 }}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className="px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold uppercase"
-                        style={{
-                          backgroundColor: 'var(--accent-soft)',
-                          color: 'var(--accent)',
-                        }}
-                      >
-                        {externalVst.format}
-                      </span>
-                      <span className="text-[12px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
-                        {externalVst.name}
-                      </span>
-                    </div>
-                    <div className="text-[10px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                      {externalVst.vendor} ·{' '}
-                      {externalVst.isInstrument ? 'Instrument · ' : 'FX · '}
-                      {externalVst.bridgeStatus === 'active'
-                        ? 'Active'
-                        : externalVst.bridgeStatus === 'loading'
-                        ? 'Loading…'
-                        : externalVst.bridgeStatus === 'error'
-                        ? 'Load Error'
-                        : 'Desktop Required'}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => onToggleExternalVst?.(track.id, !externalVst.enabled)}
-                      className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
-                      style={{ color: externalVst.enabled ? 'var(--accent)' : 'var(--text-muted)' }}
-                      title={externalVst.enabled ? 'Bypass plugin' : 'Enable plugin'}
-                    >
-                      <Power size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onRemoveExternalVst?.(track.id)}
-                      className="p-1 rounded hover:bg-[rgba(239,75,83,0.16)] cursor-pointer"
-                      style={{ color: '#f06a71' }}
-                      title="Unload external plugin"
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                </div>
-
-                {(() => {
-                  const isOpeningUi = Boolean(openingVstEditorTrackIds?.has(track.id));
-                  const isUiOpen = Boolean(openVstEditorTrackIds?.has(track.id));
-                  return (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={externalVst.bridgeStatus !== 'active' || isOpeningUi}
-                        onClick={() => {
-                          if (isOpeningUi) return;
-                          onOpenExternalVstEditor?.(track.id);
-                        }}
-                        className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-semibold cursor-pointer disabled:opacity-55 disabled:cursor-wait hover:bg-[var(--bg-hover)] transition-colors"
-                        style={{
-                          backgroundColor: isUiOpen ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                          borderColor: isUiOpen ? 'var(--accent)' : 'var(--border-strong)',
-                          color: isUiOpen ? 'var(--accent)' : 'var(--text-primary)',
-                        }}
-                        title={
-                          isOpeningUi
-                            ? 'Opening plugin editor window…'
-                            : isUiOpen
-                            ? 'Bring the open plugin window to front'
-                            : 'Open plugin editor window'
-                        }
-                      >
-                        {isOpeningUi ? (
-                          <Loader2 size={12} className="animate-spin" style={{ color: 'var(--accent)' }} />
-                        ) : (
-                          <ExternalLink size={12} style={{ color: 'var(--accent)' }} />
-                        )}
-                        <span>
-                          {isOpeningUi ? 'Opening Plugin UI…' : isUiOpen ? 'Plugin UI Open' : 'Open Plugin UI'}
-                        </span>
-                      </button>
-                      {isUiOpen && !isOpeningUi && onCloseExternalVstEditor && (
-                        <button
-                          type="button"
-                          onClick={() => onCloseExternalVstEditor(track.id)}
-                          className="p-1.5 rounded-md border hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
-                          style={{
-                            backgroundColor: 'var(--bg-surface)',
-                            borderColor: 'var(--border-strong)',
-                            color: 'var(--text-muted)',
-                          }}
-                          title="Close plugin UI window"
-                          aria-label="Close plugin UI window"
-                        >
-                          <X size={12} />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })()}
-
-                {externalVst.bridgeError && (
+                {dropFeedback
+                  ? dropFeedback.reason || dropFeedback.label
+                  : `No plug-ins loaded on ${activeTarget === 'master' ? 'Master Bus' : track?.name || 'Track'}`}
+              </div>
+              <div className="text-[11px]">
+                Drag a plug-in from the Side bar or right-click here to add
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-stretch gap-2 h-full min-h-[224px] min-w-max pr-16">
+              {/* Slot 0 (Track Source): Loaded External VST Plug-in */}
+              {activeTarget === 'track' && track && externalVst && (
+                <>
                   <div
-                    className="px-2 py-1.5 rounded border text-[10px] leading-snug"
+                    className="relative flex flex-col w-[304px] shrink-0 rounded-lg border p-2.5 gap-2 overflow-hidden"
                     style={{
-                      backgroundColor: 'rgba(239, 75, 83, 0.08)',
-                      borderColor: 'rgba(239, 75, 83, 0.35)',
-                      color: '#f06a71',
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor:
+                        externalVst.bridgeStatus === 'error'
+                          ? '#f06a71'
+                          : externalVst.enabled
+                          ? 'var(--border-strong)'
+                          : 'var(--border-subtle)',
                     }}
                   >
-                    {externalVst.bridgeError}
-                  </div>
-                )}
+                    <div
+                      className="absolute inset-x-0 top-0 h-[2px]"
+                      style={{
+                        backgroundColor: externalVst.bridgeStatus === 'error' ? '#f06a71' : 'var(--accent)',
+                        opacity: externalVst.enabled ? 0.95 : 0.25,
+                      }}
+                    />
 
-                <div className="flex-1 overflow-y-auto pr-1 space-y-1.5">
-                  {(externalVst.params ?? []).length === 0 ? (
-                    <div className="text-[10px] py-2" style={{ color: 'var(--text-muted)' }}>
-                      {externalVst.bridgeStatus === 'active'
-                        ? 'No exposed automation parameters. Use “Open Plugin UI” to control the plugin window.'
-                        : 'Parameters populate automatically when the plugin loads.'}
-                    </div>
-                  ) : (
-                    (externalVst.params ?? []).slice(0, 16).map((param) => (
-                      <div key={param.id} className="space-y-0.5">
-                        <div className="flex items-center justify-between text-[10px]">
-                          <span className="truncate pr-2" style={{ color: 'var(--text-secondary)' }}>
-                            {param.name}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold uppercase"
+                            style={{
+                              backgroundColor: 'var(--accent-soft)',
+                              color: 'var(--accent)',
+                            }}
+                          >
+                            {externalVst.format}
                           </span>
-                          <span className="font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
-                            {Math.round(param.value * 100)}%{param.label ? ` ${param.label}` : ''}
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[8.5px] font-mono uppercase border"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-secondary)',
+                              backgroundColor: 'var(--bg-sunken)',
+                            }}
+                          >
+                            {externalVst.isInstrument ? 'VSTi' : 'FX'}
+                          </span>
+                          <span className="text-[12px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                            {externalVst.name}
                           </span>
                         </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.001}
-                          value={Math.max(0, Math.min(1, param.value))}
-                          onChange={(e) => onSetExternalVstParam?.(track.id, param.id, Number(e.target.value))}
-                          className="w-full h-1.5 accent-[var(--accent)] cursor-pointer"
-                        />
+                        <div className="text-[10px] truncate mt-0.5 flex items-center gap-1.5" style={{ color: 'var(--text-muted)' }}>
+                          <span
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{
+                              backgroundColor:
+                                externalVst.bridgeStatus === 'active'
+                                  ? '#34b37e'
+                                  : externalVst.bridgeStatus === 'error'
+                                  ? '#f06a71'
+                                  : '#e09f3e',
+                            }}
+                          />
+                          <span className="truncate">
+                            {externalVst.vendor} ·{' '}
+                            {externalVst.bridgeStatus === 'active'
+                              ? 'Active'
+                              : externalVst.bridgeStatus === 'loading'
+                              ? 'Loading…'
+                              : externalVst.bridgeStatus === 'error'
+                              ? 'Load Error'
+                              : 'Desktop Required'}
+                          </span>
+                        </div>
                       </div>
-                    ))
-                  )}
-                </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onToggleExternalVst?.(track.id, !externalVst.enabled)}
+                          className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                          style={{ color: externalVst.enabled ? 'var(--accent)' : 'var(--text-muted)' }}
+                          title={externalVst.enabled ? 'Bypass plug-in' : 'Enable plug-in'}
+                        >
+                          <Power size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveExternalVst?.(track.id)}
+                          className="p-1 rounded hover:bg-[rgba(239,75,83,0.16)] cursor-pointer"
+                          style={{ color: '#f06a71' }}
+                          title="Unload VST plug-in"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {(() => {
+                      const isOpeningUi = Boolean(openingVstEditorTrackIds?.has(track.id));
+                      const isUiOpen = Boolean(openVstEditorTrackIds?.has(track.id));
+                      return (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={externalVst.bridgeStatus !== 'active' || isOpeningUi}
+                            onClick={() => {
+                              if (isOpeningUi) return;
+                              onOpenExternalVstEditor?.(track.id);
+                            }}
+                            className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-semibold cursor-pointer disabled:opacity-55 disabled:cursor-wait hover:bg-[var(--bg-hover)] transition-colors"
+                            style={{
+                              backgroundColor: isUiOpen ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                              borderColor: isUiOpen ? 'var(--accent)' : 'var(--border-strong)',
+                              color: isUiOpen ? 'var(--accent)' : 'var(--text-primary)',
+                            }}
+                            title={
+                              isOpeningUi
+                                ? 'Opening plug-in editor window…'
+                                : isUiOpen
+                                ? 'Bring the open plug-in window to front'
+                                : 'Open plug-in editor window'
+                            }
+                          >
+                            {isOpeningUi ? (
+                              <Loader2 size={12} className="animate-spin" style={{ color: 'var(--accent)' }} />
+                            ) : (
+                              <ExternalLink size={12} style={{ color: 'var(--accent)' }} />
+                            )}
+                            <span>
+                              {isOpeningUi ? 'Opening Plugin UI…' : isUiOpen ? 'Plugin UI Open' : 'Open Plugin UI'}
+                            </span>
+                          </button>
+
+                          {externalVst.isInstrument && (
+                            <button
+                              type="button"
+                              onClick={() => audioEngine.previewNote(track, 60, 0.82, 0.45)}
+                              className="p-1.5 rounded-md border hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--accent)',
+                              }}
+                              title="Audition C4 test note"
+                            >
+                              <Volume2 size={12} />
+                            </button>
+                          )}
+
+                          {isUiOpen && !isOpeningUi && onCloseExternalVstEditor && (
+                            <button
+                              type="button"
+                              onClick={() => onCloseExternalVstEditor(track.id)}
+                              className="p-1.5 rounded-md border hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-muted)',
+                              }}
+                              title="Close plug-in UI window"
+                              aria-label="Close plug-in UI window"
+                            >
+                              <X size={12} />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {externalVst.bridgeError && (
+                      <div
+                        className="px-2 py-1.5 rounded border text-[10px] leading-snug"
+                        style={{
+                          backgroundColor: 'rgba(239, 75, 83, 0.08)',
+                          borderColor: 'rgba(239, 75, 83, 0.35)',
+                          color: '#f06a71',
+                        }}
+                      >
+                        {externalVst.bridgeError}
+                      </div>
+                    )}
+
+                    <div className="flex-1 overflow-y-auto pr-1 space-y-1.5">
+                      {(externalVst.params ?? []).length === 0 ? (
+                        <div
+                          className="h-full flex flex-col justify-between rounded-md border p-2.5"
+                          style={{
+                            backgroundColor: 'var(--bg-sunken)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          <div className="flex items-center justify-between text-[9.5px] font-mono uppercase" style={{ color: 'var(--text-secondary)' }}>
+                            <span>{externalVst.isInstrument ? 'MIDI In → VSTi Out' : 'Audio Insert FX'}</span>
+                            <span style={{ color: externalVst.bridgeStatus === 'active' ? '#34b37e' : 'var(--text-muted)' }}>
+                              {externalVst.bridgeStatus === 'active' ? 'Bridged' : 'Standby'}
+                            </span>
+                          </div>
+                          <div className="text-[10px] leading-relaxed my-auto py-1" style={{ color: 'var(--text-muted)' }}>
+                            {externalVst.bridgeStatus === 'active'
+                              ? 'No exposed automation parameters. Use “Open Plugin UI” above to control the plug-in directly.'
+                              : 'Parameters populate automatically once the desktop VST bridge loads this plug-in.'}
+                          </div>
+                        </div>
+                      ) : (
+                        (externalVst.params ?? []).slice(0, 16).map((param) => (
+                          <div key={param.id} className="space-y-0.5">
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="truncate pr-2" style={{ color: 'var(--text-secondary)' }}>
+                                {param.name}
+                              </span>
+                              <span className="font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                {Math.round(param.value * 100)}%{param.label ? ` ${param.label}` : ''}
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.001}
+                              value={Math.max(0, Math.min(1, param.value))}
+                              onChange={(e) => onSetExternalVstParam?.(track.id, param.id, Number(e.target.value))}
+                              className="w-full h-1.5 accent-[var(--accent)] cursor-pointer"
+                            />
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center shrink-0 pointer-events-none" style={{ color: 'var(--text-muted)', opacity: 0.45 }}>
+                    <ChevronRight size={14} />
+                  </div>
+                </>
+              )}
+
+              {/* Slot 0 (Fallback when no External VST on MIDI/Drum track): Compact Built-in Synth / Drum Kit Card */}
+              {hasBuiltinInstrumentCard && track && track.instrument && onUpdateInstrument && (
+                <>
+                  {(() => {
+                    const inst = track.instrument;
+                    const kindPresets = INSTRUMENT_PRESETS[inst.kind] || [];
+                    return (
+                      <div
+                        className="relative flex flex-col justify-between p-2.5 rounded-lg border shrink-0 w-[288px] overflow-hidden"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          borderColor: 'var(--border-strong)',
+                        }}
+                      >
+                        <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: trackColor, opacity: 0.9 }} />
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold uppercase shrink-0"
+                              style={{
+                                backgroundColor: `color-mix(in srgb, ${trackColor} 18%, transparent)`,
+                                color: trackColor,
+                              }}
+                            >
+                              {inst.kind === 'drum-kit' ? 'DRUMS' : 'SYNTH'}
+                            </span>
+                            <span className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                              {INSTRUMENT_LABELS[inst.kind]}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                audioEngine.previewNote(
+                                  track,
+                                  inst.kind === 'drum-kit' ? 36 : 60,
+                                  0.82,
+                                  0.35
+                                )
+                              }
+                              className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer text-[9.5px] font-medium"
+                              style={{ color: trackColor }}
+                              title="Audition instrument sound"
+                            >
+                              <Volume2 size={11} />
+                              <span>Test</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowFullSynthView(true)}
+                              className="flex items-center gap-1 px-1.5 py-0.5 rounded border text-[9.5px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-sunken)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-primary)',
+                              }}
+                              title="Open full synth ADSR, Oscillator & playable keyboard"
+                            >
+                              <Keyboard size={10} style={{ color: trackColor }} />
+                              <span>Keys</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-1.5 mt-1.5">
+                          {onSelectInstrumentKind && (
+                            <select
+                              value={inst.kind}
+                              onChange={(e) => onSelectInstrumentKind(track.id, e.target.value as InstrumentKind)}
+                              className="rounded border px-1.5 py-1 text-[10.5px] font-medium outline-none cursor-pointer min-w-0"
+                              style={{
+                                backgroundColor: 'var(--bg-sunken)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-primary)',
+                              }}
+                              aria-label="Instrument voice"
+                            >
+                              {(Object.keys(INSTRUMENT_LABELS) as InstrumentKind[]).map((k) => (
+                                <option key={k} value={k} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                                  {INSTRUMENT_LABELS[k]}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          {onApplyPreset && (
+                            <select
+                              value={inst.presetName || kindPresets[0]?.presetName || ''}
+                              onChange={(e) => {
+                                const found = kindPresets.find((p) => p.presetName === e.target.value);
+                                if (found) {
+                                  onApplyPreset(track.id, found);
+                                  audioEngine.previewNote(
+                                    { ...track, instrument: found },
+                                    inst.kind === 'drum-kit' ? 36 : 60,
+                                    0.8,
+                                    0.35
+                                  );
+                                }
+                              }}
+                              className="rounded border px-1.5 py-1 text-[10.5px] font-mono outline-none cursor-pointer min-w-0"
+                              style={{
+                                backgroundColor: 'var(--bg-sunken)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-secondary)',
+                              }}
+                              aria-label="Instrument preset"
+                            >
+                              {kindPresets.map((p) => (
+                                <option key={p.presetName} value={p.presetName} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                                  {p.presetName}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+
+                        <div className="my-1.5">
+                          <CompactInstrumentViz inst={inst} color={trackColor} />
+                        </div>
+
+                        {inst.kind === 'drum-kit' ? (
+                          <div className="flex items-center justify-around gap-1 pt-0.5">
+                            <Knob
+                              label="Tone"
+                              value={inst.tone}
+                              min={0}
+                              max={1}
+                              step={0.01}
+                              size={32}
+                              defaultValue={0.5}
+                              color={trackColor}
+                              formatValue={(v) => `${Math.round(v * 100)}%`}
+                              onChange={(tone) => onUpdateInstrument(track.id, { tone })}
+                              automationParam="inst.tone"
+                              hasAutomation={automatedParams.has('inst.tone')}
+                              onAddAutomation={handleTrackAuto}
+                            />
+                            <Knob
+                              label="Decay"
+                              value={inst.decay}
+                              min={0.05}
+                              max={0.8}
+                              step={0.01}
+                              size={32}
+                              defaultValue={0.28}
+                              color={trackColor}
+                              formatValue={(v) => `${Math.round(v * 100)}%`}
+                              onChange={(decay) => onUpdateInstrument(track.id, { decay })}
+                              automationParam="inst.decay"
+                              hasAutomation={automatedParams.has('inst.decay')}
+                              onAddAutomation={handleTrackAuto}
+                            />
+                            <Knob
+                              label="Cutoff"
+                              value={inst.cutoff}
+                              min={800}
+                              max={12000}
+                              step={100}
+                              size={32}
+                              defaultValue={9000}
+                              color={trackColor}
+                              formatValue={(v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`)}
+                              onChange={(cutoff) => onUpdateInstrument(track.id, { cutoff })}
+                              automationParam="inst.cutoff"
+                              hasAutomation={automatedParams.has('inst.cutoff')}
+                              onAddAutomation={handleTrackAuto}
+                            />
+                            <Knob
+                              label="Drive"
+                              value={inst.drive}
+                              min={0}
+                              max={1}
+                              step={0.01}
+                              size={32}
+                              defaultValue={0.12}
+                              color={trackColor}
+                              formatValue={(v) => `${Math.round(v * 100)}%`}
+                              onChange={(drive) => onUpdateInstrument(track.id, { drive })}
+                              automationParam="inst.drive"
+                              hasAutomation={automatedParams.has('inst.drive')}
+                              onAddAutomation={handleTrackAuto}
+                            />
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-around gap-1 pt-0.5">
+                            <Knob
+                              label="Cutoff"
+                              value={inst.cutoff}
+                              min={180}
+                              max={10000}
+                              step={40}
+                              size={32}
+                              defaultValue={2400}
+                              color={trackColor}
+                              formatValue={(v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`)}
+                              onChange={(cutoff) => onUpdateInstrument(track.id, { cutoff })}
+                              automationParam="inst.cutoff"
+                              hasAutomation={automatedParams.has('inst.cutoff')}
+                              onAddAutomation={handleTrackAuto}
+                            />
+                            <Knob
+                              label="Res"
+                              value={inst.resonance}
+                              min={0.5}
+                              max={10}
+                              step={0.1}
+                              size={32}
+                              defaultValue={1.4}
+                              color={trackColor}
+                              formatValue={(v) => v.toFixed(1)}
+                              onChange={(resonance) => onUpdateInstrument(track.id, { resonance })}
+                              automationParam="inst.resonance"
+                              hasAutomation={automatedParams.has('inst.resonance')}
+                              onAddAutomation={handleTrackAuto}
+                            />
+                            <Knob
+                              label="Attack"
+                              value={inst.attack}
+                              min={0.002}
+                              max={1.2}
+                              step={0.005}
+                              size={32}
+                              defaultValue={0.01}
+                              color={trackColor}
+                              formatValue={(v) => (v < 0.1 ? `${Math.round(v * 1000)}ms` : `${v.toFixed(2)}s`)}
+                              onChange={(attack) => onUpdateInstrument(track.id, { attack })}
+                              automationParam="inst.attack"
+                              hasAutomation={automatedParams.has('inst.attack')}
+                              onAddAutomation={handleTrackAuto}
+                            />
+                            <Knob
+                              label="Release"
+                              value={inst.release}
+                              min={0.02}
+                              max={2.4}
+                              step={0.02}
+                              size={32}
+                              defaultValue={0.4}
+                              color={trackColor}
+                              formatValue={(v) => `${v.toFixed(2)}s`}
+                              onChange={(release) => onUpdateInstrument(track.id, { release })}
+                              automationParam="inst.release"
+                              hasAutomation={automatedParams.has('inst.release')}
+                              onAddAutomation={handleTrackAuto}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  <div className="flex items-center shrink-0 pointer-events-none" style={{ color: 'var(--text-muted)', opacity: 0.45 }}>
+                    <ChevronRight size={14} />
+                  </div>
+                </>
+              )}
+
+              {(activeTarget === 'master' ? masterChain : trackChain).map((slot) => (
+                <React.Fragment key={slot}>
+                  {activeTarget === 'master'
+                    ? renderMasterSlot(slot as MasterEffectSlotId)
+                    : renderTrackSlot(slot as EffectSlotId)}
+                  <div className="flex items-center shrink-0 pointer-events-none" style={{ color: 'var(--text-muted)', opacity: 0.45 }}>
+                    <ChevronRight size={14} />
+                  </div>
+                </React.Fragment>
+              ))}
+
+              {/* Trailing compact right-click / drop slot */}
+              <div
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const x = Math.min(window.innerWidth - 228, Math.max(8, rect.left));
+                  const y = Math.min(window.innerHeight - 228, Math.max(8, rect.top));
+                  setCtxMenu({ x, y });
+                }}
+                className="flex flex-col items-center justify-center gap-1 w-28 shrink-0 rounded-lg border border-dashed cursor-pointer hover:bg-[var(--bg-hover)] transition-colors select-none"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                title="Add a plug-in"
+              >
+                <Plus size={14} />
+                <span className="text-[10px] font-medium">Add Plug-in</span>
               </div>
-            )}
-            {activeTarget === 'master'
-              ? masterChain.map((slot) => renderMasterSlot(slot))
-              : trackChain.map((slot) => renderTrackSlot(slot))}
-
-            {/* Trailing compact right-click / drop slot */}
-            <div
-              onClick={(e) => {
-                e.stopPropagation();
-                const rect = e.currentTarget.getBoundingClientRect();
-                const x = Math.min(window.innerWidth - 228, Math.max(8, rect.left));
-                const y = Math.min(window.innerHeight - 228, Math.max(8, rect.top));
-                setCtxMenu({ x, y });
-              }}
-              className="flex flex-col items-center justify-center gap-1 w-24 shrink-0 rounded-lg border border-dashed cursor-pointer hover:bg-[var(--bg-hover)] transition-colors select-none"
-              style={{ borderColor: isDragOver ? 'var(--accent)' : 'var(--border-subtle)', color: 'var(--text-muted)' }}
-              title="Add another effect"
-            >
-              <Plus size={14} />
-              <span className="text-[10px]">Add FX</span>
             </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
-      {/* macOS-style Context Menu for inserting FX */}
+      {/* macOS-style Context Menu for inserting Plug-ins */}
       {ctxMenu &&
         typeof document !== 'undefined' &&
         createPortal(
@@ -3227,7 +3905,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
             onContextMenu={(e) => e.preventDefault()}
           >
             <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em]" style={{ color: 'var(--text-muted)' }}>
-              Add {activeTarget === 'master' ? 'Master' : 'Track'} FX
+              Add {activeTarget === 'master' ? 'Master' : 'Track'} Plug-in
             </div>
             <div className="flex flex-col gap-0.5">
               {menuItems.map((item) => {
@@ -3269,7 +3947,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   <Trash2 size={11} />
-                  <span>Clear All Effects</span>
+                  <span>Clear All Plug-ins</span>
                 </button>
               </>
             )}

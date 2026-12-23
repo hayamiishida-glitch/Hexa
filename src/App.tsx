@@ -6,8 +6,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Sliders,
-  Piano,
-  AudioLines,
+  Plug,
   LayoutGrid,
   ChevronDown,
   ChevronUp,
@@ -35,6 +34,7 @@ import {
   TrackExternalVstConfig,
   TrackType,
   WorkspacePreferences,
+  EffectSlotId,
 } from './types/daw';
 import {
   createBlankProject,
@@ -88,7 +88,6 @@ import { TransportBar } from './components/TransportBar';
 import { BrowserPanel } from './components/BrowserPanel';
 import { ArrangementView } from './components/ArrangementView';
 import { PianoRollEditor } from './components/PianoRollEditor';
-import { InstrumentPanel } from './components/InstrumentPanel';
 import { EffectsRack } from './components/EffectsRack';
 import { MixerView } from './components/MixerView';
 import { MasterOutputBar } from './components/MasterOutputBar';
@@ -634,10 +633,10 @@ export default function App() {
     });
   }, []);
 
-  // React state metering loop only needed for the Instrument panel oscilloscope waveform;
+  // React state metering loop needed when Plug-ins view (full synth oscilloscope) is open;
   // all volume meters subscribe directly to audioEngine.subscribeMeters() at 60fps+.
   useEffect(() => {
-    if (!prefs.showBottomDock || dockTab !== 'instrument') return;
+    if (!prefs.showBottomDock || dockTab !== 'plugins') return;
     let rafId = 0;
     const tick = () => {
       const snap = audioEngine.getMeterSnapshot();
@@ -1317,7 +1316,7 @@ export default function App() {
       setSelectedClipId(null);
       setSelectedClipIds([]);
       setFxTarget('track');
-      setDockTab('effects');
+      setDockTab('plugins');
       setPrefs((p) => ({ ...p, showBottomDock: true }));
       showToast(
         memberSet.size > 0
@@ -2659,12 +2658,24 @@ export default function App() {
   );
 
   const handleLoadExternalPlugin = useCallback(
-    async (plugin: HexaExternalPlugin) => {
-      const targetTrack =
-        project.tracks.find((t) => t.id === selectedTrackId) || project.tracks[0];
+    async (plugin: HexaExternalPlugin, explicitTrackId?: string) => {
+      const targetTrack = explicitTrackId
+        ? project.tracks.find((t) => t.id === explicitTrackId)
+        : project.tracks.find((t) => t.id === selectedTrackId) || project.tracks[0];
       if (!targetTrack) {
         showToast('Create or select a track before loading a VST plugin.');
         return;
+      }
+
+      if (plugin.isInstrument && targetTrack.type !== 'midi') {
+        showToast(`"${plugin.name}" is an Instrument VST and can only be placed on a MIDI track.`);
+        return;
+      }
+
+      if (explicitTrackId) {
+        lastSelectedObjectRef.current = 'track';
+        setSelectedTrackId(targetTrack.id);
+        setSelectedTrackIds([targetTrack.id]);
       }
 
       // Cleanly replace any currently active VST on this track (closing its editor window first)
@@ -2691,9 +2702,13 @@ export default function App() {
         vendor: plugin.vendor,
         filePath: plugin.filePath,
         enabled: true,
-        isInstrument: targetTrack.type === 'midi' || targetTrack.type === 'drum',
+        isInstrument: Boolean(plugin.isInstrument) && targetTrack.type === 'midi',
         bridgeStatus: 'loading',
       };
+
+      // Start loading in audioEngine first so vstLoadingPromises locks synchronously
+      // before React's syncProject effect sees the 'loading' state.
+      const loadPromise = audioEngine.loadTrackExternalPlugin(targetTrack.id, initialConfig);
 
       mutateProject(
         (p) => ({
@@ -2703,14 +2718,23 @@ export default function App() {
         false
       );
       setFxTarget('track');
-      setDockTab('effects');
+      setDockTab('plugins');
       setPrefs((p) => ({ ...p, showBottomDock: true }));
       showToast(`Loading ${plugin.name} (${plugin.format})…`);
 
-      const loaded = await audioEngine.loadTrackExternalPlugin(targetTrack.id, initialConfig);
+      const loaded = await loadPromise;
 
-      // Instrument VST plugins can only be inserted on MIDI / Drum tracks, never on Audio or Group tracks.
-      if (loaded.bridgeStatus === 'active' && loaded.isInstrument && targetTrack.type !== 'midi' && targetTrack.type !== 'drum') {
+      if (loaded.bridgeStatus === 'active' && window.hexaPlugins?.updatePluginMeta) {
+        window.hexaPlugins
+          .updatePluginMeta(plugin.id, { isInstrument: Boolean(loaded.isInstrument), verified: true })
+          .then((res) => {
+            if (res?.state) setPluginsState(res.state);
+          })
+          .catch(() => {});
+      }
+
+      // Instrument VST plugins can only be placed on MIDI tracks.
+      if (loaded.bridgeStatus === 'active' && loaded.isInstrument && targetTrack.type !== 'midi') {
         await audioEngine.unloadTrackExternalPlugin(targetTrack.id);
         mutateProject(
           (p) => ({
@@ -2725,8 +2749,7 @@ export default function App() {
           next.delete(targetTrack.id);
           return next;
         });
-        showToast(`${loaded.name} is an instrument plugin and can only be placed on a MIDI track.`);
-        setShowAddTrackModal(true);
+        showToast(`${loaded.name} is an Instrument VST and can only be placed on a MIDI track.`);
         return;
       }
 
@@ -3547,7 +3570,8 @@ export default function App() {
                     );
                   }
                   handleUpdateInstrument(selectedTrack.id, preset);
-                  setDockTab('instrument');
+                  setFxTarget('track');
+                  setDockTab('plugins');
                   setPrefs((p) => ({ ...p, showBottomDock: true }));
                 }
               }}
@@ -3567,7 +3591,7 @@ export default function App() {
                 } else {
                   setFxTarget('master');
                 }
-                setDockTab('effects');
+                setDockTab('plugins');
                 setPrefs((p) => ({ ...p, showBottomDock: true }));
               }}
             />
@@ -3660,8 +3684,8 @@ export default function App() {
                 setFxTarget('track');
                 setSelectedClipId(null);
                 setSelectedClipIds([]);
-                if (dockTab === 'editor' || dockTab === 'instrument') {
-                  setDockTab('effects');
+                if (dockTab === 'editor') {
+                  setDockTab('plugins');
                 }
                 return;
               }
@@ -3729,7 +3753,7 @@ export default function App() {
             onOpenTrackFx={(trackId) => {
               setSelectedTrackId(trackId);
               setFxTarget('track');
-              setDockTab('effects');
+              setDockTab('plugins');
               setPrefs((p) => ({ ...p, showBottomDock: true }));
             }}
             onUpdateTrack={handleUpdateTrack}
@@ -3748,6 +3772,9 @@ export default function App() {
             onDropSample={(sampleId, targetTrackId, beat) => {
               const s = samplesRef.current.find((item) => item.id === sampleId);
               if (s) void handleInsertSampleToTimeline(s, targetTrackId, beat);
+            }}
+            onDropExternalPlugin={(plugin, targetTrackId) => {
+              void handleLoadExternalPlugin(plugin, targetTrackId);
             }}
             onNotify={showToast}
             onSnapChange={(snapBeats) => setPrefs((p) => ({ ...p, snapBeats }))}
@@ -3841,6 +3868,67 @@ export default function App() {
                 <div
                   className="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden"
                   style={{ backgroundColor: 'var(--bg-surface)' }}
+                  onDragOver={(e) => {
+                    if (dockTab === 'plugins') return;
+                    const types = Array.from(e.dataTransfer?.types || []);
+                    if (types.includes('application/x-hexa-vst')) {
+                      const isInst = types.includes('application/x-hexa-vst-inst');
+                      const targetTrack =
+                        fxTarget === 'track'
+                          ? project.tracks.find((t) => t.id === selectedTrackId) || project.tracks[0]
+                          : null;
+                      const valid = Boolean(
+                        targetTrack && (!isInst || targetTrack.type === 'midi')
+                      );
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = valid ? 'copy' : 'none';
+                      return;
+                    }
+                    if (types.includes('application/x-hexa-fx')) {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'copy';
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (dockTab === 'plugins') return;
+                    const vstRaw = e.dataTransfer?.getData('application/x-hexa-vst');
+                    if (vstRaw) {
+                      e.preventDefault();
+                      try {
+                        const plugin = JSON.parse(vstRaw) as HexaExternalPlugin;
+                        const targetTrack =
+                          fxTarget === 'track'
+                            ? project.tracks.find((t) => t.id === selectedTrackId) || project.tracks[0]
+                            : null;
+                        if (!targetTrack) {
+                          showToast('Select a Track (not Master Bus) to drop an external VST plug-in.');
+                          return;
+                        }
+                        void handleLoadExternalPlugin(plugin, targetTrack.id);
+                      } catch {
+                        // ignore malformed drag payload
+                      }
+                      return;
+                    }
+                    const fxId = e.dataTransfer?.getData('application/x-hexa-fx') as EffectSlotId | '';
+                    if (fxId && selectedTrack) {
+                      e.preventDefault();
+                      const existingChain = selectedTrack.effects.chain ?? [];
+                      const nextChain = existingChain.includes(fxId) ? existingChain : [...existingChain, fxId];
+                      const slotKey = fxId as keyof TrackEffects;
+                      const slotData = selectedTrack.effects[slotKey] as any;
+                      handleUpdateTrackEffects(selectedTrack.id, {
+                        ...selectedTrack.effects,
+                        chain: nextChain,
+                        [fxId]: {
+                          ...slotData,
+                          enabled: true,
+                        },
+                      });
+                      setFxTarget('track');
+                      setDockTab('plugins');
+                    }
+                  }}
                 >
                   {/* Dock Tab Strip */}
                   <div
@@ -3851,21 +3939,32 @@ export default function App() {
                     }}
                   >
                     <div className="flex items-center gap-0.5 h-full">
-                      {[
-                        {
-                          id: 'editor' as DockTab,
-                          label:
-                            selectedTrack?.type === 'drum'
-                              ? 'Sequencer'
-                              : selectedTrack?.type === 'audio'
-                              ? 'Clip Editor'
-                              : 'Piano Roll',
-                          icon: LayoutGrid,
-                        },
-                        { id: 'instrument' as DockTab, label: 'Instrument', icon: Piano },
-                        { id: 'effects' as DockTab, label: 'Effects', icon: AudioLines },
-                        { id: 'mixer' as DockTab, label: 'Mixer', icon: Sliders },
-                      ].map((tab) => {
+                      {(() => {
+                        const pluginCount =
+                          fxTarget === 'master'
+                            ? project.master.chain?.length || 0
+                            : (selectedTrack?.effects.chain?.length || 0) + (selectedTrack?.vstPlugin ? 1 : 0);
+                        return [
+                          {
+                            id: 'editor' as DockTab,
+                            label:
+                              selectedTrack?.type === 'drum'
+                                ? 'Sequencer'
+                                : selectedTrack?.type === 'audio'
+                                ? 'Clip Editor'
+                                : 'Piano Roll',
+                            icon: LayoutGrid,
+                            badge: null as number | null,
+                          },
+                          {
+                            id: 'plugins' as DockTab,
+                            label: 'Plug-ins',
+                            icon: Plug,
+                            badge: pluginCount > 0 ? pluginCount : null,
+                          },
+                          { id: 'mixer' as DockTab, label: 'Mixer', icon: Sliders, badge: null as number | null },
+                        ];
+                      })().map((tab) => {
                         const Icon = tab.icon;
                         const active = dockTab === tab.id;
                         return (
@@ -3880,6 +3979,17 @@ export default function App() {
                           >
                             <Icon size={12} style={{ color: active ? 'var(--accent)' : undefined }} />
                             <span>{tab.label}</span>
+                            {tab.badge !== null && (
+                              <span
+                                className="px-1.5 py-0.2 rounded font-mono text-[9px] tabular-nums"
+                                style={{
+                                  backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-sunken)',
+                                  color: active ? 'var(--accent)' : 'var(--text-muted)',
+                                }}
+                              >
+                                {tab.badge}
+                              </span>
+                            )}
                             {active && (
                               <span
                                 className="absolute bottom-0 left-0 right-0 h-[1.5px]"
@@ -3891,7 +4001,39 @@ export default function App() {
                       })}
                     </div>
 
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-2.5">
+                      {selectedTrack?.vstPlugin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFxTarget('track');
+                            setDockTab('plugins');
+                          }}
+                          className="hidden md:flex items-center gap-1.5 px-2 py-0.5 rounded border text-[10px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: selectedTrack.vstPlugin.enabled ? 'var(--accent)' : 'var(--border-subtle)',
+                            color: 'var(--text-primary)',
+                          }}
+                          title="Jump to loaded VST plug-in"
+                        >
+                          <span
+                            className="w-1.5 h-1.5 rounded-full"
+                            style={{
+                              backgroundColor:
+                                selectedTrack.vstPlugin.bridgeStatus === 'active'
+                                  ? '#34b37e'
+                                  : selectedTrack.vstPlugin.bridgeStatus === 'error'
+                                  ? '#f06a71'
+                                  : 'var(--accent)',
+                            }}
+                          />
+                          <span className="font-mono text-[9px]" style={{ color: 'var(--accent)' }}>
+                            {selectedTrack.vstPlugin.format}
+                          </span>
+                          <span className="truncate max-w-[120px]">{selectedTrack.vstPlugin.name}</span>
+                        </button>
+                      )}
                       {selectedTrack && (
                         <div className="hidden sm:flex items-center gap-2 text-[11px]">
                           <span className="flex items-center gap-1.5" style={{ color: 'var(--text-secondary)' }}>
@@ -3950,9 +4092,11 @@ export default function App() {
                         onCreateClip={(tid) => handleAddClip(tid, Math.floor(playheadBeat / 4) * 4, 4)}
                       />
                     )}
-                    {dockTab === 'instrument' && (
-                      <InstrumentPanel
+                    {dockTab === 'plugins' && (
+                      <EffectsRack
+                        target={fxTarget}
                         track={selectedTrack}
+                        master={project.master}
                         masterWaveform={meters.masterWaveform}
                         octave={octave}
                         activeNotes={activeNotes}
@@ -3962,21 +4106,15 @@ export default function App() {
                         onApplyPreset={(tid, preset) => handleUpdateInstrument(tid, preset)}
                         onNoteOn={(pitch) => triggerNoteOn(pitch, 0.82)}
                         onNoteOff={(pitch) => triggerNoteOff(pitch)}
-                        onAddAutomation={handleRequestAddAutomation}
-                        onNotify={showToast}
-                      />
-                    )}
-                    {dockTab === 'effects' && (
-                      <EffectsRack
-                        target={fxTarget}
-                        track={selectedTrack}
-                        master={project.master}
                         onSelectTarget={setFxTarget}
                         onUpdateTrackEffects={handleUpdateTrackEffects}
                         onUpdateMasterEffects={handleUpdateMasterEffects}
                         onToggleExternalVst={handleToggleExternalVst}
                         onRemoveExternalVst={(tid) => {
                           void handleRemoveExternalVst(tid);
+                        }}
+                        onDropExternalPlugin={(plugin, tid) => {
+                          void handleLoadExternalPlugin(plugin, tid);
                         }}
                         onSetExternalVstParam={handleSetExternalVstParam}
                         onOpenExternalVstEditor={(tid) => {
@@ -4016,7 +4154,7 @@ export default function App() {
                         onOpenFx={(target, tid) => {
                           if (tid) setSelectedTrackId(tid);
                           setFxTarget(target);
-                          setDockTab('effects');
+                          setDockTab('plugins');
                         }}
                       />
                     )}
@@ -4038,7 +4176,7 @@ export default function App() {
                   onToggleMute={() => setMasterMuted((m) => !m)}
                   onOpenMasterFx={() => {
                     setFxTarget('master');
-                    setDockTab('effects');
+                    setDockTab('plugins');
                   }}
                   onResetPeaks={() => audioEngine.resetPeakHold()}
                 />
@@ -4071,7 +4209,7 @@ export default function App() {
                 onOpenMasterFx={() => {
                   setPrefs((p) => ({ ...p, showBottomDock: true }));
                   setFxTarget('master');
-                  setDockTab('effects');
+                  setDockTab('plugins');
                 }}
                 onResetPeaks={() => audioEngine.resetPeakHold()}
               />

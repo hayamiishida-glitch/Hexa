@@ -165,7 +165,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
   if (track.type === 'audio') {
     return (
       <div className="flex items-center justify-center h-full text-[13px]" style={{ color: 'var(--text-muted)' }}>
-        {track.name} is an audio recording track. Open Effects to add EQ, drive, compression, delay, or reverb.
+        {track.name} is an audio recording track. Open Plug-ins to add EQ, drive, compression, delay, or reverb.
       </div>
     );
   }
@@ -211,19 +211,19 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
     <div className="flex flex-col h-full overflow-hidden">
       {/* Upper Modular Synth Rack */}
       <div
-        className="flex items-stretch gap-2.5 px-3 py-2 flex-1 min-h-0 overflow-x-auto"
+        className="flex items-stretch gap-2 px-2.5 py-1.5 flex-1 min-h-0 overflow-x-auto overflow-y-hidden"
         style={{ backgroundColor: 'var(--bg-canvas)' }}
       >
         {/* Module 1: Instrument Voice, Presets & Oscillator Wave */}
         <div
-          className="relative flex flex-col justify-between p-2.5 rounded-lg border shrink-0 w-[216px] overflow-hidden"
+          className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 w-[214px] overflow-hidden"
           style={cardStyle}
         >
           <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: accent, opacity: 0.9 }} />
-          <div className="space-y-2">
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-1.5">
-              <span className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
-                <Waves size={11} style={{ color: accent }} />
+              <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
+                <Waves size={10} style={{ color: accent }} />
                 <span>Voice</span>
               </span>
               <UserPresetButton<InstrumentParams>
@@ -255,7 +255,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
             <select
               value={inst.kind}
               onChange={(e) => onSelectInstrumentKind(track.id, e.target.value as InstrumentKind)}
-              className="w-full rounded-md border px-2.5 py-1.5 text-[12px] font-semibold outline-none cursor-pointer"
+              className="w-full rounded-md border px-2 py-1 text-[11.5px] font-semibold outline-none cursor-pointer"
               style={{
                 backgroundColor: 'var(--bg-sunken)',
                 borderColor: 'var(--border-strong)',
@@ -301,14 +301,14 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
           </div>
 
           {inst.kind !== 'drum-kit' && (
-            <div className="grid grid-cols-4 gap-1 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="grid grid-cols-4 gap-1 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
               {waveOptions.map((w) => {
                 const active = inst.waveform === w.id;
                 return (
                   <button
                     key={w.id}
                     onClick={() => onUpdateInstrument(track.id, { waveform: w.id })}
-                    className="flex flex-col items-center justify-center gap-0.5 py-1 rounded border text-[9px] font-mono transition-colors cursor-pointer"
+                    className="flex flex-col items-center justify-center gap-0.5 py-0.5 rounded border text-[8.5px] font-mono transition-colors cursor-pointer"
                     style={{
                       backgroundColor: active ? `color-mix(in srgb, ${accent} 16%, var(--bg-elevated))` : 'var(--bg-sunken)',
                       borderColor: active ? accent : 'var(--border-subtle)',
@@ -328,7 +328,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
         {inst.kind === 'drum-kit' ? (
           /* Drum Kit Shaper Module */
           <div
-            className="relative flex flex-col justify-between p-2.5 rounded-lg border shrink-0 min-w-[290px] flex-1 max-w-[440px] overflow-hidden"
+            className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 min-w-[290px] flex-1 max-w-[440px] overflow-hidden"
             style={cardStyle}
           >
             <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: accent, opacity: 0.7 }} />
@@ -364,7 +364,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                 min={0}
                 max={1}
                 step={0.01}
-                size={38}
+                size={36}
                 defaultValue={0.5}
                 color={accent}
                 formatValue={(v) => `${Math.round(v * 100)}%`}
@@ -379,7 +379,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                 min={0.05}
                 max={0.8}
                 step={0.01}
-                size={38}
+                size={36}
                 defaultValue={0.28}
                 color={accent}
                 formatValue={(v) => `${Math.round(v * 100)}%`}
@@ -394,7 +394,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                 min={800}
                 max={12000}
                 step={100}
-                size={38}
+                size={36}
                 defaultValue={9000}
                 color={accent}
                 formatValue={(v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`)}
@@ -409,7 +409,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                 min={0}
                 max={1}
                 step={0.01}
-                size={38}
+                size={36}
                 defaultValue={0.12}
                 color={accent}
                 formatValue={(v) => `${Math.round(v * 100)}%`}
@@ -424,7 +424,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
           <>
             {/* Module 2: Amp Envelope (ADSR) with Live Curve Display */}
             <div
-              className="relative flex flex-col justify-between p-2.5 rounded-lg border shrink-0 w-[238px] overflow-hidden"
+              className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 w-[238px] overflow-hidden"
               style={cardStyle}
             >
               <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: accent, opacity: 0.7 }} />
@@ -521,7 +521,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
 
             {/* Module 3: Filter & Character with Live Response Curve */}
             <div
-              className="relative flex flex-col justify-between p-2.5 rounded-lg border shrink-0 w-[206px] overflow-hidden"
+              className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 w-[206px] overflow-hidden"
               style={cardStyle}
             >
               <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: accent, opacity: 0.7 }} />
@@ -613,7 +613,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
 
         {/* Module 4: Output Oscilloscope */}
         <div
-          className="hidden lg:flex flex-col justify-between p-2.5 rounded-lg border shrink-0 flex-1 min-w-[162px] max-w-[260px]"
+          className="hidden lg:flex flex-col justify-between p-2 rounded-lg border shrink-0 flex-1 min-w-[162px] max-w-[260px]"
           style={cardStyle}
         >
           <div className="flex items-center justify-between">
@@ -653,11 +653,11 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
 
       {/* Bottom Interactive Keyboard or Drum Pads */}
       <div
-        className="flex items-center gap-2.5 px-3 py-2 border-t shrink-0"
+        className="flex items-center gap-2 px-2.5 py-1.5 border-t shrink-0"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
-          height: 82,
+          height: 68,
         }}
       >
         {inst.kind === 'drum-kit' ? (
@@ -669,7 +669,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   key={lane.pitch}
                   onPointerDown={() => onNoteOn(lane.pitch)}
                   onPointerUp={() => onNoteOff(lane.pitch)}
-                  className="relative flex-1 h-full rounded-md border flex flex-col items-center justify-center gap-1 active:scale-[0.97] transition-all cursor-pointer overflow-hidden"
+                  className="relative flex-1 h-full rounded-md border flex flex-col items-center justify-center gap-0.5 pt-1 active:scale-[0.97] transition-all cursor-pointer overflow-hidden"
                   style={{
                     backgroundColor: hit ? accent : 'var(--bg-elevated)',
                     borderColor: hit ? accent : 'var(--border-strong)',
@@ -680,11 +680,11 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   }}
                 >
                   <span
-                    className="absolute inset-x-3 top-1.5 h-[2px] rounded-full"
+                    className="absolute inset-x-3 top-1 h-[2px] rounded-full"
                     style={{ backgroundColor: hit ? 'rgba(0,0,0,0.35)' : accent, opacity: hit ? 0.8 : 0.45 }}
                   />
-                  <span className="text-[11.5px] font-semibold leading-none">{lane.name}</span>
-                  <span className="font-mono text-[9.5px] opacity-65">{lane.short}</span>
+                  <span className="text-[11px] font-semibold leading-none">{lane.name}</span>
+                  <span className="font-mono text-[9px] opacity-65">{lane.short}</span>
                 </button>
               );
             })}

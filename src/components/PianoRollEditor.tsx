@@ -1933,7 +1933,7 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
 
   return (
     <div
-      className="flex flex-col h-full overflow-hidden select-none"
+      className="relative flex flex-col h-full overflow-hidden select-none"
       onMouseDown={() => onFocusEditor?.()}
       onPointerMove={handleEditorPointerMove}
       onPointerUp={handleEditorPointerUp}
@@ -2225,19 +2225,27 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
 
           {/* Pitch Bend / Expression Drawer Toggle */}
           <button
-            onClick={() =>
-              setDrawerState((s) => (s === 'open' ? 'retracted' : s === 'retracted' ? 'hidden' : 'open'))
-            }
-            className="flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium cursor-pointer whitespace-nowrap"
+            onClick={() => setDrawerState((s) => (s === 'open' ? 'hidden' : 'open'))}
+            className="flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium cursor-pointer whitespace-nowrap transition-colors"
             style={{
-              backgroundColor: drawerState === 'open' ? 'var(--accent-soft)' : 'transparent',
+              backgroundColor: drawerState === 'open' ? 'var(--accent-soft)' : 'var(--bg-surface)',
               borderColor: drawerState === 'open' ? 'var(--accent)' : 'var(--border-subtle)',
-              color: drawerState === 'open' ? 'var(--accent)' : 'var(--text-secondary)',
+              color: drawerState === 'open' ? 'var(--accent)' : 'var(--text-primary)',
             }}
-            title="Cycle Pitch Bend / CC drawer (Open / Retracted / Hidden)"
+            title={
+              drawerState === 'open'
+                ? 'Hide Pitch Bend & CC drawer'
+                : 'Show Pitch Bend & CC drawer'
+            }
           >
-            <Sliders size={10} />
-            <span>Pitch/CC</span>
+            <Sliders size={10} style={{ color: drawerState === 'open' ? 'var(--accent)' : 'var(--text-secondary)' }} />
+            <span>Pitch Bend</span>
+            {(clip.automationLanes || []).some((l) => l.points.length > 0) && (
+              <span
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ backgroundColor: 'var(--accent)' }}
+              />
+            )}
           </button>
 
           {clip.type === 'drum' && (
@@ -3052,6 +3060,35 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
               : 'Drop on grid'}
           </span>
         </div>
+      )}
+
+      {/* Bottom Restore Tab when Pitch Bend / Expression Drawer is Hidden */}
+      {drawerState === 'hidden' && (
+        <button
+          type="button"
+          onClick={() => setDrawerState('open')}
+          className="absolute bottom-0 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1.5 px-3 h-5 rounded-t-md border border-b-0 shadow-md text-[10px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-secondary)',
+          }}
+          title="Show Pitch Bend & Expression drawer"
+          aria-label="Show Pitch Bend and Expression drawer"
+        >
+          <Sliders size={10} style={{ color: 'var(--accent)' }} />
+          <span style={{ color: 'var(--text-primary)' }}>Pitch Bend</span>
+          {(clip.automationLanes || [])
+            .filter((l) => l.points.length > 0)
+            .map((l) => (
+              <span
+                key={l.target}
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ backgroundColor: MIDI_CLIP_AUTOMATION_META[l.target].color }}
+              />
+            ))}
+          <ChevronUp size={11} style={{ color: 'var(--accent)' }} />
+        </button>
       )}
 
       {/* Retractable Bottom Pitch Bend / Expression Drawer */}

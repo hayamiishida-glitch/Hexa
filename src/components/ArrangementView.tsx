@@ -158,6 +158,7 @@ interface ArrangementViewProps {
   onImportAudioFile: (trackId: string | null, file: File, startBeat?: number) => void;
   onImportMidiFile?: (trackId: string | null, file: File, startBeat?: number) => void;
   onDropSample?: (sampleId: string, targetTrackId: string | null, beat: number) => void;
+  onDropExternalPlugin?: (plugin: HexaExternalPlugin, targetTrackId: string) => void;
   onNotify?: (msg: string) => void;
   onSnapChange: (snap: number) => void;
   onZoomChange: (zoom: number) => void;
@@ -216,6 +217,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   onImportAudioFile,
   onImportMidiFile,
   onDropSample,
+  onDropExternalPlugin,
   onNotify,
   onSnapChange,
   onZoomChange,
@@ -279,7 +281,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   const [trackNameDraft, setTrackNameDraft] = useState('');
   const [dragOverTrackId, setDragOverTrackId] = useState<string | null>(null);
   const [fileDropPreview, setFileDropPreview] = useState<{
-    kind: Exclude<DragItemKind, 'none'>;
+    kind: Exclude<DragItemKind, 'none'> | 'vst-inst' | 'vst-fx';
     targetTrackId: string | null;
     createTrackType: 'audio' | 'midi' | null;
     beat: number;
@@ -465,11 +467,90 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   const isSampleDrag = (dt: DataTransfer | null) =>
     Boolean(dt && Array.from(dt.types || []).includes('application/x-hexa-sample'));
 
+  const classifyVstDrag = (dt: DataTransfer | null): 'vst-inst' | 'vst-fx' | null => {
+    if (!dt) return null;
+    const types = Array.from(dt.types || []);
+    if (!types.includes('application/x-hexa-vst')) return null;
+    return types.includes('application/x-hexa-vst-inst') ? 'vst-inst' : 'vst-fx';
+  };
+
+  const buildVstDropPreview = (
+    vstKind: 'vst-inst' | 'vst-fx',
+    targetTrack: Track | null,
+    beat: number
+  ) => {
+    const cleanBeat = Math.max(0, beat);
+    if (!targetTrack) {
+      return {
+        kind: vstKind,
+        targetTrackId: null,
+        createTrackType: null,
+        beat: cleanBeat,
+        valid: false,
+        label: vstKind === 'vst-inst' ? 'MIDI Track Only' : 'Drop VST on Track',
+        reason:
+          vstKind === 'vst-inst'
+            ? 'Drop an Instrument VST onto a MIDI track'
+            : 'Drop an FX VST onto a track row or Studio Dock',
+      };
+    }
+    if (vstKind === 'vst-inst' && targetTrack.type !== 'midi') {
+      return {
+        kind: vstKind,
+        targetTrackId: targetTrack.id,
+        createTrackType: null,
+        beat: cleanBeat,
+        valid: false,
+        label: 'MIDI Track Only',
+        reason: `Instrument VSTs can only be dropped on a MIDI track ("${targetTrack.name}" is ${targetTrack.type})`,
+      };
+    }
+    return {
+      kind: vstKind,
+      targetTrackId: targetTrack.id,
+      createTrackType: null,
+      beat: cleanBeat,
+      valid: true,
+      label:
+        vstKind === 'vst-inst'
+          ? `Load Instrument VST on ${targetTrack.name}`
+          : `Load FX VST on ${targetTrack.name}`,
+    };
+  };
+
   const handleFileDropOnTarget = (
     e: React.DragEvent,
     targetTrack: Track | null,
     beat: number
   ) => {
+    const vstRaw = e.dataTransfer?.getData('application/x-hexa-vst');
+    if (vstRaw) {
+      e.preventDefault();
+      e.stopPropagation();
+      fileDragDepthRef.current = 0;
+      setDragOverTrackId(null);
+      setFileDropPreview(null);
+      try {
+        const plugin = JSON.parse(vstRaw) as HexaExternalPlugin;
+        if (!targetTrack) {
+          onNotify?.(
+            plugin.isInstrument
+              ? 'Instrument VSTs can only be dropped onto a MIDI track.'
+              : 'Drop an FX VST onto a track or Studio Dock.'
+          );
+          return;
+        }
+        if (plugin.isInstrument && targetTrack.type !== 'midi') {
+          onNotify?.(`"${plugin.name}" is an Instrument VST and can only be dropped on a MIDI track.`);
+          return;
+        }
+        onDropExternalPlugin?.(plugin, targetTrack.id);
+      } catch {
+        // ignore invalid payload
+      }
+      return;
+    }
+
     const sampleId = e.dataTransfer?.getData('application/x-hexa-sample');
     if (sampleId && onDropSample) {
       e.preventDefault();
@@ -1886,6 +1967,16 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                       setFileDropPreview(preview);
                       return;
                     }
+                    const vstKind = classifyVstDrag(e.dataTransfer);
+                    if (vstKind) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const preview = buildVstDropPreview(vstKind, track, playheadBeat);
+                      e.dataTransfer.dropEffect = preview.valid ? 'copy' : 'none';
+                      setDragOverTrackId(track.id);
+                      setFileDropPreview(preview);
+                      return;
+                    }
                     const kind = classifyDragTransfer(e.dataTransfer);
                     if (kind === 'none') return;
                     e.preventDefault();
@@ -1968,6 +2059,23 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                       Drop in group
                     </div>
                   )}
+                  {fileDropPreview?.targetTrackId === track.id &&
+                    (fileDropPreview.kind === 'vst-inst' || fileDropPreview.kind === 'vst-fx') && (
+                      <div
+                        className="absolute right-2 bottom-1 px-1.5 py-0.5 rounded text-[9px] font-semibold pointer-events-none z-30 border shadow-sm"
+                        style={{
+                          backgroundColor: fileDropPreview.valid ? 'var(--bg-elevated)' : 'rgba(42,16,20,0.94)',
+                          borderColor: fileDropPreview.valid ? 'var(--accent)' : 'rgba(239,75,83,0.85)',
+                          color: fileDropPreview.valid ? 'var(--accent)' : '#ff9ca2',
+                        }}
+                      >
+                        {fileDropPreview.valid
+                          ? fileDropPreview.kind === 'vst-inst'
+                            ? 'Drop VSTi'
+                            : 'Drop FX VST'
+                          : fileDropPreview.label}
+                      </div>
+                    )}
 
                   {/* Main Compact Header Section */}
                   <div
@@ -2636,7 +2744,10 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
             })}
 
             {/* Ghost New-Track Header Preview when dragging audio/MIDI file onto empty area */}
-            {fileDropPreview && fileDropPreview.targetTrackId === null && (
+            {fileDropPreview &&
+              fileDropPreview.targetTrackId === null &&
+              fileDropPreview.kind !== 'vst-inst' &&
+              fileDropPreview.kind !== 'vst-fx' && (
               <div
                 onDragOver={(e) => {
                   const kind = classifyDragTransfer(e.dataTransfer);
@@ -2740,6 +2851,15 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                   setFileDropPreview(buildFileDropPreview('audio', null, playheadBeat));
                   return;
                 }
+                const vstKind = classifyVstDrag(e.dataTransfer);
+                if (vstKind) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = 'none';
+                  setDragOverTrackId(null);
+                  setFileDropPreview(buildVstDropPreview(vstKind, null, playheadBeat));
+                  return;
+                }
                 const kind = classifyDragTransfer(e.dataTransfer);
                 if (kind === 'none') return;
                 e.preventDefault();
@@ -2781,6 +2901,16 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                   e.dataTransfer.dropEffect = 'copy';
                   setDragOverTrackId(null);
                   setFileDropPreview(buildFileDropPreview('audio', null, beat));
+                  return;
+                }
+                const vstKind = classifyVstDrag(e.dataTransfer);
+                if (vstKind) {
+                  e.preventDefault();
+                  const rawBeat = beatFromClientX(e.clientX);
+                  const beat = Math.max(0, activeSnap > 0 ? snapValue(rawBeat, activeSnap) : rawBeat);
+                  e.dataTransfer.dropEffect = 'none';
+                  setDragOverTrackId(null);
+                  setFileDropPreview(buildVstDropPreview(vstKind, null, beat));
                   return;
                 }
                 const kind = classifyDragTransfer(e.dataTransfer);
@@ -2920,6 +3050,18 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                         setFileDropPreview(preview);
                         return;
                       }
+                      const vstKind = classifyVstDrag(e.dataTransfer);
+                      if (vstKind) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const rawBeat = beatFromClientX(e.clientX);
+                        const beat = Math.max(0, activeSnap > 0 ? snapValue(rawBeat, activeSnap) : rawBeat);
+                        const preview = buildVstDropPreview(vstKind, track, beat);
+                        e.dataTransfer.dropEffect = preview.valid ? 'copy' : 'none';
+                        setDragOverTrackId(track.id);
+                        setFileDropPreview(preview);
+                        return;
+                      }
                       const kind = classifyDragTransfer(e.dataTransfer);
                       if (kind === 'none') return;
                       e.preventDefault();
@@ -2982,7 +3124,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                       >
                         <Layers size={12} style={{ color: track.color, opacity: 0.8 }} />
                         <span>
-                          Group Bus · {project.tracks.filter((tr) => tr.groupId === track.id).length} routed track(s) · Open Effects to process together
+                          Group Bus · {project.tracks.filter((tr) => tr.groupId === track.id).length} routed track(s) · Open Plug-ins to process together
                         </span>
                       </div>
                     )}
@@ -3211,12 +3353,53 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                 );
               })}
 
-              {/* File Drag & Drop Placement Preview (existing track or new track below) */}
+              {/* File & VST Drag & Drop Placement Preview */}
               {fileDropPreview && (() => {
+                const isVstPreview =
+                  fileDropPreview.kind === 'vst-inst' || fileDropPreview.kind === 'vst-fx';
                 const isNewTrack = fileDropPreview.targetTrackId === null;
                 const targetTrack = isNewTrack
                   ? null
                   : project.tracks.find((t) => t.id === fileDropPreview.targetTrackId) || null;
+                if (isVstPreview) {
+                  const totalExistingHeight = visibleTracks.reduce(
+                    (sum, tr) => sum + getTrackHeight(tr.id),
+                    0
+                  );
+                  const laneTop = targetTrack ? trackOffsetTop(targetTrack.id) : totalExistingHeight;
+                  const laneHeight = targetTrack ? getMainTrackHeight(targetTrack.id) : rowHeight;
+                  const left = Math.max(12, fileDropPreview.beat * pxPerBeat);
+                  return (
+                    <div
+                      className="absolute z-40 rounded-md border px-2.5 py-1.5 pointer-events-none flex items-center gap-2 shadow-lg backdrop-blur-[2px]"
+                      style={{
+                        top: laneTop + Math.max(6, (laneHeight - 30) / 2),
+                        left,
+                        maxWidth: 340,
+                        backgroundColor: fileDropPreview.valid
+                          ? 'color-mix(in srgb, var(--bg-elevated) 94%, var(--accent))'
+                          : 'rgba(42,16,20,0.95)',
+                        borderColor: fileDropPreview.valid ? 'var(--accent)' : 'rgba(239,75,83,0.85)',
+                        color: fileDropPreview.valid ? 'var(--text-primary)' : '#ff9ca2',
+                      }}
+                    >
+                      <span
+                        className="px-1 py-0.5 rounded-[3px] font-mono text-[8.5px] font-bold uppercase shrink-0"
+                        style={{
+                          backgroundColor: fileDropPreview.valid
+                            ? 'var(--accent-soft)'
+                            : 'rgba(239,75,83,0.22)',
+                          color: fileDropPreview.valid ? 'var(--accent)' : '#ff9ca2',
+                        }}
+                      >
+                        {fileDropPreview.kind === 'vst-inst' ? 'VSTi' : 'FX'}
+                      </span>
+                      <span className="text-[10.5px] font-medium truncate">
+                        {fileDropPreview.reason || fileDropPreview.label}
+                      </span>
+                    </div>
+                  );
+                }
                 const totalExistingHeight = visibleTracks.reduce(
                   (sum, tr) => sum + getTrackHeight(tr.id),
                   0
@@ -3795,7 +3978,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                           style={{ color: 'var(--text-primary)' }}
                         >
                           <Sparkles size={12.5} style={{ color: 'var(--accent)' }} />
-                          <span>{targetTrack.type === 'group' ? 'Open Group Effects…' : 'Open Track Effects…'}</span>
+                          <span>{targetTrack.type === 'group' ? 'Open Group Plug-ins…' : 'Open Track Plug-ins…'}</span>
                         </button>
                       )}
                       {targetTrack.type === 'group' ? (

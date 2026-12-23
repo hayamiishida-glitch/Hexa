@@ -7,6 +7,8 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <nlohmann/json.hpp>
 
+#include <atomic>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -29,6 +31,42 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PluginEditorWindow)
 };
 
+class HexaPlayHead final : public juce::AudioPlayHead {
+public:
+    void update(double samplePos, double sampleRate, double bpm, bool isPlaying) {
+        samplePos_.store(samplePos, std::memory_order_relaxed);
+        sampleRate_.store(sampleRate > 1000.0 ? sampleRate : 48000.0, std::memory_order_relaxed);
+        bpm_.store(bpm > 1.0 ? bpm : 120.0, std::memory_order_relaxed);
+        isPlaying_.store(isPlaying, std::memory_order_relaxed);
+    }
+
+    juce::Optional<PositionInfo> getPosition() const override {
+        const double sr = sampleRate_.load(std::memory_order_relaxed);
+        const double bpm = bpm_.load(std::memory_order_relaxed);
+        const double sPos = samplePos_.load(std::memory_order_relaxed);
+        const double sec = sPos / sr;
+        const double ppq = sec * (bpm / 60.0);
+
+        PositionInfo info;
+        info.setBpm(bpm);
+        info.setTimeSignature(TimeSignature{ 4, 4 });
+        info.setTimeInSamples(static_cast<int64_t>(sPos));
+        info.setTimeInSeconds(sec);
+        info.setPpqPosition(ppq);
+        info.setPpqPositionOfLastBarStart(std::floor(ppq / 4.0) * 4.0);
+        info.setIsPlaying(isPlaying_.load(std::memory_order_relaxed));
+        info.setIsRecording(false);
+        info.setFrameRate(FrameRate().withBaseRate(30));
+        return info;
+    }
+
+private:
+    std::atomic<double> samplePos_{ 0.0 };
+    std::atomic<double> sampleRate_{ 48000.0 };
+    std::atomic<double> bpm_{ 120.0 };
+    std::atomic<bool> isPlaying_{ false };
+};
+
 struct HostedPluginEntry {
     int instanceId = 0;
     std::string filePath;
@@ -38,7 +76,8 @@ struct HostedPluginEntry {
     bool isInstrument = false;
     bool hasEditor = false;
     double preparedSampleRate = 48000.0;
-    int preparedBlockSize = 512;
+    int preparedBlockSize = 1024;
+    HexaPlayHead playHead;
     std::unique_ptr<juce::AudioPluginInstance> processor;
     std::unique_ptr<PluginEditorWindow> editorWindow;
     juce::MidiBuffer pendingMidi;

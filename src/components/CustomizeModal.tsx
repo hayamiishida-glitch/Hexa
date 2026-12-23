@@ -1238,7 +1238,8 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                           !q ||
                           p.name.toLowerCase().includes(q) ||
                           p.vendor.toLowerCase().includes(q) ||
-                          p.format.toLowerCase().includes(q)
+                          p.format.toLowerCase().includes(q) ||
+                          (p.isInstrument ? 'instrument vsti' : 'fx effect').includes(q)
                       );
                       if (filtered.length === 0) {
                         return (
@@ -1272,6 +1273,20 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                                     }}
                                   >
                                     {plug.format}
+                                  </span>
+                                  <span
+                                    className="px-1 py-0.5 rounded font-mono text-[9px] font-bold uppercase border"
+                                    style={{
+                                      backgroundColor: plug.isInstrument
+                                        ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
+                                        : 'rgba(50,168,194,0.14)',
+                                      borderColor: plug.isInstrument
+                                        ? 'color-mix(in srgb, var(--accent) 45%, transparent)'
+                                        : 'rgba(50,168,194,0.38)',
+                                      color: plug.isInstrument ? 'var(--accent)' : '#32a8c2',
+                                    }}
+                                  >
+                                    {plug.isInstrument ? 'VSTi' : 'FX'}
                                   </span>
                                   <span className="text-[11.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
                                     {plug.name}

@@ -489,7 +489,22 @@ class JuceHostClient {
           const why = signal ? `signal ${signal}` : `code ${code}`;
           const extra = this.lastStderr ? ` (${this.lastStderr.slice(0, 160)})` : '';
           this._rejectAll(new Error(`Plugin host exited (${why})${extra}`));
+          if (this.rl) {
+            try {
+              this.rl.close();
+            } catch {
+              // ignore
+            }
+            this.rl = null;
+          }
           this.proc = null;
+          if (typeof this.onExit === 'function') {
+            try {
+              this.onExit(code, signal);
+            } catch {
+              // ignore
+            }
+          }
           settle(false);
         });
 
@@ -517,7 +532,11 @@ class JuceHostClient {
   }
 
   async send(cmd, body = {}, timeoutMs = 20000) {
-    const ok = await this.ensureStarted();
+    let ok = await this.ensureStarted();
+    if (!ok || !this.isRunning()) {
+      // One clean restart attempt in case the host was mid-exit from an earlier plugin crash
+      ok = await this.ensureStarted(5000);
+    }
     if (!ok || !this.isRunning()) {
       throw new Error(this.describeFailure('Hexa plugin host could not start'));
     }
@@ -534,6 +553,7 @@ class JuceHostClient {
       } catch (err) {
         this.pending.delete(id);
         clearTimeout(timer);
+        this.proc = null;
         reject(err);
       }
     });
@@ -579,10 +599,23 @@ function createVstBridgeManager() {
   const inFlightEditorOpens = new Map();
   const openEditorIds = new Set();
 
+  function clearBackendInstances(backendName) {
+    for (const [pubId, ref] of instanceMap.entries()) {
+      if (ref.backend === backendName) {
+        instanceMap.delete(pubId);
+        openEditorIds.delete(pubId);
+        inFlightEditorOpens.delete(pubId);
+      }
+    }
+  }
+
   function refreshClients() {
     if (!juceClient) {
       const jucePath = getJuceHostExecutablePath();
-      if (jucePath) juceClient = new JuceHostClient(jucePath);
+      if (jucePath) {
+        juceClient = new JuceHostClient(jucePath);
+        juceClient.onExit = () => clearBackendInstances('juce');
+      }
     }
     if (!binaryClient) {
       const binPath = getStandaloneBridgeExecutablePath();
@@ -664,7 +697,7 @@ function createVstBridgeManager() {
 
       const format = detectFormat(filePath, opts.format);
       const sampleRate = Number(opts.sampleRate) || 48000;
-      const blockSize = Number(opts.blockSize) || 512;
+      const blockSize = Math.max(1024, Number(opts.blockSize) || 1024);
 
       // Build ordered backend attempts:
       // - VST3 & AU prefer JUCE HexaNativeHost (full COM/Cocoa + native GUI + ASIO/WASAPI), fallback to hexa-vst-bridge

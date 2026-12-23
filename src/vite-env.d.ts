@@ -132,6 +132,8 @@ interface HexaExternalPlugin {
   source: 'system' | 'custom' | 'dependency';
   enabled: boolean;
   sizeBytes: number;
+  isInstrument?: boolean;
+  category?: 'Instrument' | 'FX' | string;
 }
 
 interface HexaPluginsState {
@@ -151,6 +153,10 @@ interface HexaPluginsBridge {
   addFile: () => Promise<{ ok: boolean; canceled?: boolean; state?: HexaPluginsState }>;
   removeFolder: (folderPath: string) => Promise<{ ok: boolean; state: HexaPluginsState }>;
   togglePlugin: (id: string, enabled: boolean) => Promise<{ ok: boolean; state: HexaPluginsState }>;
+  updatePluginMeta?: (
+    idOrPath: string,
+    meta: { isInstrument?: boolean; verified?: boolean }
+  ) => Promise<{ ok: boolean; state: HexaPluginsState }>;
 }
 
 interface HexaSystemStats {

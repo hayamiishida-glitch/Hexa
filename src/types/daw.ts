@@ -353,7 +353,7 @@ export interface ProjectData {
 export type ThemeId = 'graphite' | 'light' | 'analog' | 'slate';
 export type AccentId = 'cyan' | 'amber' | 'emerald' | 'coral' | 'violet';
 export type DensityId = 'compact' | 'standard' | 'spacious';
-export type DockTab = 'editor' | 'instrument' | 'effects' | 'mixer';
+export type DockTab = 'editor' | 'plugins' | 'mixer';
 
 export interface WorkspacePreferences {
   theme: ThemeId;

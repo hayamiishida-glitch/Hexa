@@ -30,7 +30,7 @@ interface SidebarEntry {
   id: string;
   label: string;
   sublabel: string;
-  vstType: 'Instruments' | 'FX' | 'PC VSTs';
+  vstType: 'Instruments' | 'FX' | 'PC Instruments' | 'PC FX';
   manufacturer: string;
   productLine: string;
   entryKind: 'instrument' | 'drum' | 'fx' | 'external';
@@ -38,6 +38,7 @@ interface SidebarEntry {
   presetIndex?: number;
   fxId?: EffectSlotId;
   externalPlugin?: HexaExternalPlugin;
+  isExternalInstrument?: boolean;
   color: string;
 }
 
@@ -214,16 +215,18 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
     }
     for (const ext of externalPlugins) {
       if (!ext.enabled) continue;
+      const isInst = Boolean(ext.isInstrument);
       entries.push({
         id: ext.id,
         label: ext.name,
-        sublabel: `${ext.format} · ${ext.source === 'custom' ? 'Custom' : 'PC'}`,
-        vstType: 'PC VSTs',
+        sublabel: `${isInst ? 'Instrument' : 'FX'} · ${ext.format}`,
+        vstType: isInst ? 'PC Instruments' : 'PC FX',
         manufacturer: ext.vendor || 'External VST',
-        productLine: ext.format,
+        productLine: isInst ? 'Instruments' : 'FX',
         entryKind: 'external',
         externalPlugin: ext,
-        color: ext.format === 'VST3' ? '#32a8c2' : ext.format === 'AU' ? '#8b7be8' : ext.format === 'AAX' ? '#34b37e' : '#e09f3e',
+        isExternalInstrument: isInst,
+        color: isInst ? 'var(--accent)' : '#32a8c2',
       });
     }
     return entries;
@@ -238,7 +241,9 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
         item.sublabel.toLowerCase().includes(q) ||
         item.manufacturer.toLowerCase().includes(q) ||
         item.productLine.toLowerCase().includes(q) ||
-        item.vstType.toLowerCase().includes(q)
+        item.vstType.toLowerCase().includes(q) ||
+        (item.entryKind === 'external' &&
+          ((item.isExternalInstrument ? 'vsti instrument' : 'vst fx effect').includes(q)))
     );
   }, [catalog, query]);
 
@@ -249,12 +254,12 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
       list.push(item);
       map.set(item.vstType, list);
     }
-    const order = ['Instruments', 'FX', 'PC VSTs'];
+    const order = ['Instruments', 'FX', 'PC Instruments', 'PC FX'];
     return [...map.entries()].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]));
   }, [filteredCatalog]);
 
   const groupedByMaker = useMemo(() => {
-    const lineOrder = ['Synths', 'Keys', 'Drums', 'Tone', 'Dynamics', 'Space', 'Time', 'VST3', 'VST2', 'AU', 'AAX'];
+    const lineOrder = ['Synths', 'Keys', 'Drums', 'Instruments', 'Tone', 'Dynamics', 'Space', 'Time', 'FX', 'VST3', 'VST2', 'AU', 'AAX'];
     const makerMap = new Map<string, Map<string, SidebarEntry[]>>();
     for (const item of filteredCatalog) {
       let lineMap = makerMap.get(item.manufacturer);
@@ -322,6 +327,23 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
       onApplyPresetToSelected(item.instrumentKind, item.presetIndex);
     } else {
       onAddTrackWithPreset('midi', item.instrumentKind, item.presetIndex);
+    }
+  };
+
+  const handleCatalogDragStart = (e: React.DragEvent, item: SidebarEntry) => {
+    if (item.entryKind === 'fx' && item.fxId) {
+      e.dataTransfer.setData('application/x-hexa-fx', item.fxId);
+      e.dataTransfer.setData('text/plain', `hexa-fx:${item.fxId}`);
+      e.dataTransfer.effectAllowed = 'copy';
+      return;
+    }
+    if (item.entryKind === 'external' && item.externalPlugin) {
+      const ext = item.externalPlugin;
+      const isInst = Boolean(ext.isInstrument);
+      e.dataTransfer.setData('application/x-hexa-vst', JSON.stringify(ext));
+      e.dataTransfer.setData(isInst ? 'application/x-hexa-vst-inst' : 'application/x-hexa-vst-fx', ext.id);
+      e.dataTransfer.setData('text/plain', `hexa-vst:${ext.id}`);
+      e.dataTransfer.effectAllowed = 'copy';
     }
   };
 
@@ -702,71 +724,92 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
 
                       {!isCollapsed && (
                         <div className="space-y-0.5 pl-1">
-                          {items.map((item) => (
-                            <div
-                              key={item.id}
-                              draggable={item.entryKind === 'fx' && !!item.fxId}
-                              onDragStart={(e) => {
-                                if (item.entryKind !== 'fx' || !item.fxId) return;
-                                e.dataTransfer.setData('application/x-hexa-fx', item.fxId);
-                                e.dataTransfer.setData('text/plain', `hexa-fx:${item.fxId}`);
-                                e.dataTransfer.effectAllowed = 'copy';
-                              }}
-                              className={`group flex items-center justify-between gap-1 px-1.5 py-1 rounded text-[11px] hover:bg-[var(--bg-hover)] transition-colors ${item.entryKind === 'fx' ? 'cursor-grab active:cursor-grabbing' : ''}`}
-                            >
-                              <button
-                                onClick={() => handleActivateEntry(item)}
-                                className="flex items-center gap-1.5 text-left min-w-0 flex-1 cursor-pointer"
-                                title={
-                                  item.entryKind === 'external'
-                                    ? `${item.label} (${item.externalPlugin?.format})`
-                                    : item.entryKind === 'fx'
-                                    ? `Drag into Studio Dock or click to insert ${item.label}`
-                                    : selectedTrackType === (item.entryKind === 'drum' ? 'drum' : 'midi')
-                                    ? `Load ${item.label} on selected track`
-                                    : `Add ${item.label} track`
-                                }
+                          {items.map((item) => {
+                            const isDraggable =
+                              (item.entryKind === 'fx' && !!item.fxId) ||
+                              (item.entryKind === 'external' && !!item.externalPlugin);
+                            const isExtInst = item.entryKind === 'external' && item.isExternalInstrument;
+                            return (
+                              <div
+                                key={item.id}
+                                draggable={isDraggable}
+                                onDragStart={(e) => handleCatalogDragStart(e, item)}
+                                className={`group flex items-center justify-between gap-1 px-1.5 py-1 rounded text-[11px] hover:bg-[var(--bg-hover)] transition-colors ${isDraggable ? 'cursor-grab active:cursor-grabbing' : ''}`}
                               >
-                                {item.entryKind === 'fx' || item.entryKind === 'external' ? (
-                                  <Sliders size={11} style={{ color: item.color }} className="shrink-0" />
-                                ) : item.entryKind === 'drum' ? (
-                                  <Drum size={11} style={{ color: item.color }} className="shrink-0" />
-                                ) : (
-                                  <Music size={11} style={{ color: item.color }} className="shrink-0" />
-                                )}
-                                <span className="flex flex-col min-w-0">
-                                  <span
-                                    className="truncate leading-tight"
-                                    style={{ color: 'var(--text-primary)' }}
-                                  >
-                                    {item.label}
+                                <button
+                                  onClick={() => handleActivateEntry(item)}
+                                  className="flex items-center gap-1.5 text-left min-w-0 flex-1 cursor-pointer"
+                                  title={
+                                    item.entryKind === 'external'
+                                      ? isExtInst
+                                        ? `Instrument VST (${item.externalPlugin?.format}) — drag onto a MIDI track or Studio Dock`
+                                        : `FX VST (${item.externalPlugin?.format}) — drag onto any track or Studio Dock`
+                                      : item.entryKind === 'fx'
+                                      ? `Drag into Studio Dock or click to insert ${item.label}`
+                                      : selectedTrackType === (item.entryKind === 'drum' ? 'drum' : 'midi')
+                                      ? `Load ${item.label} on selected track`
+                                      : `Add ${item.label} track`
+                                  }
+                                >
+                                  {item.entryKind === 'fx' || (item.entryKind === 'external' && !isExtInst) ? (
+                                    <Sliders size={11} style={{ color: item.color }} className="shrink-0" />
+                                  ) : item.entryKind === 'drum' ? (
+                                    <Drum size={11} style={{ color: item.color }} className="shrink-0" />
+                                  ) : (
+                                    <Music size={11} style={{ color: item.color }} className="shrink-0" />
+                                  )}
+                                  <span className="flex flex-col min-w-0 flex-1">
+                                    <span
+                                      className="truncate leading-tight"
+                                      style={{ color: 'var(--text-primary)' }}
+                                    >
+                                      {item.label}
+                                    </span>
+                                    <span
+                                      className="text-[9.5px] truncate leading-tight"
+                                      style={{ color: 'var(--text-muted)' }}
+                                    >
+                                      {item.entryKind === 'external'
+                                        ? `${item.manufacturer} · ${item.externalPlugin?.format}`
+                                        : `${item.manufacturer} · ${item.productLine}`}
+                                    </span>
                                   </span>
+                                </button>
+                                {item.entryKind === 'external' && (
                                   <span
-                                    className="text-[9.5px] truncate leading-tight"
+                                    className="px-1 py-0.5 rounded-[3px] font-mono text-[8.5px] font-bold uppercase tracking-wider shrink-0 border"
+                                    style={{
+                                      backgroundColor: isExtInst
+                                        ? 'var(--accent-soft)'
+                                        : 'rgba(50,168,194,0.14)',
+                                      borderColor: isExtInst
+                                        ? 'color-mix(in srgb, var(--accent) 45%, transparent)'
+                                        : 'rgba(50,168,194,0.38)',
+                                      color: isExtInst ? 'var(--accent)' : '#32a8c2',
+                                    }}
+                                  >
+                                    {isExtInst ? 'INST' : 'FX'}
+                                  </span>
+                                )}
+                                {item.entryKind !== 'fx' && item.entryKind !== 'external' && item.instrumentKind && typeof item.presetIndex === 'number' && (
+                                  <button
+                                    onClick={() =>
+                                      onAddTrackWithPreset(
+                                        item.entryKind === 'drum' ? 'drum' : 'midi',
+                                        item.instrumentKind!,
+                                        item.presetIndex!
+                                      )
+                                    }
+                                    className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[var(--bg-sunken)] cursor-pointer shrink-0"
+                                    title="Add as new track"
                                     style={{ color: 'var(--text-muted)' }}
                                   >
-                                    {item.manufacturer} · {item.productLine}
-                                  </span>
-                                </span>
-                              </button>
-                              {item.entryKind !== 'fx' && item.entryKind !== 'external' && item.instrumentKind && typeof item.presetIndex === 'number' && (
-                                <button
-                                  onClick={() =>
-                                    onAddTrackWithPreset(
-                                      item.entryKind === 'drum' ? 'drum' : 'midi',
-                                      item.instrumentKind!,
-                                      item.presetIndex!
-                                    )
-                                  }
-                                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[var(--bg-sunken)] cursor-pointer shrink-0"
-                                  title="Add as new track"
-                                  style={{ color: 'var(--text-muted)' }}
-                                >
-                                  <Plus size={11} />
-                                </button>
-                              )}
-                            </div>
-                          ))}
+                                    <Plus size={11} />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -852,71 +895,90 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
 
                                 {!lineCollapsed && (
                                   <div className="space-y-0.5 pl-2.5 border-l ml-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
-                                    {items.map((item) => (
-                                      <div
-                                        key={item.id}
-                                        draggable={item.entryKind === 'fx' && !!item.fxId}
-                                        onDragStart={(e) => {
-                                          if (item.entryKind !== 'fx' || !item.fxId) return;
-                                          e.dataTransfer.setData('application/x-hexa-fx', item.fxId);
-                                          e.dataTransfer.setData('text/plain', `hexa-fx:${item.fxId}`);
-                                          e.dataTransfer.effectAllowed = 'copy';
-                                        }}
-                                        className={`group flex items-center justify-between gap-1 px-1.5 py-1 rounded text-[11px] hover:bg-[var(--bg-hover)] transition-colors ${item.entryKind === 'fx' ? 'cursor-grab active:cursor-grabbing' : ''}`}
-                                      >
-                                        <button
-                                          onClick={() => handleActivateEntry(item)}
-                                          className="flex items-center gap-1.5 text-left min-w-0 flex-1 cursor-pointer"
-                                          title={
-                                            item.entryKind === 'external'
-                                              ? `${item.label} (${item.externalPlugin?.format})`
-                                              : item.entryKind === 'fx'
-                                              ? `Drag into Studio Dock or click to insert ${item.label}`
-                                              : selectedTrackType === (item.entryKind === 'drum' ? 'drum' : 'midi')
-                                              ? `Load ${item.label} on selected track`
-                                              : `Add ${item.label} track`
-                                          }
+                                    {items.map((item) => {
+                                      const isDraggable =
+                                        (item.entryKind === 'fx' && !!item.fxId) ||
+                                        (item.entryKind === 'external' && !!item.externalPlugin);
+                                      const isExtInst = item.entryKind === 'external' && item.isExternalInstrument;
+                                      return (
+                                        <div
+                                          key={item.id}
+                                          draggable={isDraggable}
+                                          onDragStart={(e) => handleCatalogDragStart(e, item)}
+                                          className={`group flex items-center justify-between gap-1 px-1.5 py-1 rounded text-[11px] hover:bg-[var(--bg-hover)] transition-colors ${isDraggable ? 'cursor-grab active:cursor-grabbing' : ''}`}
                                         >
-                                          {item.entryKind === 'fx' || item.entryKind === 'external' ? (
-                                            <Sliders size={11} style={{ color: item.color }} className="shrink-0" />
-                                          ) : item.entryKind === 'drum' ? (
-                                            <Drum size={11} style={{ color: item.color }} className="shrink-0" />
-                                          ) : (
-                                            <Music size={11} style={{ color: item.color }} className="shrink-0" />
-                                          )}
-                                          <span className="flex flex-col min-w-0">
-                                            <span
-                                              className="truncate leading-tight"
-                                              style={{ color: 'var(--text-primary)' }}
-                                            >
-                                              {item.label}
+                                          <button
+                                            onClick={() => handleActivateEntry(item)}
+                                            className="flex items-center gap-1.5 text-left min-w-0 flex-1 cursor-pointer"
+                                            title={
+                                              item.entryKind === 'external'
+                                                ? isExtInst
+                                                  ? `Instrument VST (${item.externalPlugin?.format}) — drag onto a MIDI track or Studio Dock`
+                                                  : `FX VST (${item.externalPlugin?.format}) — drag onto any track or Studio Dock`
+                                                : item.entryKind === 'fx'
+                                                ? `Drag into Studio Dock or click to insert ${item.label}`
+                                                : selectedTrackType === (item.entryKind === 'drum' ? 'drum' : 'midi')
+                                                ? `Load ${item.label} on selected track`
+                                                : `Add ${item.label} track`
+                                            }
+                                          >
+                                            {item.entryKind === 'fx' || (item.entryKind === 'external' && !isExtInst) ? (
+                                              <Sliders size={11} style={{ color: item.color }} className="shrink-0" />
+                                            ) : item.entryKind === 'drum' ? (
+                                              <Drum size={11} style={{ color: item.color }} className="shrink-0" />
+                                            ) : (
+                                              <Music size={11} style={{ color: item.color }} className="shrink-0" />
+                                            )}
+                                            <span className="flex flex-col min-w-0 flex-1">
+                                              <span
+                                                className="truncate leading-tight"
+                                                style={{ color: 'var(--text-primary)' }}
+                                              >
+                                                {item.label}
+                                              </span>
+                                              <span
+                                                className="text-[9.5px] truncate leading-tight"
+                                                style={{ color: 'var(--text-muted)' }}
+                                              >
+                                                {item.sublabel}
+                                              </span>
                                             </span>
+                                          </button>
+                                          {item.entryKind === 'external' && (
                                             <span
-                                              className="text-[9.5px] truncate leading-tight"
+                                              className="px-1 py-0.5 rounded-[3px] font-mono text-[8.5px] font-bold uppercase tracking-wider shrink-0 border"
+                                              style={{
+                                                backgroundColor: isExtInst
+                                                  ? 'var(--accent-soft)'
+                                                  : 'rgba(50,168,194,0.14)',
+                                                borderColor: isExtInst
+                                                  ? 'color-mix(in srgb, var(--accent) 45%, transparent)'
+                                                  : 'rgba(50,168,194,0.38)',
+                                                color: isExtInst ? 'var(--accent)' : '#32a8c2',
+                                              }}
+                                            >
+                                              {isExtInst ? 'INST' : 'FX'}
+                                            </span>
+                                          )}
+                                          {item.entryKind !== 'fx' && item.entryKind !== 'external' && item.instrumentKind && typeof item.presetIndex === 'number' && (
+                                            <button
+                                              onClick={() =>
+                                                onAddTrackWithPreset(
+                                                  item.entryKind === 'drum' ? 'drum' : 'midi',
+                                                  item.instrumentKind!,
+                                                  item.presetIndex!
+                                                )
+                                              }
+                                              className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[var(--bg-sunken)] cursor-pointer shrink-0"
+                                              title="Add as new track"
                                               style={{ color: 'var(--text-muted)' }}
                                             >
-                                              {item.sublabel}
-                                            </span>
-                                          </span>
-                                        </button>
-                                        {item.entryKind !== 'fx' && item.entryKind !== 'external' && item.instrumentKind && typeof item.presetIndex === 'number' && (
-                                          <button
-                                            onClick={() =>
-                                              onAddTrackWithPreset(
-                                                item.entryKind === 'drum' ? 'drum' : 'midi',
-                                                item.instrumentKind!,
-                                                item.presetIndex!
-                                              )
-                                            }
-                                            className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[var(--bg-sunken)] cursor-pointer shrink-0"
-                                            title="Add as new track"
-                                            style={{ color: 'var(--text-muted)' }}
-                                          >
-                                            <Plus size={11} />
-                                          </button>
-                                        )}
-                                      </div>
-                                    ))}
+                                              <Plus size={11} />
+                                            </button>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
                                   </div>
                                 )}
                               </div>

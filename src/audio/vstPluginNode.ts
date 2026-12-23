@@ -178,6 +178,10 @@ registerProcessor('${VST_WORKLET_PROCESSOR_NAME}', HexaVstBridgeProcessor);
 const readyContexts = new WeakSet<BaseAudioContext>();
 const pendingContexts = new WeakMap<BaseAudioContext, Promise<boolean>>();
 
+export function isVstBridgeWorkletReady(ctx: BaseAudioContext | null | undefined): boolean {
+  return Boolean(ctx && readyContexts.has(ctx));
+}
+
 export async function ensureVstBridgeWorklet(ctx: BaseAudioContext): Promise<boolean> {
   if (readyContexts.has(ctx)) return true;
   const inflight = pendingContexts.get(ctx);
@@ -254,6 +258,8 @@ export async function queryVstBridgeStatus(): Promise<VstBridgeStatusSnapshot> {
 export interface VstPluginNodeHandle {
   input: GainNode;
   output: GainNode;
+  hasWorklet: () => boolean;
+  isActive: () => boolean;
   setActive: (active: boolean, isInstrument: boolean, instanceId: number | null) => void;
   setTransportContext: (samplePos: number, bpm: number, isPlaying: boolean) => void;
   setStreamingProfile: (bufferSize: number, safeMode: boolean) => void;
@@ -348,6 +354,12 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
   return {
     input,
     output,
+    hasWorklet() {
+      return workletNode !== null;
+    },
+    isActive() {
+      return active;
+    },
     setActive(nextActive, nextIsInstrument, instanceId) {
       const resolvedActive = Boolean(nextActive && instanceId && workletNode && window.hexaVst);
       if (

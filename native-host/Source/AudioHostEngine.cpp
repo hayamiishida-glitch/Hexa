@@ -55,24 +55,15 @@ AudioHostEngine::~AudioHostEngine() {
 }
 
 bool AudioHostEngine::initializeAudio(std::string& errorOut) {
+    (void)errorOut;
     std::lock_guard<std::mutex> lock(engineMutex_);
     if (audioInitialized_) return true;
 
-    // Initialize AudioDeviceManager solely for audio device discovery/preferences.
     // Plugin DSP runs synchronously on the host IPC path synced to Hexa's Web Audio clock,
-    // never concurrently on a hardware audio thread.
-    const juce::String err = deviceManager_.initialiseWithDefaultDevices(2, 2);
-    if (err.isNotEmpty()) {
-        errorOut = err.toStdString();
-        return false;
-    }
-
-    if (auto* device = deviceManager_.getCurrentAudioDevice()) {
-        sampleRate_ = device->getCurrentSampleRate() > 1000.0 ? device->getCurrentSampleRate() : 48000.0;
-        blockSize_ = device->getCurrentBufferSizeSamples() > 0 ? device->getCurrentBufferSizeSamples() : 512;
-    }
-
-    deviceManager_.closeAudioDevice();
+    // never concurrently on a hardware audio thread. Avoid probing/closing WASAPI at startup so
+    // it never collides with Web Audio's output stream; device enumeration runs on demand.
+    sampleRate_ = 48000.0;
+    blockSize_ = 1024;
     audioInitialized_ = true;
     return true;
 }
@@ -261,7 +252,7 @@ nlohmann::json AudioHostEngine::loadPlugin(const std::string& filePath,
     }
 
     const double sr = sampleRate > 1000.0 ? sampleRate : sampleRate_;
-    const int bs = blockSize > 0 ? std::clamp(blockSize, 64, 4096) : blockSize_;
+    const int bs = std::max(1024, blockSize > 0 ? std::clamp(blockSize, 64, 4096) : blockSize_);
     const juce::String pathJuce = juce::String::fromUTF8(filePath.c_str());
     const juce::String hintLower = juce::String::fromUTF8(formatHint.c_str()).toLowerCase();
 
@@ -301,6 +292,27 @@ nlohmann::json AudioHostEngine::loadPlugin(const std::string& filePath,
         };
     }
 
+    if (plugin->getTotalNumOutputChannels() == 0) {
+        plugin->enableAllBuses();
+    }
+
+    auto entry = std::make_shared<HostedPluginEntry>();
+    entry->playHead.update(0.0, sr, 120.0, false);
+    plugin->setPlayHead(&entry->playHead);
+    plugin->setNonRealtime(false);
+    plugin->suspendProcessing(false);
+    plugin->setRateAndBufferSizeDetails(sr, bs);
+    plugin->prepareToPlay(sr, bs);
+
+    // Pump one silent warmup block on load so plugins that monitor host processBlock activity wake cleanly
+    {
+        const int warmCh = std::max(2, std::max(plugin->getTotalNumInputChannels(), plugin->getTotalNumOutputChannels()));
+        juce::AudioBuffer<float> warmBuf(warmCh, bs);
+        warmBuf.clear();
+        juce::MidiBuffer emptyMidi;
+        plugin->processBlock(warmBuf, emptyMidi);
+    }
+
     const bool isInstrument = desc->isInstrument || plugin->acceptsMidi();
     const bool hasEditor = plugin->hasEditor();
     const int numInputs = plugin->getTotalNumInputChannels();
@@ -309,13 +321,8 @@ nlohmann::json AudioHostEngine::loadPlugin(const std::string& filePath,
     const std::string vendor = desc->manufacturerName.toStdString();
     const std::string fmtName = desc->pluginFormatName.toStdString();
 
-    plugin->setNonRealtime(false);
-    plugin->setRateAndBufferSizeDetails(sr, bs);
-    plugin->prepareToPlay(sr, bs);
-
     const auto paramsJson = serializePluginParams(plugin.get());
 
-    auto entry = std::make_shared<HostedPluginEntry>();
     entry->filePath = filePath;
     entry->format = fmtName;
     entry->name = name;
@@ -428,9 +435,9 @@ nlohmann::json AudioHostEngine::processBlock(int instanceId,
                                              const std::vector<float>& inL,
                                              const std::vector<float>& inR,
                                              const nlohmann::json& midiJson,
-                                             double,
-                                             double,
-                                             bool,
+                                             double samplePos,
+                                             double bpm,
+                                             bool isPlaying,
                                              bool binaryAudio) {
     auto entry = findEntry(instanceId);
     if (!entry) {
@@ -448,6 +455,8 @@ nlohmann::json AudioHostEngine::processBlock(int instanceId,
         proc->prepareToPlay(entry->preparedSampleRate, n);
         entry->preparedBlockSize = n;
     }
+
+    entry->playHead.update(samplePos, entry->preparedSampleRate, bpm, isPlaying);
 
     const int numCh = std::max(2, std::max(proc->getTotalNumInputChannels(), proc->getTotalNumOutputChannels()));
     juce::AudioBuffer<float> buf(numCh, n);
@@ -537,12 +546,15 @@ nlohmann::json AudioHostEngine::openEditor(int instanceId) {
         };
     }
 
-    auto* proc = entry->processor.get();
-    if (!proc || !proc->hasEditor()) {
-        return { { "ok", false }, { "error", "This plugin does not expose a native editor GUI." } };
+    juce::AudioProcessorEditor* editor = nullptr;
+    {
+        std::lock_guard<std::mutex> procLock(entry->processMutex);
+        auto* proc = entry->processor.get();
+        if (!proc || !proc->hasEditor()) {
+            return { { "ok", false }, { "error", "This plugin does not expose a native editor GUI." } };
+        }
+        editor = proc->createEditorIfNeeded();
     }
-
-    auto* editor = proc->createEditorIfNeeded();
     if (!editor) {
         return { { "ok", false }, { "error", "Plugin failed to create its editor window." } };
     }

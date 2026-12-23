@@ -22,6 +22,7 @@ import { ensureReverseWorklet, resolveReverseWindowMs } from './reverseProcessor
 import {
   buildVstConfigKey,
   ensureVstBridgeWorklet,
+  isVstBridgeWorkletReady,
   LoadedNativeVstSession,
   queryVstBridgeStatus,
   renderExternalVstOfflineBuffer,
@@ -191,7 +192,8 @@ class DawAudioEngine {
   private liveVoices = new Map<string, LiveVoice>();
   private activeAudioSources: AudioBufferSourceNode[] = [];
   private vstSessions = new Map<string, LoadedNativeVstSession>();
-  private vstLoadingPromises = new Map<string, Promise<void>>();
+  private vstLoadingPromises = new Map<string, Promise<unknown>>();
+  private vstOpVersions = new Map<string, number>();
   private scheduledVstMidiTimers: number[] = [];
   private onVstSessionUpdated: ((trackId: string, patch: Partial<TrackExternalVstConfig>) => void) | null = null;
 
@@ -603,6 +605,11 @@ class DawAudioEngine {
       return;
     }
 
+    // If a manual load/unload is currently in-flight for this track, let that task finish cleanly
+    if (this.vstLoadingPromises.has(track.id)) {
+      return;
+    }
+
     const desiredKey = buildVstConfigKey(vst);
     if (existing && existing.configKey !== desiredKey) {
       if (window.hexaVst && existing.instanceId) {
@@ -613,6 +620,14 @@ class DawAudioEngine {
 
     const activeSession = this.vstSessions.get(track.id);
     if (activeSession) {
+      // Ensure channel actually has its AudioWorkletNode attached; if channel was created before addModule resolved, rebuild cleanly
+      if (!ch.vstInsert.hasWorklet() && this.ctx && isVstBridgeWorkletReady(this.ctx)) {
+        queueMicrotask(() => this.rebuildAllTrackChannels());
+        return;
+      }
+      if (vst.enabled && activeSession.instanceId && this.ctx?.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
       const sr = this.ctx?.sampleRate ?? 48000;
       const playSample = this.isPlaying
         ? Math.floor(Math.max(0, this.playheadBeat) * (60 / Math.max(20, bpm)) * sr)
@@ -639,18 +654,51 @@ class DawAudioEngine {
       return;
     }
 
-    if (!this.vstLoadingPromises.has(track.id)) {
-      const loader = this.loadNativeVstForTrack(track.id, vst).finally(() => {
+    const loader = this.loadNativeVstForTrack(track.id, vst).finally(() => {
+      if (this.vstLoadingPromises.get(track.id) === loader) {
         this.vstLoadingPromises.delete(track.id);
-      });
-      this.vstLoadingPromises.set(track.id, loader);
+      }
+    });
+    this.vstLoadingPromises.set(track.id, loader);
+  }
+
+  private async ensureVstAudioPipelineReady(trackId: string): Promise<AudioContext> {
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
     }
+    const workletOk = await ensureVstBridgeWorklet(ctx);
+    const ch = this.channels.get(trackId);
+    if (workletOk && ch && !ch.vstInsert.hasWorklet()) {
+      this.rebuildAllTrackChannels();
+    }
+    return ctx;
+  }
+
+  private async warmupVstInstance(instanceId: number, bpm = 120): Promise<void> {
+    if (!window.hexaVst || !instanceId) return;
+    const silent = new Float32Array(VST_BRIDGE_BLOCK_FRAMES);
+    await window.hexaVst
+      .processBlock({
+        instanceId,
+        numFrames: VST_BRIDGE_BLOCK_FRAMES,
+        midi: [],
+        samplePos: 0,
+        bpm,
+        isPlaying: false,
+        left: silent,
+        right: silent,
+      })
+      .catch(() => {});
   }
 
   private async loadNativeVstForTrack(trackId: string, vst: TrackExternalVstConfig): Promise<void> {
     if (!window.hexaVst) return;
-    const ctx = this.ensureContext();
-    await ensureVstBridgeWorklet(ctx);
+    const opVer = (this.vstOpVersions.get(trackId) ?? 0) + 1;
+    this.vstOpVersions.set(trackId, opVer);
+    const ctx = await this.ensureVstAudioPipelineReady(trackId);
+    if (this.vstOpVersions.get(trackId) !== opVer) return;
+
     const sr = ctx.sampleRate || 48000;
     const key = buildVstConfigKey(vst);
 
@@ -661,6 +709,13 @@ class DawAudioEngine {
         sampleRate: sr,
         blockSize: VST_BRIDGE_BLOCK_FRAMES,
       });
+
+      if (this.vstOpVersions.get(trackId) !== opVer) {
+        if (res?.ok && res.instanceId) {
+          await window.hexaVst.unloadPlugin(res.instanceId).catch(() => {});
+        }
+        return;
+      }
 
       if (!res?.ok || !res.instanceId) {
         this.onVstSessionUpdated?.(trackId, {
@@ -680,6 +735,10 @@ class DawAudioEngine {
       }
 
       const freshParams = await window.hexaVst.getParams(res.instanceId).catch(() => null);
+      if (this.vstOpVersions.get(trackId) !== opVer) {
+        await window.hexaVst.unloadPlugin(res.instanceId).catch(() => {});
+        return;
+      }
       const params = Array.isArray(freshParams?.params) && freshParams.params.length > 0
         ? freshParams.params
         : res.params || [];
@@ -694,8 +753,12 @@ class DawAudioEngine {
       };
       this.vstSessions.set(trackId, session);
 
+      await this.warmupVstInstance(session.instanceId, this.project?.bpm || 120);
+      if (this.vstOpVersions.get(trackId) !== opVer) return;
+
       const ch = this.channels.get(trackId);
       if (ch) {
+        ch.vstInsert.setStreamingProfile(this.preferredBufferSize, this.safeMode);
         ch.vstInsert.setActive(Boolean(vst.enabled), session.isInstrument, session.instanceId);
       }
 
@@ -710,6 +773,7 @@ class DawAudioEngine {
         bridgeError: undefined,
       });
     } catch (err) {
+      if (this.vstOpVersions.get(trackId) !== opVer) return;
       this.onVstSessionUpdated?.(trackId, {
         bridgeStatus: 'error',
         bridgeError: err instanceof Error ? err.message : 'Unable to initialize plugin.',
@@ -722,72 +786,118 @@ class DawAudioEngine {
     trackId: string,
     config: TrackExternalVstConfig
   ): Promise<TrackExternalVstConfig> {
-    const ctx = this.ensureContext();
-    await ensureVstBridgeWorklet(ctx);
-    const existing = this.vstSessions.get(trackId);
-    if (existing && window.hexaVst && existing.instanceId) {
-      await window.hexaVst.unloadPlugin(existing.instanceId).catch(() => {});
-      this.vstSessions.delete(trackId);
-    }
+    const opVer = (this.vstOpVersions.get(trackId) ?? 0) + 1;
+    this.vstOpVersions.set(trackId, opVer);
+    const prior = this.vstLoadingPromises.get(trackId);
 
-    if (!window.hexaVst) {
+    const task = (async (): Promise<TrackExternalVstConfig> => {
+      if (prior) {
+        await prior.catch(() => {});
+      }
+      if (this.vstOpVersions.get(trackId) !== opVer) {
+        return {
+          ...config,
+          enabled: false,
+          instanceId: null,
+          bridgeStatus: 'error',
+          bridgeError: 'Plugin load was cancelled by a newer change.',
+        };
+      }
+
+      const ctx = await this.ensureVstAudioPipelineReady(trackId);
+      const existing = this.vstSessions.get(trackId);
+      if (existing && window.hexaVst && existing.instanceId) {
+        await window.hexaVst.unloadPlugin(existing.instanceId).catch(() => {});
+        this.vstSessions.delete(trackId);
+      }
+
+      if (!window.hexaVst) {
+        return {
+          ...config,
+          enabled: true,
+          instanceId: null,
+          bridgeStatus: 'unavailable',
+          bridgeError: 'External plugins run inside the Hexa desktop app.',
+        };
+      }
+
+      const res = await window.hexaVst.loadPlugin({
+        path: config.filePath,
+        format: config.format,
+        sampleRate: ctx.sampleRate || 48000,
+        blockSize: VST_BRIDGE_BLOCK_FRAMES,
+      });
+
+      if (this.vstOpVersions.get(trackId) !== opVer) {
+        if (res?.ok && res.instanceId) {
+          await window.hexaVst.unloadPlugin(res.instanceId).catch(() => {});
+        }
+        return {
+          ...config,
+          enabled: false,
+          instanceId: null,
+          bridgeStatus: 'error',
+          bridgeError: 'Plugin load was cancelled by a newer change.',
+        };
+      }
+
+      if (!res?.ok || !res.instanceId) {
+        return {
+          ...config,
+          enabled: false,
+          instanceId: null,
+          bridgeStatus: 'error',
+          bridgeError: res?.error || 'Could not load plugin.',
+        };
+      }
+
+      const params = Array.isArray(res.params) ? res.params : [];
+      const session: LoadedNativeVstSession = {
+        trackId,
+        configKey: buildVstConfigKey(config),
+        instanceId: res.instanceId,
+        isInstrument: Boolean(res.isInstrument ?? config.isInstrument),
+        hasEditor: Boolean(res.hasEditor),
+        params,
+      };
+      this.vstSessions.set(trackId, session);
+
+      await this.warmupVstInstance(session.instanceId, this.project?.bpm || 120);
+
+      const ch = this.channels.get(trackId);
+      if (ch) {
+        ch.vstInsert.setStreamingProfile(this.preferredBufferSize, this.safeMode);
+        ch.vstInsert.setActive(true, session.isInstrument, session.instanceId);
+      }
+
       return {
         ...config,
+        name: res.name || config.name,
+        vendor: res.vendor || config.vendor,
         enabled: true,
-        instanceId: null,
-        bridgeStatus: 'unavailable',
-        bridgeError: 'External plugins run inside the Hexa desktop app.',
+        isInstrument: session.isInstrument,
+        hasEditor: session.hasEditor,
+        params,
+        instanceId: session.instanceId,
+        bridgeStatus: 'active',
+        bridgeError: undefined,
       };
-    }
-
-    const res = await window.hexaVst.loadPlugin({
-      path: config.filePath,
-      format: config.format,
-      sampleRate: ctx.sampleRate || 48000,
-      blockSize: VST_BRIDGE_BLOCK_FRAMES,
+    })().finally(() => {
+      if (this.vstLoadingPromises.get(trackId) === task) {
+        this.vstLoadingPromises.delete(trackId);
+      }
     });
 
-    if (!res?.ok || !res.instanceId) {
-      return {
-        ...config,
-        enabled: false,
-        instanceId: null,
-        bridgeStatus: 'error',
-        bridgeError: res?.error || 'Could not load plugin.',
-      };
-    }
-
-    const params = Array.isArray(res.params) ? res.params : [];
-    const session: LoadedNativeVstSession = {
-      trackId,
-      configKey: buildVstConfigKey(config),
-      instanceId: res.instanceId,
-      isInstrument: Boolean(res.isInstrument ?? config.isInstrument),
-      hasEditor: Boolean(res.hasEditor),
-      params,
-    };
-    this.vstSessions.set(trackId, session);
-
-    const ch = this.channels.get(trackId);
-    if (ch) {
-      ch.vstInsert.setActive(true, session.isInstrument, session.instanceId);
-    }
-
-    return {
-      ...config,
-      name: res.name || config.name,
-      vendor: res.vendor || config.vendor,
-      enabled: true,
-      isInstrument: session.isInstrument,
-      hasEditor: session.hasEditor,
-      params,
-      instanceId: session.instanceId,
-      bridgeStatus: 'active',
-      bridgeError: undefined,
-    };
+    this.vstLoadingPromises.set(trackId, task);
+    return task;
   }
 
   public async unloadTrackExternalPlugin(trackId: string): Promise<void> {
+    this.vstOpVersions.set(trackId, (this.vstOpVersions.get(trackId) ?? 0) + 1);
+    const pending = this.vstLoadingPromises.get(trackId);
+    if (pending) {
+      await pending.catch(() => {});
+    }
     const ch = this.channels.get(trackId);
     if (ch) {
       ch.vstInsert.setActive(false, false, null);
@@ -810,10 +920,22 @@ class DawAudioEngine {
   }
 
   public async openTrackVstEditor(trackId: string): Promise<{ ok: boolean; error?: string }> {
+    const pending = this.vstLoadingPromises.get(trackId);
+    if (pending) {
+      await pending.catch(() => {});
+    }
     const session = this.vstSessions.get(trackId);
     if (!session || !window.hexaVst || !session.instanceId) {
       return { ok: false, error: 'Plugin instance is not active on this track.' };
     }
+    await this.ensureVstAudioPipelineReady(trackId);
+    const ch = this.channels.get(trackId);
+    const track = this.project?.tracks.find((t) => t.id === trackId);
+    if (ch && (!track?.vstPlugin || track.vstPlugin.enabled)) {
+      ch.vstInsert.setStreamingProfile(this.preferredBufferSize, this.safeMode);
+      ch.vstInsert.setActive(true, session.isInstrument, session.instanceId);
+    }
+    await this.warmupVstInstance(session.instanceId, this.project?.bpm || 120);
     return window.hexaVst.openEditor(session.instanceId);
   }
 
@@ -2109,7 +2231,11 @@ class DawAudioEngine {
     this.sendDelayReturn = null;
     this.sendDelayAnalyser = null;
 
-    this.ensureContext();
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+    await Promise.all([ensureReverseWorklet(ctx), ensureVstBridgeWorklet(ctx)]);
     if (this.selectedOutputDeviceId && this.selectedOutputDeviceId !== 'default') {
       await this.applyOutputDevice(this.selectedOutputDeviceId);
     }
