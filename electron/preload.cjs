@@ -53,6 +53,20 @@ contextBridge.exposeInMainWorld('hexaSystem', {
   getStats: () => ipcRenderer.invoke('hexa-system:get-stats'),
 });
 
+contextBridge.exposeInMainWorld('hexaVst', {
+  getStatus: () => ipcRenderer.invoke('hexa-vst:status'),
+  load: (opts) => ipcRenderer.invoke('hexa-vst:load', opts),
+  unload: (opts) => ipcRenderer.invoke('hexa-vst:unload', opts),
+  processBlock: (opts) => ipcRenderer.invoke('hexa-vst:process-block', opts),
+  sendMidi: (opts) => ipcRenderer.invoke('hexa-vst:send-midi', opts),
+  setParam: (opts) => ipcRenderer.invoke('hexa-vst:set-param', opts),
+  getParams: (opts) => ipcRenderer.invoke('hexa-vst:get-params', opts),
+  openEditor: (opts) => ipcRenderer.invoke('hexa-vst:open-editor', opts),
+  closeEditor: (opts) => ipcRenderer.invoke('hexa-vst:close-editor', opts),
+  getState: (opts) => ipcRenderer.invoke('hexa-vst:get-state', opts),
+  setState: (opts) => ipcRenderer.invoke('hexa-vst:set-state', opts),
+});
+
 contextBridge.exposeInMainWorld('hexaUpdater', {
   getState: () => ipcRenderer.invoke('hexa-updater:get-state'),
   checkForUpdates: () => ipcRenderer.invoke('hexa-updater:check'),
@@ -71,3 +85,4 @@ contextBridge.exposeInMainWorld('hexaUpdater', {
     return () => ipcRenderer.removeListener('hexa-updater:open-updates', listener);
   },
 });
+

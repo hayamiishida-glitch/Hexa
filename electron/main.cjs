@@ -5,6 +5,7 @@ const path = require('path');
 const { createUpdater } = require('./updater.cjs');
 const { createStorageManager } = require('./storage.cjs');
 const { createPluginManager } = require('./plugins.cjs');
+const { createVstBridgeManager } = require('./vstBridge.cjs');
 
 app.setName('Hexa');
 // Allow Web Audio playback and previews without gesture blocks in the desktop app.
@@ -329,6 +330,19 @@ if (hasSingleInstanceLock) {
     ipcMain.handle('hexa-plugins:toggle-plugin', (_event, id, enabled) => pluginManager.togglePluginEnabled(id, enabled));
 
     ipcMain.handle('hexa-system:get-stats', () => getSystemStats());
+
+    const vstBridgeManager = createVstBridgeManager();
+    ipcMain.handle('hexa-vst:status', (e, opts) => vstBridgeManager.getStatus(e, opts));
+    ipcMain.handle('hexa-vst:load', (e, opts) => vstBridgeManager.loadPlugin(e, opts));
+    ipcMain.handle('hexa-vst:unload', (e, opts) => vstBridgeManager.unloadPlugin(e, opts));
+    ipcMain.handle('hexa-vst:process-block', (e, opts) => vstBridgeManager.processBlock(e, opts));
+    ipcMain.handle('hexa-vst:send-midi', (e, opts) => vstBridgeManager.sendMidi(e, opts));
+    ipcMain.handle('hexa-vst:set-param', (e, opts) => vstBridgeManager.setParam(e, opts));
+    ipcMain.handle('hexa-vst:get-params', (e, opts) => vstBridgeManager.getParams(e, opts));
+    ipcMain.handle('hexa-vst:open-editor', (e, opts) => vstBridgeManager.openEditor(e, opts));
+    ipcMain.handle('hexa-vst:close-editor', (e, opts) => vstBridgeManager.closeEditor(e, opts));
+    ipcMain.handle('hexa-vst:get-state', (e, opts) => vstBridgeManager.getState(e, opts));
+    ipcMain.handle('hexa-vst:set-state', (e, opts) => vstBridgeManager.setState(e, opts));
 
     updater = createUpdater({ getMainWindow: () => mainWindow });
 
