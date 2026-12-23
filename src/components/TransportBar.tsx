@@ -278,7 +278,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           >
             {/* Hexa Logo Mark */}
             <img
-              src="./assets/aistudio/centered_logo_icon_482c1a72.png"
+              src="./logo.png"
               alt=""
               aria-hidden="true"
               width={20}

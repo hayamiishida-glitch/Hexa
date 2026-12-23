@@ -3701,7 +3701,7 @@ export default function App() {
             <span className="h-4 w-px" style={{ backgroundColor: 'var(--border-strong)' }} />
             <div className="flex items-center gap-2">
               <img
-                src="./assets/aistudio/centered_logo_icon_482c1a72.png"
+                src="./logo.png"
                 alt=""
                 aria-hidden="true"
                 width={16}

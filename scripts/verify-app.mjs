@@ -59,6 +59,8 @@ const requiredFiles = [
   'electron/updater.cjs',
   'electron/icons/icon.ico',
   'electron/icons/icon.png',
+  'public/logo.png',
+  'public/favicon.ico',
   'electron-builder.yml',
   'LICENSE',
   'dist/index.html',
@@ -344,6 +346,20 @@ for (const fileAbs of srcFiles) {
 }
 if (dialogsClean) {
   pass(`Zero window.alert/confirm/open calls across ${srcFiles.length} source files`);
+}
+
+// Check renderer/index.html for gitignored temporary asset references
+const assetRefTargets = [path.join(rootDir, 'index.html'), ...srcFiles];
+let assetRefsClean = true;
+for (const fileAbs of assetRefTargets) {
+  const content = fs.readFileSync(fileAbs, 'utf8');
+  if (/assets\/aistudio\//i.test(content)) {
+    fail(`Gitignored assets/aistudio/ reference found in ${path.relative(rootDir, fileAbs)}`);
+    assetRefsClean = false;
+  }
+}
+if (assetRefsClean) {
+  pass('Zero references to gitignored assets/aistudio/ in app source');
 }
 
 console.log(`\nSummary: ${checksPassed} passed, ${warnings.length} warning(s), ${errors.length} failure(s).`);

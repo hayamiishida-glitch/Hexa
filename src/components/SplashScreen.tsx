@@ -187,7 +187,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ appVersion, onComple
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3.5">
             <img
-              src="./assets/aistudio/centered_logo_icon_482c1a72.png"
+              src="./logo.png"
               alt="Hexa"
               width={44}
               height={44}

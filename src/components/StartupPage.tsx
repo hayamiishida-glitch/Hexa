@@ -112,7 +112,7 @@ export const StartupPage: React.FC<StartupPageProps> = ({
       >
         <div className="flex items-center gap-3">
           <img
-            src="./assets/aistudio/centered_logo_icon_482c1a72.png"
+            src="./logo.png"
             alt="Hexa Studio"
             width={28}
             height={28}

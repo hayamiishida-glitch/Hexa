@@ -48,6 +48,8 @@ jobs:
           node --check electron/main.cjs
           node --check electron/preload.cjs
           node --check electron/updater.cjs
+          node --check electron/storage.cjs
+          node --check electron/plugins.cjs
           npm run verify
 
       - name: Embed release update source
