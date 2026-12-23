@@ -322,6 +322,42 @@ function createPluginManager() {
     return scanPlugins();
   }
 
+  async function addPluginFile(getMainWindow) {
+    const win = getMainWindow();
+    const res = await dialog.showOpenDialog(win || undefined, {
+      title: 'Select VST / VST3 / AU Plugin File',
+      properties: ['openFile'],
+      filters: [
+        { name: 'VST Plugins', extensions: ['vst3', 'vst', 'dll', 'component', 'so', 'aaxplugin'] },
+        { name: 'All Files', extensions: ['*'] }
+      ]
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return { ok: false, canceled: true };
+    }
+    const chosen = path.resolve(res.filePaths[0]);
+    const cfg = readPluginConfig();
+    const entryName = path.basename(chosen);
+    const norm = chosen.toLowerCase();
+    const id = `ext_${Buffer.from(norm).toString('base64').replace(/[^a-z0-9]/gi, '').slice(0, 20)}`;
+    const format = entryName.toLowerCase().endsWith('.vst3') ? 'VST3' : entryName.toLowerCase().endsWith('.component') ? 'AU' : entryName.toLowerCase().endsWith('.aaxplugin') ? 'AAX' : 'VST2';
+    
+    if (!cfg.plugins.some(p => p.filePath.toLowerCase() === norm)) {
+      cfg.plugins.push({
+        id,
+        name: cleanPluginName(entryName),
+        format,
+        vendor: 'Custom VST',
+        filePath: chosen,
+        source: 'custom',
+        enabled: true,
+        sizeBytes: getBundleSize(chosen),
+      });
+      writePluginConfig(cfg);
+    }
+    return { ok: true, state: getState() };
+  }
+
   function removeCustomFolder(folderPath) {
     const cfg = readPluginConfig();
     const target = path.resolve(String(folderPath || '')).toLowerCase();
@@ -348,6 +384,7 @@ function createPluginManager() {
     scanPlugins,
     setFormats,
     addCustomFolder,
+    addPluginFile,
     removeCustomFolder,
     togglePluginEnabled,
   };

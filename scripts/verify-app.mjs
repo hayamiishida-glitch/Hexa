@@ -58,11 +58,16 @@ const requiredFiles = [
   'electron/preload.cjs',
   'electron/updater.cjs',
   'electron/vstBridge.cjs',
+  'electron/release-source.json',
   'electron/icons/icon.ico',
   'electron/icons/icon.png',
   'native/hexa-vst-bridge/CMakeLists.txt',
   'native/hexa-vst-bridge/vst_abi.hpp',
   'native/hexa-vst-bridge/hexa_vst_bridge.cpp',
+  'native-host/CMakeLists.txt',
+  'native-host/Source/Main.cpp',
+  'native-host/Source/AudioHostEngine.h',
+  'native-host/Source/AudioHostEngine.cpp',
   'public/logo.png',
   'public/favicon.ico',
   'electron-builder.yml',
@@ -264,10 +269,19 @@ if (exists('electron/preload.cjs')) {
   } else {
     fail('electron/preload.cjs missing window.hexaUpdater bridge');
   }
-  if (preloadCjs.includes('hexaVst') && preloadCjs.includes('hexa-vst:process-block')) {
-    pass('Preload script exposes window.hexaVst C++ bridge');
+  if (preloadCjs.includes('hexaVst') && preloadCjs.includes('loadPlugin') && preloadCjs.includes('unloadPlugin') && preloadCjs.includes('hexa-vst:process-block')) {
+    pass('Preload script exposes window.hexaVst C++ bridge with matching method names');
   } else {
-    fail('electron/preload.cjs missing window.hexaVst C++ bridge');
+    fail('electron/preload.cjs missing window.hexaVst loadPlugin/unloadPlugin/processBlock methods');
+  }
+}
+
+if (exists('electron/vstBridge.cjs')) {
+  const vstBridgeCjs = readText('electron/vstBridge.cjs');
+  if (vstBridgeCjs.includes('0x41584548') && vstBridgeCjs.includes('hexa-vst-bridge.exe') && vstBridgeCjs.includes('Hexa Native Host.exe')) {
+    pass('electron/vstBridge.cjs implements real dual-backend IPC (JUCE JSON + HEXA binary protocol)');
+  } else {
+    fail('electron/vstBridge.cjs missing real JUCE or HEXA binary IPC client implementation');
   }
 }
 

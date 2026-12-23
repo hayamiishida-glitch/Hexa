@@ -32,6 +32,7 @@ import {
   TRACK_COLORS,
   Track,
   TrackEffects,
+  TrackExternalVstConfig,
   TrackType,
   WorkspacePreferences,
 } from './types/daw';
@@ -341,9 +342,20 @@ export default function App() {
       setShowCustomize(true);
     });
     window.hexaPlugins?.getState().then((st) => setPluginsState(st)).catch(() => {});
+    audioEngine.setVstSessionListener((trackId, patch) => {
+      setProject((p) => ({
+        ...p,
+        tracks: p.tracks.map((tr) =>
+          tr.id === trackId && tr.vstPlugin
+            ? { ...tr, vstPlugin: { ...tr.vstPlugin, ...patch } }
+            : tr
+        ),
+      }));
+    });
     return () => {
       offState?.();
       offOpen?.();
+      audioEngine.setVstSessionListener(null);
     };
   }, []);
 
@@ -2570,6 +2582,116 @@ export default function App() {
     [mutateProject]
   );
 
+  const handleLoadExternalPlugin = useCallback(
+    async (plugin: HexaExternalPlugin) => {
+      const targetTrack =
+        project.tracks.find((t) => t.id === selectedTrackId) || project.tracks[0];
+      if (!targetTrack) {
+        showToast('Create or select a track before loading a VST plugin.');
+        return;
+      }
+
+      const initialConfig: TrackExternalVstConfig = {
+        pluginId: plugin.id,
+        name: plugin.name,
+        format: plugin.format,
+        vendor: plugin.vendor,
+        filePath: plugin.filePath,
+        enabled: true,
+        isInstrument: targetTrack.type === 'midi' || targetTrack.type === 'drum',
+        bridgeStatus: 'loading',
+      };
+
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) => (tr.id === targetTrack.id ? { ...tr, vstPlugin: initialConfig } : tr)),
+        }),
+        false
+      );
+      setFxTarget('track');
+      setDockTab('effects');
+      setPrefs((p) => ({ ...p, showBottomDock: true }));
+      showToast(`Loading ${plugin.name} (${plugin.format})…`);
+
+      const loaded = await audioEngine.loadTrackExternalPlugin(targetTrack.id, initialConfig);
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) => (tr.id === targetTrack.id ? { ...tr, vstPlugin: loaded } : tr)),
+        }),
+        false
+      );
+
+      if (loaded.bridgeStatus === 'active') {
+        showToast(`Loaded ${loaded.name} (${loaded.format}) on ${targetTrack.name}`);
+      } else {
+        showToast(loaded.bridgeError || `Could not load ${plugin.name}`);
+      }
+    },
+    [mutateProject, project.tracks, selectedTrackId, showToast]
+  );
+
+  const handleToggleExternalVst = useCallback(
+    (trackId: string, enabled: boolean) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) =>
+            tr.id === trackId && tr.vstPlugin ? { ...tr, vstPlugin: { ...tr.vstPlugin, enabled } } : tr
+          ),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleRemoveExternalVst = useCallback(
+    async (trackId: string) => {
+      await audioEngine.unloadTrackExternalPlugin(trackId);
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) => (tr.id === trackId ? { ...tr, vstPlugin: undefined } : tr)),
+        }),
+        false
+      );
+      showToast('Unloaded external VST plugin.');
+    },
+    [mutateProject, showToast]
+  );
+
+  const handleSetExternalVstParam = useCallback(
+    (trackId: string, paramId: number, value: number) => {
+      void audioEngine.setTrackVstParam(trackId, paramId, value);
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((tr) => {
+            if (tr.id !== trackId || !tr.vstPlugin) return tr;
+            const nextParams = (tr.vstPlugin.params ?? []).map((param) =>
+              param.id === paramId ? { ...param, value } : param
+            );
+            return { ...tr, vstPlugin: { ...tr.vstPlugin, params: nextParams } };
+          }),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleOpenExternalVstEditor = useCallback(
+    async (trackId: string) => {
+      const res = await audioEngine.openTrackVstEditor(trackId);
+      if (!res.ok) {
+        showToast(res.error || 'Could not open native plugin editor window.');
+      }
+    },
+    [showToast]
+  );
+
   const handleUpdateMasterEffects = useCallback(
     (patch: Partial<MasterEffects>) => {
       mutateProject((p) => ({ ...p, master: { ...p.master, ...patch } }), false);
@@ -3204,6 +3326,9 @@ export default function App() {
             <BrowserPanel
               selectedTrackType={selectedTrack?.type || null}
               externalPlugins={pluginsState?.plugins || []}
+              onLoadExternalPlugin={(plug) => {
+                void handleLoadExternalPlugin(plug);
+              }}
               samples={samples}
               onOpenPluginPrefs={() => {
                 setCustomizeTab('plugins');
@@ -3621,6 +3746,14 @@ export default function App() {
                         onSelectTarget={setFxTarget}
                         onUpdateTrackEffects={handleUpdateTrackEffects}
                         onUpdateMasterEffects={handleUpdateMasterEffects}
+                        onToggleExternalVst={handleToggleExternalVst}
+                        onRemoveExternalVst={(tid) => {
+                          void handleRemoveExternalVst(tid);
+                        }}
+                        onSetExternalVstParam={handleSetExternalVstParam}
+                        onOpenExternalVstEditor={(tid) => {
+                          void handleOpenExternalVstEditor(tid);
+                        }}
                         onAddAutomation={handleRequestAddAutomation}
                         onNotify={showToast}
                       />

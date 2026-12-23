@@ -45,6 +45,7 @@ contextBridge.exposeInMainWorld('hexaPlugins', {
   scan: () => ipcRenderer.invoke('hexa-plugins:scan'),
   setFormats: (formats) => ipcRenderer.invoke('hexa-plugins:set-formats', formats),
   addFolder: () => ipcRenderer.invoke('hexa-plugins:add-folder'),
+  addFile: () => ipcRenderer.invoke('hexa-plugins:add-file'),
   removeFolder: (folderPath) => ipcRenderer.invoke('hexa-plugins:remove-folder', folderPath),
   togglePlugin: (id, enabled) => ipcRenderer.invoke('hexa-plugins:toggle-plugin', id, enabled),
 });
@@ -55,16 +56,19 @@ contextBridge.exposeInMainWorld('hexaSystem', {
 
 contextBridge.exposeInMainWorld('hexaVst', {
   getStatus: () => ipcRenderer.invoke('hexa-vst:status'),
-  load: (opts) => ipcRenderer.invoke('hexa-vst:load', opts),
-  unload: (opts) => ipcRenderer.invoke('hexa-vst:unload', opts),
+  loadPlugin: (opts) => ipcRenderer.invoke('hexa-vst:load', opts),
+  unloadPlugin: (instanceId) => ipcRenderer.invoke('hexa-vst:unload', instanceId),
   processBlock: (opts) => ipcRenderer.invoke('hexa-vst:process-block', opts),
-  sendMidi: (opts) => ipcRenderer.invoke('hexa-vst:send-midi', opts),
-  setParam: (opts) => ipcRenderer.invoke('hexa-vst:set-param', opts),
-  getParams: (opts) => ipcRenderer.invoke('hexa-vst:get-params', opts),
-  openEditor: (opts) => ipcRenderer.invoke('hexa-vst:open-editor', opts),
-  closeEditor: (opts) => ipcRenderer.invoke('hexa-vst:close-editor', opts),
-  getState: (opts) => ipcRenderer.invoke('hexa-vst:get-state', opts),
-  setState: (opts) => ipcRenderer.invoke('hexa-vst:set-state', opts),
+  sendMidi: (instanceId, events) => ipcRenderer.invoke('hexa-vst:send-midi', instanceId, events),
+  setParam: (instanceId, paramId, value) => ipcRenderer.invoke('hexa-vst:set-param', instanceId, paramId, value),
+  getParams: (instanceId) => ipcRenderer.invoke('hexa-vst:get-params', instanceId),
+  openEditor: (instanceId) => ipcRenderer.invoke('hexa-vst:open-editor', instanceId),
+  closeEditor: (instanceId) => ipcRenderer.invoke('hexa-vst:close-editor', instanceId),
+  getState: (instanceId) => ipcRenderer.invoke('hexa-vst:get-state', instanceId),
+  setState: (instanceId, stateBase64) => ipcRenderer.invoke('hexa-vst:set-state', instanceId, stateBase64),
+  scanNativePlugins: (folders) => ipcRenderer.invoke('hexa-vst:scan-native', folders),
+  listAudioDevices: () => ipcRenderer.invoke('hexa-vst:list-audio-devices'),
+  setAudioDevice: (opts) => ipcRenderer.invoke('hexa-vst:set-audio-device', opts),
 });
 
 contextBridge.exposeInMainWorld('hexaUpdater', {

@@ -816,29 +816,54 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                       <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
                         Custom Plugin Locations
                       </span>
-                      <button
-                        type="button"
-                        disabled={pluginBusy}
-                        onClick={async () => {
-                          if (!window.hexaPlugins) return;
-                          setPluginBusy(true);
-                          try {
-                            const res = await window.hexaPlugins.addFolder();
-                            if (res?.state) setPlugins(res.state);
-                          } finally {
-                            setPluginBusy(false);
-                          }
-                        }}
-                        className="flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
-                        style={{
-                          backgroundColor: 'var(--bg-surface)',
-                          borderColor: 'var(--border-strong)',
-                          color: 'var(--text-primary)',
-                        }}
-                      >
-                        <FolderPlus size={12} style={{ color: 'var(--accent)' }} />
-                        <span>Add Folder…</span>
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={pluginBusy}
+                          onClick={async () => {
+                            if (!window.hexaPlugins) return;
+                            setPluginBusy(true);
+                            try {
+                              const res = await window.hexaPlugins.addFile();
+                              if (res?.state) setPlugins(res.state);
+                            } finally {
+                              setPluginBusy(false);
+                            }
+                          }}
+                          className="flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          <FolderPlus size={12} style={{ color: 'var(--accent)' }} />
+                          <span>Add Plugin File…</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={pluginBusy}
+                          onClick={async () => {
+                            if (!window.hexaPlugins) return;
+                            setPluginBusy(true);
+                            try {
+                              const res = await window.hexaPlugins.addFolder();
+                              if (res?.state) setPlugins(res.state);
+                            } finally {
+                              setPluginBusy(false);
+                            }
+                          }}
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          <FolderPlus size={12} style={{ color: 'var(--accent)' }} />
+                          <span>Add Folder…</span>
+                        </button>
+                      </div>
                     </div>
 
                     {(pluginsState?.customLocations ?? []).length === 0 ? (

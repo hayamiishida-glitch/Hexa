@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Minimize2, Plus, Power, RotateCcw, Sliders, Trash2, X } from 'lucide-react';
+import { Check, ExternalLink, Minimize2, Plus, Power, RotateCcw, Sliders, Trash2, X } from 'lucide-react';
 import {
   AutomationParamId,
   EQEffect,
@@ -29,6 +29,10 @@ interface EffectsRackProps {
   onSelectTarget: (t: 'track' | 'master') => void;
   onUpdateTrackEffects: (trackId: string, effects: TrackEffects) => void;
   onUpdateMasterEffects: (patch: Partial<MasterEffects>) => void;
+  onToggleExternalVst?: (trackId: string, enabled: boolean) => void;
+  onRemoveExternalVst?: (trackId: string) => void;
+  onSetExternalVstParam?: (trackId: string, paramId: number, value: number) => void;
+  onOpenExternalVstEditor?: (trackId: string) => void;
   onAddAutomation?: (trackId: string, param: AutomationParamId, currentNorm: number) => void;
   onNotify?: (msg: string) => void;
 }
@@ -2344,6 +2348,10 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   onSelectTarget,
   onUpdateTrackEffects,
   onUpdateMasterEffects,
+  onToggleExternalVst,
+  onRemoveExternalVst,
+  onSetExternalVstParam,
+  onOpenExternalVstEditor,
   onAddAutomation,
 }) => {
   const activeTarget = target === 'master' || !track ? 'master' : 'track';
@@ -2383,7 +2391,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   const trackColor = track?.color || 'var(--accent)';
   const trackChain: EffectSlotId[] = fx?.chain ?? [];
   const masterChain: MasterEffectSlotId[] = master.chain ?? [];
-  const currentChainLength = activeTarget === 'master' ? masterChain.length : trackChain.length;
+  const externalVst = activeTarget === 'track' ? track?.vstPlugin ?? null : null;
+  const currentChainLength =
+    activeTarget === 'master' ? masterChain.length : trackChain.length + (externalVst ? 1 : 0);
 
   const insertTrackFx = (slot: EffectSlotId) => {
     if (!track || !fx) return;
@@ -3012,6 +3022,119 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
           </div>
         ) : (
           <div className="flex items-stretch gap-2.5 h-full min-h-[224px] min-w-max pr-16">
+            {activeTarget === 'track' && track && externalVst && (
+              <div
+                className="flex flex-col w-[290px] shrink-0 rounded-xl border p-2.5 gap-2"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: externalVst.bridgeStatus === 'error' ? '#f06a71' : externalVst.enabled ? 'var(--accent)' : 'var(--border-strong)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold uppercase"
+                        style={{
+                          backgroundColor: 'var(--accent-soft)',
+                          color: 'var(--accent)',
+                        }}
+                      >
+                        {externalVst.format}
+                      </span>
+                      <span className="text-[12px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                        {externalVst.name}
+                      </span>
+                    </div>
+                    <div className="text-[10px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                      {externalVst.vendor} · {externalVst.bridgeStatus === 'active' ? 'Native C++ Active' : externalVst.bridgeStatus === 'loading' ? 'Loading…' : externalVst.bridgeStatus === 'error' ? 'Load Error' : 'Desktop Required'}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onToggleExternalVst?.(track.id, !externalVst.enabled)}
+                      className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                      style={{ color: externalVst.enabled ? 'var(--accent)' : 'var(--text-muted)' }}
+                      title={externalVst.enabled ? 'Bypass plugin' : 'Enable plugin'}
+                    >
+                      <Power size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveExternalVst?.(track.id)}
+                      className="p-1 rounded hover:bg-[rgba(239,75,83,0.16)] cursor-pointer"
+                      style={{ color: '#f06a71' }}
+                      title="Unload external plugin"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={externalVst.bridgeStatus !== 'active'}
+                    onClick={() => onOpenExternalVstEditor?.(track.id)}
+                    className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-semibold cursor-pointer disabled:opacity-45 hover:bg-[var(--bg-hover)] transition-colors"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <ExternalLink size={12} style={{ color: 'var(--accent)' }} />
+                    <span>Open Plugin UI</span>
+                  </button>
+                </div>
+
+                {externalVst.bridgeError && (
+                  <div
+                    className="px-2 py-1.5 rounded border text-[10px] leading-snug"
+                    style={{
+                      backgroundColor: 'rgba(239, 75, 83, 0.08)',
+                      borderColor: 'rgba(239, 75, 83, 0.35)',
+                      color: '#f06a71',
+                    }}
+                  >
+                    {externalVst.bridgeError}
+                  </div>
+                )}
+
+                <div className="flex-1 overflow-y-auto pr-1 space-y-1.5">
+                  {(externalVst.params ?? []).length === 0 ? (
+                    <div className="text-[10px] py-2" style={{ color: 'var(--text-muted)' }}>
+                      {externalVst.bridgeStatus === 'active'
+                        ? 'No exposed automation parameters. Use “Open Plugin UI” to control the native plugin window.'
+                        : 'Parameters populate automatically when the native C++ plugin loads.'}
+                    </div>
+                  ) : (
+                    (externalVst.params ?? []).slice(0, 16).map((param) => (
+                      <div key={param.id} className="space-y-0.5">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="truncate pr-2" style={{ color: 'var(--text-secondary)' }}>
+                            {param.name}
+                          </span>
+                          <span className="font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
+                            {Math.round(param.value * 100)}%{param.label ? ` ${param.label}` : ''}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.001}
+                          value={Math.max(0, Math.min(1, param.value))}
+                          onChange={(e) => onSetExternalVstParam?.(track.id, param.id, Number(e.target.value))}
+                          className="w-full h-1.5 accent-[var(--accent)] cursor-pointer"
+                        />
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
             {activeTarget === 'master'
               ? masterChain.map((slot) => renderMasterSlot(slot))
               : trackChain.map((slot) => renderTrackSlot(slot))}

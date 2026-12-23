@@ -21,6 +21,8 @@ extraResources:
     to: icons
   - from: native/hexa-vst-bridge/dist
     to: bin
+  - from: native-host/dist
+    to: bin
 
 win:
   icon: electron/icons/icon.ico

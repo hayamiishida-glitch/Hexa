@@ -15,6 +15,7 @@ let mainWindow = null;
 let updater = null;
 let storageManager = null;
 let pluginManager = null;
+let vstBridgeManager = null;
 let allowForceClose = false;
 const isMac = process.platform === 'darwin';
 
@@ -326,23 +327,32 @@ if (hasSingleInstanceLock) {
     ipcMain.handle('hexa-plugins:scan', () => pluginManager.scanPlugins());
     ipcMain.handle('hexa-plugins:set-formats', (_event, formats) => pluginManager.setFormats(formats));
     ipcMain.handle('hexa-plugins:add-folder', () => pluginManager.addCustomFolder(() => mainWindow));
+    ipcMain.handle('hexa-plugins:add-file', () => pluginManager.addPluginFile(() => mainWindow));
     ipcMain.handle('hexa-plugins:remove-folder', (_event, folderPath) => pluginManager.removeCustomFolder(folderPath));
     ipcMain.handle('hexa-plugins:toggle-plugin', (_event, id, enabled) => pluginManager.togglePluginEnabled(id, enabled));
 
+
     ipcMain.handle('hexa-system:get-stats', () => getSystemStats());
 
-    const vstBridgeManager = createVstBridgeManager();
-    ipcMain.handle('hexa-vst:status', (e, opts) => vstBridgeManager.getStatus(e, opts));
-    ipcMain.handle('hexa-vst:load', (e, opts) => vstBridgeManager.loadPlugin(e, opts));
-    ipcMain.handle('hexa-vst:unload', (e, opts) => vstBridgeManager.unloadPlugin(e, opts));
-    ipcMain.handle('hexa-vst:process-block', (e, opts) => vstBridgeManager.processBlock(e, opts));
-    ipcMain.handle('hexa-vst:send-midi', (e, opts) => vstBridgeManager.sendMidi(e, opts));
-    ipcMain.handle('hexa-vst:set-param', (e, opts) => vstBridgeManager.setParam(e, opts));
-    ipcMain.handle('hexa-vst:get-params', (e, opts) => vstBridgeManager.getParams(e, opts));
-    ipcMain.handle('hexa-vst:open-editor', (e, opts) => vstBridgeManager.openEditor(e, opts));
-    ipcMain.handle('hexa-vst:close-editor', (e, opts) => vstBridgeManager.closeEditor(e, opts));
-    ipcMain.handle('hexa-vst:get-state', (e, opts) => vstBridgeManager.getState(e, opts));
-    ipcMain.handle('hexa-vst:set-state', (e, opts) => vstBridgeManager.setState(e, opts));
+    vstBridgeManager = createVstBridgeManager();
+    ipcMain.handle('hexa-vst:status', () => vstBridgeManager.getStatus());
+    ipcMain.handle('hexa-vst:load', (_e, opts) => vstBridgeManager.loadPlugin(opts));
+    ipcMain.handle('hexa-vst:unload', (_e, instanceId) => vstBridgeManager.unloadPlugin(instanceId));
+    ipcMain.handle('hexa-vst:process-block', (_e, opts) => vstBridgeManager.processBlock(opts));
+    ipcMain.handle('hexa-vst:send-midi', (_e, instanceId, events) => vstBridgeManager.sendMidi(instanceId, events));
+    ipcMain.handle('hexa-vst:set-param', (_e, instanceId, paramId, value) =>
+      vstBridgeManager.setParam(instanceId, paramId, value)
+    );
+    ipcMain.handle('hexa-vst:get-params', (_e, instanceId) => vstBridgeManager.getParams(instanceId));
+    ipcMain.handle('hexa-vst:open-editor', (_e, instanceId) => vstBridgeManager.openEditor(instanceId));
+    ipcMain.handle('hexa-vst:close-editor', (_e, instanceId) => vstBridgeManager.closeEditor(instanceId));
+    ipcMain.handle('hexa-vst:get-state', (_e, instanceId) => vstBridgeManager.getState(instanceId));
+    ipcMain.handle('hexa-vst:set-state', (_e, instanceId, stateBase64) =>
+      vstBridgeManager.setState(instanceId, stateBase64)
+    );
+    ipcMain.handle('hexa-vst:scan-native', (_e, folders) => vstBridgeManager.scanNativePlugins(folders));
+    ipcMain.handle('hexa-vst:list-audio-devices', () => vstBridgeManager.listAudioDevices());
+    ipcMain.handle('hexa-vst:set-audio-device', (_e, opts) => vstBridgeManager.setAudioDevice(opts));
 
     updater = createUpdater({ getMainWindow: () => mainWindow });
 
@@ -362,6 +372,14 @@ if (hasSingleInstanceLock) {
         createWindow();
       }
     });
+  });
+
+  app.on('before-quit', () => {
+    if (vstBridgeManager) vstBridgeManager.shutdown();
+  });
+
+  app.on('will-quit', () => {
+    if (vstBridgeManager) vstBridgeManager.shutdown();
   });
 
   app.on('window-all-closed', () => {

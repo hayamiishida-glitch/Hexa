@@ -40,7 +40,7 @@ jobs:
         shell: pwsh
         run: npm install --legacy-peer-deps
 
-      - name: Build native C++ VST host bridge
+      - name: Build native C++ VST2/VST3 host bridge
         shell: pwsh
         run: |
           cmake -S native/hexa-vst-bridge -B native/hexa-vst-bridge/build-win -A x64
@@ -50,6 +50,18 @@ jobs:
             exit 1
           }
           & "native/hexa-vst-bridge/dist/hexa-vst-bridge.exe" --self-test
+
+      - name: Build JUCE native VST3/audio host (HexaNativeHost)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          cmake -S native-host -B native-host/build-win -A x64
+          cmake --build native-host/build-win --config Release --parallel
+          if (Test-Path "native-host/dist/Hexa Native Host.exe") {
+            & "native-host/dist/Hexa Native Host.exe" --self-test
+          } else {
+            Write-Warning "Hexa Native Host.exe not produced; standalone hexa-vst-bridge remains bundled."
+          }
 
       - name: Lint, build, and verify Hexa
         shell: pwsh

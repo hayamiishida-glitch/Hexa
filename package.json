@@ -3,6 +3,7 @@
   "productName": "Hexa",
   "description": "Hexa — Digital Audio Workstation",
   "author": "Hexa Studio",
+  "repository": "HexaDAW/Hexa",
   "private": true,
   "version": "0.2.0-alpha.1",
   "type": "module",

@@ -78,6 +78,7 @@ interface BrowserPanelProps {
   onOpenEffect?: (fxId: EffectSlotId) => void;
   selectedTrackType: TrackType | null;
   externalPlugins?: HexaExternalPlugin[];
+  onLoadExternalPlugin?: (plugin: HexaExternalPlugin) => void;
   onOpenPluginPrefs?: () => void;
   samples?: HexaSampleItem[];
   onImportSampleFiles?: (files: FileList | File[]) => void;
@@ -95,6 +96,7 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
   onOpenEffect,
   selectedTrackType,
   externalPlugins = [],
+  onLoadExternalPlugin,
   onOpenPluginPrefs,
   samples = [],
   onImportSampleFiles,
@@ -293,7 +295,11 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
 
   const handleActivateEntry = (item: SidebarEntry) => {
     if (item.entryKind === 'external' && item.externalPlugin) {
-      onNotify?.(`${item.externalPlugin.name} (${item.externalPlugin.format}) found at ${item.externalPlugin.filePath}. Native third-party VST UI bridging requires an external C++ host bridge; Hexa FX run natively.`);
+      if (onLoadExternalPlugin) {
+        onLoadExternalPlugin(item.externalPlugin);
+      } else {
+        onNotify?.(`Loading ${item.externalPlugin.name} (${item.externalPlugin.format}) requires an active track.`);
+      }
       return;
     }
     if (item.entryKind === 'fx' && item.fxId) {

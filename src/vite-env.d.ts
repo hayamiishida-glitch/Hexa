@@ -148,6 +148,7 @@ interface HexaPluginsBridge {
   scan: () => Promise<{ ok: boolean; state: HexaPluginsState }>;
   setFormats: (formats: Partial<HexaPluginFormatFlags>) => Promise<{ ok: boolean; state: HexaPluginsState }>;
   addFolder: () => Promise<{ ok: boolean; canceled?: boolean; state?: HexaPluginsState }>;
+  addFile: () => Promise<{ ok: boolean; canceled?: boolean; state?: HexaPluginsState }>;
   removeFolder: (folderPath: string) => Promise<{ ok: boolean; state: HexaPluginsState }>;
   togglePlugin: (id: string, enabled: boolean) => Promise<{ ok: boolean; state: HexaPluginsState }>;
 }
@@ -211,11 +212,13 @@ interface HexaUpdaterBridge {
 }
 
 interface HexaVstStatus {
-  ok: boolean;
+  ok?: boolean;
   available: boolean;
   running: boolean;
-  binaryPath: string | null;
-  activeInstances: number;
+  backend?: string;
+  backends?: string[];
+  binaryPath?: string | null;
+  activeInstances?: number;
   platform: string;
   arch: string;
   capabilities?: string[];
@@ -279,6 +282,9 @@ interface HexaVstBridge {
   closeEditor: (instanceId: number) => Promise<{ ok: boolean; error?: string }>;
   getState: (instanceId: number) => Promise<{ ok: boolean; stateBase64?: string; error?: string }>;
   setState: (instanceId: number, stateBase64: string) => Promise<{ ok: boolean; error?: string }>;
+  scanNativePlugins?: (folders?: string[]) => Promise<{ ok: boolean; plugins: unknown[]; error?: string }>;
+  listAudioDevices?: () => Promise<{ ok: boolean; currentType?: string; currentInput?: string; currentOutput?: string; sampleRate?: number; bufferSize?: number; deviceTypes?: Array<{ type: string; inputs: string[]; outputs: string[] }>; error?: string }>;
+  setAudioDevice?: (opts: { deviceType?: string; inputDevice?: string; outputDevice?: string; sampleRate?: number; bufferSize?: number }) => Promise<{ ok: boolean; error?: string }>;
 }
 
 interface Window {
