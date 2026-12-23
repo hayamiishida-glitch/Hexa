@@ -123,7 +123,8 @@ jobs:
           npm run verify
 
       - name: Embed release update source
-        run: node -e "require('fs').writeFileSync('electron/release-source.json', JSON.stringify({ githubRepo: process.env.GITHUB_REPOSITORY }))"
+        run: |
+          node -e "require('fs').writeFileSync('electron/release-source.json', JSON.stringify({ githubRepo: process.env.GITHUB_REPOSITORY }))"
 
       - name: Install Electron packager
         run: npm install --no-save --legacy-peer-deps electron electron-builder
