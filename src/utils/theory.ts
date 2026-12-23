@@ -141,7 +141,7 @@ export function getKeyColor(root: number): string {
 
 // Track Automation parameter definitions & normalized value conversions
 
-export type AutomationCategory = 'Mixer' | 'Instrument' | 'EQ' | 'Drive' | 'Compressor' | 'Delay' | 'Reverb';
+export type AutomationCategory = 'Mixer' | 'Instrument' | 'EQ' | 'Drive' | 'Compressor' | 'Delay' | 'Reverb' | 'Reverse';
 
 export interface AutomationParamMeta {
   id: AutomationParamId;
@@ -201,6 +201,13 @@ export const AUTOMATION_PARAMS: AutomationParamMeta[] = [
   { id: 'fx.reverb.preDelay', label: 'Reverb Pre-Delay', short: 'RPre', category: 'Reverb', color: '#8b7be8', defaultNorm: 0.15, min: 0, max: 120 },
   { id: 'fx.reverb.damping', label: 'Reverb Damping', short: 'RDmp', category: 'Reverb', color: '#a389ef', defaultNorm: 0.64, min: 1200, max: 18000, log: true },
   { id: 'fx.reverb.lowCut', label: 'Reverb Low Cut', short: 'RLoC', category: 'Reverb', color: '#a389ef', defaultNorm: 0.24, min: 20, max: 600 },
+
+  // Reverse FX
+  { id: 'fx.reverse.mix', label: 'Reverse Mix', short: 'RevM', category: 'Reverse', color: '#d475a2', defaultNorm: 0.48, min: 0, max: 1 },
+  { id: 'fx.reverse.windowMs', label: 'Reverse Grain', short: 'RevW', category: 'Reverse', color: '#d475a2', defaultNorm: 0.22, min: 80, max: 2000 },
+  { id: 'fx.reverse.feedback', label: 'Reverse Feedback', short: 'RevF', category: 'Reverse', color: '#e06a5a', defaultNorm: 0.26, min: 0, max: 0.82 },
+  { id: 'fx.reverse.tone', label: 'Reverse Tone', short: 'RevT', category: 'Reverse', color: '#32a8c2', defaultNorm: 0.88, min: 600, max: 18000, log: true },
+  { id: 'fx.reverse.crossfade', label: 'Reverse Smooth', short: 'RevS', category: 'Reverse', color: '#8b7be8', defaultNorm: 0.34, min: 0.02, max: 0.5 },
 ];
 
 export const AUTOMATION_CATEGORIES: AutomationCategory[] = [
@@ -211,6 +218,7 @@ export const AUTOMATION_CATEGORIES: AutomationCategory[] = [
   'Compressor',
   'Delay',
   'Reverb',
+  'Reverse',
 ];
 
 export function getAutomationParamMeta(id: AutomationParamId): AutomationParamMeta {
@@ -271,6 +279,11 @@ export function getTrackParamDefaultNorm(track: Track, param: AutomationParamId)
     case 'fx.reverb.preDelay': return autoValueToNorm(param, track.effects.reverb.preDelay ?? 18);
     case 'fx.reverb.damping': return autoValueToNorm(param, track.effects.reverb.damping ?? 6800);
     case 'fx.reverb.lowCut': return autoValueToNorm(param, track.effects.reverb.lowCut ?? 160);
+    case 'fx.reverse.mix': return autoValueToNorm(param, track.effects.reverse?.mix ?? 0.48);
+    case 'fx.reverse.windowMs': return autoValueToNorm(param, track.effects.reverse?.windowMs ?? 500);
+    case 'fx.reverse.feedback': return autoValueToNorm(param, track.effects.reverse?.feedback ?? 0.22);
+    case 'fx.reverse.tone': return autoValueToNorm(param, track.effects.reverse?.tone ?? 12000);
+    case 'fx.reverse.crossfade': return autoValueToNorm(param, track.effects.reverse?.crossfade ?? 0.18);
   }
 }
 
@@ -289,6 +302,7 @@ export function formatAutoValue(param: AutomationParamId, norm: number): string 
     case 'fx.eq.highFreq':
     case 'fx.reverb.damping':
     case 'fx.reverb.lowCut':
+    case 'fx.reverse.tone':
       return val >= 1000 ? `${(val / 1000).toFixed(2)} kHz` : `${Math.round(val)} Hz`;
     case 'reverbSend':
     case 'delaySend':
@@ -299,7 +313,11 @@ export function formatAutoValue(param: AutomationParamId, norm: number): string 
     case 'fx.delay.feedback':
     case 'fx.delay.mix':
     case 'fx.reverb.mix':
+    case 'fx.reverse.mix':
+    case 'fx.reverse.feedback':
       return `${Math.round(val * 100)}%`;
+    case 'fx.reverse.crossfade':
+      return `${Math.round((val / 0.5) * 100)}%`;
     case 'inst.attack':
     case 'inst.decay':
     case 'inst.release':
@@ -320,6 +338,7 @@ export function formatAutoValue(param: AutomationParamId, norm: number): string 
       return `${val.toFixed(1)}:1`;
     case 'fx.delay.time':
     case 'fx.reverb.preDelay':
+    case 'fx.reverse.windowMs':
       return `${Math.round(param === 'fx.delay.time' ? val * 1000 : val)} ms`;
   }
 }

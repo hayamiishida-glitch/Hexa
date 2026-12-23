@@ -13,15 +13,58 @@ interface SplashScreenProps {
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+  new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
+
 export const SplashScreen: React.FC<SplashScreenProps> = ({ appVersion, onComplete }) => {
   const [progress, setProgress] = useState(8);
   const [statusText, setStatusText] = useState('Initializing Hexa Studio…');
   const [detailText, setDetailText] = useState('Preparing audio workstation');
   const [fading, setFading] = useState(false);
   const doneRef = useRef(false);
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
 
   useEffect(() => {
     let cancelled = false;
+
+    const finishSplash = (summary: {
+      projects: HexaSavedProjectEntry[];
+      presetCount: number;
+      storageConfig: HexaStorageConfig | null;
+    }) => {
+      if (cancelled || doneRef.current) return;
+      doneRef.current = true;
+      onCompleteRef.current(summary);
+    };
+
+    // Absolute failsafe so startup splash can never stall indefinitely
+    const failsafeTimer = window.setTimeout(() => {
+      finishSplash({ projects: [], presetCount: 0, storageConfig: null });
+    }, 6000);
 
     const runStartupScan = async () => {
       try {
@@ -33,7 +76,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ appVersion, onComple
           typeof window !== 'undefined' &&
           (typeof window.AudioContext !== 'undefined' ||
             typeof (window as unknown as { webkitAudioContext?: unknown }).webkitAudioContext !== 'undefined');
-        await wait(240);
+        await wait(200);
         if (cancelled) return;
         setDetailText(hasAudioCtx ? 'Audio engine ready' : 'Audio engine running in compatibility mode');
 
@@ -43,43 +86,51 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ appVersion, onComple
         let storageConfig: HexaStorageConfig | null = null;
         if (window.hexaStorage) {
           try {
-            const scan = await window.hexaStorage.scanStartup();
-            storageConfig = scan.config;
-            setDetailText(`${scan.config.projectsDir}`);
+            const scan = await withTimeout(window.hexaStorage.scanStartup(), 2500, null);
+            if (scan?.config) {
+              storageConfig = scan.config;
+              setDetailText(`${scan.config.projectsDir}`);
+            } else {
+              setDetailText('Using default workspace storage');
+            }
           } catch {
             setDetailText('Using default workspace storage');
           }
         } else {
           setDetailText('Documents/Hexa Studio (Browser Library)');
         }
-        await wait(240);
+        await wait(200);
         if (cancelled) return;
 
         // Step 3: Load saved projects & custom VST presets index
         setStatusText('Scanning saved projects and VST presets…');
         setProgress(64);
         const [projects, presets] = await Promise.all([
-          listLibraryProjects(),
-          listCustomPresets(),
+          withTimeout(listLibraryProjects(), 2000, [] as HexaSavedProjectEntry[]),
+          withTimeout(listCustomPresets(), 2000, []),
         ]);
         setDetailText(
           `${projects.length} project${projects.length === 1 ? '' : 's'} · ${presets.length} custom preset${presets.length === 1 ? '' : 's'}`
         );
-        await wait(260);
+        await wait(220);
         if (cancelled) return;
 
         // Step 4: Probe audio hardware devices
         setStatusText('Scanning audio devices…');
         setProgress(82);
         try {
-          const hw = await audioEngine.listAudioDevices(false);
-          setDetailText(
-            `${hw.inputs.length} input${hw.inputs.length === 1 ? '' : 's'} · ${hw.outputs.length} output${hw.outputs.length === 1 ? '' : 's'}`
-          );
+          const hw = await withTimeout(audioEngine.listAudioDevices(false), 1800, null);
+          if (hw) {
+            setDetailText(
+              `${hw.inputs.length} input${hw.inputs.length === 1 ? '' : 's'} · ${hw.outputs.length} output${hw.outputs.length === 1 ? '' : 's'}`
+            );
+          } else {
+            setDetailText('Using system default audio hardware');
+          }
         } catch {
           setDetailText('Using system default audio hardware');
         }
-        await wait(200);
+        await wait(180);
         if (cancelled) return;
 
         // Step 5: Verify bundled fonts & finish
@@ -87,36 +138,33 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ appVersion, onComple
         setProgress(100);
         if (document.fonts?.ready) {
           try {
-            await Promise.race([document.fonts.ready, wait(350)]);
+            await withTimeout(document.fonts.ready, 350, undefined);
           } catch {
             // ignore
           }
         }
         setDetailText('Ready');
-        await wait(220);
+        await wait(180);
         if (cancelled) return;
 
         setFading(true);
-        await wait(220);
-        if (cancelled || doneRef.current) return;
-        doneRef.current = true;
-        onComplete({
+        await wait(200);
+        finishSplash({
           projects,
           presetCount: presets.length,
           storageConfig,
         });
       } catch {
-        if (cancelled || doneRef.current) return;
-        doneRef.current = true;
-        onComplete({ projects: [], presetCount: 0, storageConfig: null });
+        finishSplash({ projects: [], presetCount: 0, storageConfig: null });
       }
     };
 
     void runStartupScan();
     return () => {
       cancelled = true;
+      window.clearTimeout(failsafeTimer);
     };
-  }, [onComplete]);
+  }, []);
 
   return (
     <div
@@ -138,27 +186,14 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ appVersion, onComple
         {/* Header / Brand Mark */}
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3.5">
-            <svg width="42" height="42" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path
-                d="M12 2L20.66 7V17L12 22L3.34 17V7L12 2Z"
-                fill="rgba(50, 168, 194, 0.16)"
-                stroke="#32a8c2"
-                strokeWidth="1.75"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M12 6.8L16.5 9.4V14.6L12 17.2L7.5 14.6V9.4L12 6.8Z"
-                fill="#32a8c2"
-                fillOpacity="0.9"
-              />
-              <path
-                d="M9.6 12H10.9L11.7 9.8L12.6 14.2L13.4 11.4L14.4 12"
-                stroke="#0c1116"
-                strokeWidth="1.35"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
+            <img
+              src="./assets/aistudio/centered_logo_icon_482c1a72.png"
+              alt="Hexa"
+              width={44}
+              height={44}
+              draggable={false}
+              className="w-[44px] h-[44px] rounded-[10px] object-cover shrink-0 border border-white/10"
+            />
             <div>
               <h1
                 className="text-[28px] font-bold tracking-tight leading-none"

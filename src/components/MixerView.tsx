@@ -1,6 +1,7 @@
-import React from 'react';
-import { MasterEffects, ProjectData, SendBuses, Track, TrackSends } from '../types/daw';
+import React, { useState } from 'react';
+import { MasterEffects, ProjectData, SendBuses, Track, TrackRouteSend, TrackSends } from '../types/daw';
 import { createDefaultSendBuses, createDefaultTrackSends } from '../data/presets';
+import { getTrackPrimaryOutputTarget, wouldCreateRoutingCycle } from '../audio/engine';
 import { Knob } from './Knob';
 import { MeterFader } from './MeterFader';
 
@@ -43,6 +44,7 @@ export const MixerView: React.FC<MixerViewProps> = ({
   onToggleMasterMute,
   onOpenFx,
 }) => {
+  const [expandedRouteTrackId, setExpandedRouteTrackId] = useState<string | null>(null);
   const defaultSends = createDefaultSendBuses();
   const sends: SendBuses = {
     reverb: project.sends?.reverb ?? defaultSends.reverb,
@@ -78,6 +80,28 @@ export const MixerView: React.FC<MixerViewProps> = ({
     });
   };
 
+  const toggleTrackRouteSend = (track: Track, targetTrackId: string) => {
+    const existing = track.trackSendRoutes || [];
+    const idx = existing.findIndex((r) => r.targetTrackId === targetTrackId);
+    let next: TrackRouteSend[];
+    if (idx >= 0) {
+      next = existing.map((r, i) => (i === idx ? { ...r, enabled: !r.enabled } : r));
+    } else {
+      next = [...existing, { targetTrackId, amount: 0.5, enabled: true }];
+    }
+    onUpdateTrack(track.id, { trackSendRoutes: next });
+  };
+
+  const setTrackRouteAmount = (track: Track, targetTrackId: string, amount: number) => {
+    const existing = track.trackSendRoutes || [];
+    const idx = existing.findIndex((r) => r.targetTrackId === targetTrackId);
+    const next =
+      idx >= 0
+        ? existing.map((r, i) => (i === idx ? { ...r, amount, enabled: true } : r))
+        : [...existing, { targetTrackId, amount, enabled: true }];
+    onUpdateTrack(track.id, { trackSendRoutes: next });
+  };
+
   return (
     <div className="flex h-full overflow-hidden select-none">
       {/* Scrollable Track Channel Strips */}
@@ -103,19 +127,26 @@ export const MixerView: React.FC<MixerViewProps> = ({
             track.effects.compressor.enabled,
             track.effects.delay.enabled,
             track.effects.reverb.enabled,
+            track.effects.reverse?.enabled,
           ].filter(Boolean).length;
 
           const isGroup = track.type === 'group';
-          const groupTracks = project.tracks.filter((tr) => tr.type === 'group');
-          const parentGroup = !isGroup && track.groupId
-            ? groupTracks.find((g) => g.id === track.groupId)
-            : undefined;
+          const primaryOutput = getTrackPrimaryOutputTarget(track);
+          const outputCandidates = project.tracks.filter(
+            (cand) => cand.id !== track.id && !wouldCreateRoutingCycle(project.tracks, track.id, cand.id)
+          );
+          const targetTrack =
+            primaryOutput !== 'master'
+              ? project.tracks.find((tr) => tr.id === primaryOutput)
+              : undefined;
+          const activeRouteSends = (track.trackSendRoutes || []).filter((r) => r.enabled);
+          const isRouteOpen = expandedRouteTrackId === track.id;
 
           return (
             <div
               key={track.id}
               onClick={() => onSelectTrack(track.id)}
-              className="relative flex flex-col items-center justify-between w-[112px] shrink-0 rounded-md border overflow-hidden p-2 pt-2.5 cursor-pointer transition-colors"
+              className="relative flex flex-col items-center justify-between w-[124px] shrink-0 rounded-md border overflow-hidden p-2 pt-2.5 cursor-pointer transition-colors"
               style={{
                 backgroundColor: isGroup
                   ? `color-mix(in srgb, ${track.color} 10%, ${isSelected ? 'var(--bg-elevated)' : 'var(--bg-surface)'})`
@@ -124,8 +155,8 @@ export const MixerView: React.FC<MixerViewProps> = ({
                   : 'var(--bg-surface)',
                 borderColor: isSelected
                   ? 'var(--border-strong)'
-                  : parentGroup
-                  ? `${parentGroup.color}66`
+                  : targetTrack
+                  ? `${targetTrack.color}66`
                   : 'var(--border-subtle)',
               }}
             >
@@ -198,30 +229,69 @@ export const MixerView: React.FC<MixerViewProps> = ({
                     {isStereo ? 'ST' : 'MO'}
                   </button>
                 </div>
-                {!isGroup && groupTracks.length > 0 && (
+                {!isGroup && (
                   <select
                     onClick={(e) => e.stopPropagation()}
-                    value={track.groupId || ''}
-                    onChange={(e) =>
-                      onUpdateTrack(track.id, { groupId: e.target.value || null })
-                    }
-                    className="w-full rounded-[3px] border px-1 py-0.5 font-mono text-[9px] outline-none cursor-pointer"
+                    value={track.inputBus || 'default'}
+                    onChange={(e) => onUpdateTrack(track.id, { inputBus: e.target.value })}
+                    className="w-full rounded-[3px] border px-1 py-0.5 font-mono text-[8.5px] outline-none cursor-pointer"
                     style={{
                       backgroundColor: 'var(--bg-sunken)',
-                      borderColor: parentGroup ? `${parentGroup.color}66` : 'var(--border-subtle)',
-                      color: parentGroup ? parentGroup.color : 'var(--text-muted)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-muted)',
                     }}
-                    title="Output routing (Master or Group Bus)"
-                    aria-label={`Output routing for ${track.name}`}
+                    title="Record Input Bus"
+                    aria-label={`Input bus for ${track.name}`}
                   >
-                    <option value="" style={{ backgroundColor: 'var(--bg-surface)' }}>→ Master</option>
-                    {groupTracks.map((grp) => (
-                      <option key={grp.id} value={grp.id} style={{ backgroundColor: 'var(--bg-surface)' }}>
-                        → {grp.name}
-                      </option>
-                    ))}
+                    <option value="default" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                      In: {track.type === 'audio' ? 'Default Mic' : 'All MIDI'}
+                    </option>
+                    {track.type === 'audio' ? (
+                      <>
+                        <option value="in-1" style={{ backgroundColor: 'var(--bg-surface)' }}>In 1 (Mono)</option>
+                        <option value="in-2" style={{ backgroundColor: 'var(--bg-surface)' }}>In 2 (Mono)</option>
+                        <option value="in-1-2" style={{ backgroundColor: 'var(--bg-surface)' }}>In 1-2 (Stereo)</option>
+                      </>
+                    ) : (
+                      <option value="midi-all" style={{ backgroundColor: 'var(--bg-surface)' }}>In: USB MIDI</option>
+                    )}
+                    {project.tracks
+                      .filter((tr) => tr.id !== track.id)
+                      .map((tr) => (
+                        <option key={tr.id} value={`track:${tr.id}`} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                          Rec: {tr.name}
+                        </option>
+                      ))}
                   </select>
                 )}
+
+                <select
+                  onClick={(e) => e.stopPropagation()}
+                  value={primaryOutput}
+                  onChange={(e) => {
+                    const nextVal = e.target.value || 'master';
+                    const destTrack = project.tracks.find((tr) => tr.id === nextVal);
+                    onUpdateTrack(track.id, {
+                      outputTarget: nextVal,
+                      groupId: destTrack?.type === 'group' ? destTrack.id : null,
+                    });
+                  }}
+                  className="w-full rounded-[3px] border px-1 py-0.5 font-mono text-[8.5px] outline-none cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-sunken)',
+                    borderColor: targetTrack ? `${targetTrack.color}66` : 'var(--border-subtle)',
+                    color: targetTrack ? targetTrack.color : 'var(--text-muted)',
+                  }}
+                  title="Output routing (Master, Group, or another Track)"
+                  aria-label={`Output routing for ${track.name}`}
+                >
+                  <option value="master" style={{ backgroundColor: 'var(--bg-surface)' }}>Out: Master</option>
+                  {outputCandidates.map((dest) => (
+                    <option key={dest.id} value={dest.id} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                      → {dest.name}{dest.type === 'group' ? ' (Grp)' : ''}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               {/* Pan Knob */}
@@ -319,6 +389,65 @@ export const MixerView: React.FC<MixerViewProps> = ({
                     title={`Delay send: ${Math.round(trackSends.delay.amount * 100)}%`}
                   />
                 </div>
+
+                {/* Track-to-Track Send Routing Button + Drawer */}
+                <button
+                  onClick={() => setExpandedRouteTrackId(isRouteOpen ? null : track.id)}
+                  className="w-full py-0.5 rounded-[2px] border font-mono text-[8.5px] tracking-wide cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+                  style={{
+                    borderColor: activeRouteSends.length > 0 ? track.color : 'var(--border-subtle)',
+                    color: activeRouteSends.length > 0 ? track.color : 'var(--text-muted)',
+                    backgroundColor: isRouteOpen ? 'var(--bg-elevated)' : 'transparent',
+                  }}
+                  title="Send post-fader signal to other tracks"
+                >
+                  {activeRouteSends.length > 0 ? `To Tracks (${activeRouteSends.length})` : '+ Track Send'}
+                </button>
+
+                {isRouteOpen && (
+                  <div
+                    className="w-full max-h-20 overflow-y-auto space-y-1 pt-1 border-t"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    {outputCandidates.length === 0 ? (
+                      <div className="text-[8.5px] text-center" style={{ color: 'var(--text-muted)' }}>
+                        No available targets
+                      </div>
+                    ) : (
+                      outputCandidates.map((cand) => {
+                        const route = (track.trackSendRoutes || []).find((r) => r.targetTrackId === cand.id);
+                        const on = Boolean(route?.enabled);
+                        const amt = route?.amount ?? 0.5;
+                        return (
+                          <div key={cand.id} className="flex items-center gap-1 text-[8.5px]">
+                            <button
+                              onClick={() => toggleTrackRouteSend(track, cand.id)}
+                              className="px-1 rounded border shrink-0 max-w-[44px] truncate cursor-pointer"
+                              style={{
+                                backgroundColor: on ? cand.color : 'transparent',
+                                borderColor: on ? cand.color : 'var(--border-subtle)',
+                                color: on ? '#fff' : 'var(--text-muted)',
+                              }}
+                              title={`Send to ${cand.name}`}
+                            >
+                              {cand.name}
+                            </button>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.02}
+                              value={amt}
+                              onChange={(e) => setTrackRouteAmount(track, cand.id, parseFloat(e.target.value))}
+                              className="daw-slider flex-1 min-w-0"
+                              style={{ opacity: on ? 1 : 0.35 }}
+                            />
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Integrated Ableton-style Meter-Fader + Editable Bottom dB Pill */}

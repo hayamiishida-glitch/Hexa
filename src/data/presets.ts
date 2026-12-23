@@ -5,7 +5,20 @@ import {
   MasterEffects,
   TrackSends,
   SendBuses,
+  ReverseEffect,
 } from '../types/daw';
+
+export const createDefaultReverseEffect = (): ReverseEffect => ({
+  enabled: false,
+  mode: 'reverse',
+  windowMs: 500,
+  syncDivision: '1/4',
+  crossfade: 0.18,
+  feedback: 0.22,
+  tone: 12000,
+  mix: 0.48,
+  presetName: 'Backspin Quarter',
+});
 
 export const createDefaultEffects = (): TrackEffects => ({
   eq: {
@@ -38,6 +51,7 @@ export const createDefaultEffects = (): TrackEffects => ({
     earlyLevel: 0.45,
     presetName: 'Room',
   },
+  reverse: createDefaultReverseEffect(),
   chain: [],
 });
 

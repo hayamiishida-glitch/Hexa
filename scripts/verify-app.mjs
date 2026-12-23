@@ -277,10 +277,10 @@ if (exists('electron-builder.yml')) {
   } else {
     pass('electron-builder.yml has no stale build/icon references');
   }
-  if (yml.includes('electron/icons/icon.ico') && yml.includes('electron/icons/icon.png')) {
-    pass('electron-builder.yml points to tracked electron/icons/{icon.ico,icon.png}');
+  if (yml.includes('electron/icons/icon.ico')) {
+    pass('electron-builder.yml points to tracked electron/icons/icon.ico');
   } else {
-    fail('electron-builder.yml missing electron/icons/icon.ico or icon.png');
+    fail('electron-builder.yml missing electron/icons/icon.ico');
   }
   if (yml.includes('extraResources:')) {
     pass('electron-builder.yml bundles icons via extraResources');

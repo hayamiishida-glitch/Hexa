@@ -8,6 +8,7 @@ import {
   createImpulseResponse,
   disconnectTrackChannel,
   rerouteTrackChannel,
+  syncTrackExtraSends,
   TrackChannelNodes,
 } from './effects';
 import {
@@ -16,9 +17,42 @@ import {
   scheduleMetronomeClick,
   startLiveInstrumentVoice,
 } from './instruments';
+import { ensureReverseWorklet, resolveReverseWindowMs } from './reverseProcessor';
+import { BUILTIN_SAMPLE_SPECS } from '../utils/builtinSamples';
 import { beatsToSeconds, computeWaveformPeaks, encodeWavFromAudioBuffer } from '../utils/music';
 import { evaluateAutomationLane, normToAutoValue } from '../utils/theory';
 import { loadAudioBlob, saveAudioBlob } from '../utils/storage';
+
+export function getTrackPrimaryOutputTarget(track: Track): string {
+  if (track.outputTarget && track.outputTarget !== 'master') return track.outputTarget;
+  if (track.groupId) return track.groupId;
+  return 'master';
+}
+
+export function wouldCreateRoutingCycle(tracks: Track[], sourceTrackId: string, candidateTargetId: string): boolean {
+  if (!candidateTargetId || candidateTargetId === 'master') return false;
+  if (candidateTargetId === sourceTrackId) return true;
+  const map = new Map<string, Track>();
+  tracks.forEach((t) => map.set(t.id, t));
+  const visited = new Set<string>();
+  const stack = [candidateTargetId];
+  while (stack.length > 0) {
+    const curId = stack.pop()!;
+    if (curId === sourceTrackId) return true;
+    if (visited.has(curId)) continue;
+    visited.add(curId);
+    const cur = map.get(curId);
+    if (!cur) continue;
+    const primary = getTrackPrimaryOutputTarget(cur);
+    if (primary && primary !== 'master') stack.push(primary);
+    if (Array.isArray(cur.trackSendRoutes)) {
+      for (const s of cur.trackSendRoutes) {
+        if (s.enabled && s.targetTrackId) stack.push(s.targetTrackId);
+      }
+    }
+  }
+  return false;
+}
 
 export interface MeterSnapshot {
   masterPeak: number;
@@ -165,11 +199,19 @@ class DawAudioEngine {
   private liveRecordPeaks: number[] = [];
   private lastPeakBucket = -1;
   private readonly recordPeakStepBeats = 0.125;
+  private previewSource: AudioBufferSourceNode | null = null;
+  private previewGain: GainNode | null = null;
+  private builtinSamplesRegistered = false;
 
   public ensureContext(): AudioContext {
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
+      ensureReverseWorklet(this.ctx).then((ok) => {
+        if (ok && this.project) {
+          this.rebuildAllTrackChannels();
+        }
+      });
 
       this.masterEqLow = this.ctx.createBiquadFilter();
       this.masterEqLow.type = 'lowshelf';
@@ -419,12 +461,12 @@ class DawAudioEngine {
 
     const anySolo = project.tracks.some((tr) => tr.solo);
     const activeIds = new Set<string>();
-    const groupTrackMap = new Map<string, Track>();
+    const trackMap = new Map<string, Track>();
     project.tracks.forEach((tr) => {
-      if (tr.type === 'group') groupTrackMap.set(tr.id, tr);
+      trackMap.set(tr.id, tr);
     });
 
-    // Pass 1: Ensure every track channel exists (so group inputs exist before routing children)
+    // Pass 1: Ensure every track channel exists (so target inputs exist before routing)
     project.tracks.forEach((track) => {
       activeIds.add(track.id);
       let ch = this.channels.get(track.id);
@@ -435,24 +477,39 @@ class DawAudioEngine {
           track.effects,
           true,
           this.sendReverbInput ?? undefined,
-          this.sendDelayInput ?? undefined
+          this.sendDelayInput ?? undefined,
+          project.bpm
         );
         this.channels.set(track.id, ch);
       } else {
-        applyTrackEffects(this.ctx!, ch, track.effects);
+        applyTrackEffects(this.ctx!, ch, track.effects, project.bpm);
       }
     });
 
-    // Pass 2: Route child tracks into their parent group track's FX input (or master bus)
+    // Pass 2: Route each track output target (Master, Group, or another Track) + Track-to-Track Sends
     project.tracks.forEach((track) => {
       const ch = this.channels.get(track.id);
       if (!ch) return;
-      const parentGroup =
-        track.type !== 'group' && track.groupId ? groupTrackMap.get(track.groupId) : undefined;
-      const parentCh = parentGroup ? this.channels.get(parentGroup.id) : undefined;
-      rerouteTrackChannel(ch, parentCh ? parentCh.input : this.masterEqLow!);
+      const targetId = getTrackPrimaryOutputTarget(track);
+      const validTarget =
+        targetId !== 'master' &&
+        trackMap.has(targetId) &&
+        !wouldCreateRoutingCycle(project.tracks, track.id, targetId)
+          ? targetId
+          : 'master';
+      const targetTrack = validTarget !== 'master' ? trackMap.get(validTarget) : undefined;
+      const targetCh = validTarget !== 'master' ? this.channels.get(validTarget) : undefined;
+      rerouteTrackChannel(ch, targetCh ? targetCh.input : this.masterEqLow!);
 
-      this.applyTrackAutomationAtBeat(track, ch, anySolo, this.playheadBeat, t, 0.02, parentGroup);
+      syncTrackExtraSends(
+        this.ctx!,
+        ch,
+        track.trackSendRoutes,
+        (id) => this.channels.get(id),
+        (id) => id !== track.id && trackMap.has(id) && !wouldCreateRoutingCycle(project.tracks, track.id, id)
+      );
+
+      this.applyTrackAutomationAtBeat(track, ch, anySolo, this.playheadBeat, t, 0.02, targetTrack);
     });
 
     // Clean up deleted tracks
@@ -464,6 +521,13 @@ class DawAudioEngine {
     });
   }
 
+  private rebuildAllTrackChannels(): void {
+    if (!this.ctx || !this.project) return;
+    this.channels.forEach((ch) => disconnectTrackChannel(ch));
+    this.channels.clear();
+    this.syncProject(this.project);
+  }
+
   private applyTrackAutomationAtBeat(
     track: Track,
     ch: TrackChannelNodes,
@@ -471,12 +535,15 @@ class DawAudioEngine {
     beat: number,
     audioTime: number,
     smooth = 0.018,
-    parentGroup?: Track
+    parentTarget?: Track
   ): void {
     const hasSoloedChild =
-      track.type === 'group' &&
-      Boolean(this.project?.tracks.some((tr) => tr.groupId === track.id && tr.solo));
-    const childAudibleBySolo = !anySolo || track.solo || Boolean(parentGroup?.solo) || hasSoloedChild;
+      Boolean(
+        this.project?.tracks.some(
+          (tr) => getTrackPrimaryOutputTarget(tr) === track.id && tr.solo
+        )
+      );
+    const childAudibleBySolo = !anySolo || track.solo || Boolean(parentTarget?.solo) || hasSoloedChild;
     const audible = !track.muted && childAudibleBySolo;
     const lanes = track.automation || [];
     const evalParam = (p: AutomationParamId): number | null =>
@@ -636,6 +703,47 @@ class DawAudioEngine {
           audioTime,
           smooth
         );
+      }
+    }
+
+    // Reverse VST automation
+    if (track.effects.reverse?.enabled) {
+      const rev = track.effects.reverse;
+      const rMix = evalParam('fx.reverse.mix');
+      const rWin = evalParam('fx.reverse.windowMs');
+      const rFb = evalParam('fx.reverse.feedback');
+      const rTone = evalParam('fx.reverse.tone');
+      const rFade = evalParam('fx.reverse.crossfade');
+
+      if (rMix !== null) {
+        const mixVal = Math.max(0, Math.min(1, normToAutoValue('fx.reverse.mix', rMix)));
+        ch.reverseDry.gain.setTargetAtTime(Math.max(0, 1 - mixVal * 0.85), audioTime, smooth);
+        ch.reverseWet.gain.setTargetAtTime(mixVal, audioTime, smooth);
+      }
+      if (rTone !== null) {
+        ch.reverseTone.frequency.setTargetAtTime(
+          Math.max(600, Math.min(18000, normToAutoValue('fx.reverse.tone', rTone))),
+          audioTime,
+          smooth
+        );
+      }
+      if (rWin !== null || rFb !== null || rFade !== null) {
+        ch.reverseDsp.update({
+          enabled: true,
+          mode: rev.mode,
+          windowMs:
+            rWin !== null
+              ? Math.max(60, Math.min(2000, normToAutoValue('fx.reverse.windowMs', rWin)))
+              : resolveReverseWindowMs(rev, this.project?.bpm ?? 120),
+          crossfade:
+            rFade !== null
+              ? Math.max(0.02, Math.min(0.5, normToAutoValue('fx.reverse.crossfade', rFade)))
+              : rev.crossfade,
+          feedback:
+            rFb !== null
+              ? Math.max(0, Math.min(0.84, normToAutoValue('fx.reverse.feedback', rFb)))
+              : rev.feedback,
+        });
       }
     }
   }
@@ -1088,8 +1196,105 @@ class DawAudioEngine {
     };
   }
 
+  public async loadAudioBytes(
+    bytes: Uint8Array,
+    options?: { audioId?: string; mimeType?: string }
+  ): Promise<{
+    audioId: string;
+    durationSec: number;
+    peaks: number[];
+  }> {
+    const ctx = this.ensureContext();
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const decoded = await ctx.decodeAudioData(copy.buffer.slice(0));
+    const audioId =
+      options?.audioId || `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    this.audioBuffers.set(audioId, decoded);
+    const blob = new Blob([copy.buffer], { type: options?.mimeType || 'audio/wav' });
+    await saveAudioBlob(audioId, blob);
+    return {
+      audioId,
+      durationSec: decoded.duration,
+      peaks: computeWaveformPeaks(decoded, 420),
+    };
+  }
+
+  public ensureBuiltinSamplesLoaded(): Record<string, { durationSec: number; peaks: number[] }> {
+    const ctx = this.ensureContext();
+    const meta: Record<string, { durationSec: number; peaks: number[] }> = {};
+    const sr = ctx.sampleRate || 44100;
+    for (const spec of BUILTIN_SAMPLE_SPECS) {
+      let buf = this.audioBuffers.get(spec.id);
+      if (!buf) {
+        const mono = spec.render(sr);
+        buf = ctx.createBuffer(1, mono.length, sr);
+        buf.copyToChannel(mono as Float32Array<ArrayBuffer>, 0);
+        this.audioBuffers.set(spec.id, buf);
+      }
+      meta[spec.id] = {
+        durationSec: buf.duration,
+        peaks: computeWaveformPeaks(buf, 180),
+      };
+    }
+    this.builtinSamplesRegistered = true;
+    return meta;
+  }
+
+  public isBuiltinSamplesReady(): boolean {
+    return this.builtinSamplesRegistered;
+  }
+
+  public previewSampleBuffer(audioId: string): boolean {
+    this.stopPreviewSample();
+    const buf = this.audioBuffers.get(audioId);
+    if (!buf) return false;
+    const ctx = this.ensureContext();
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const g = ctx.createGain();
+    g.gain.value = 0.85;
+    src.connect(g);
+    g.connect(this.masterEqLow || ctx.destination);
+    src.onended = () => {
+      if (this.previewSource === src) {
+        this.previewSource = null;
+        this.previewGain = null;
+      }
+    };
+    src.start();
+    this.previewSource = src;
+    this.previewGain = g;
+    return true;
+  }
+
+  public stopPreviewSample(): void {
+    if (this.previewSource) {
+      try {
+        this.previewSource.stop();
+        this.previewSource.disconnect();
+      } catch {
+        // ignore
+      }
+      this.previewSource = null;
+    }
+    if (this.previewGain) {
+      try {
+        this.previewGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.previewGain = null;
+    }
+  }
+
   public async restoreAudioBuffer(audioId: string): Promise<boolean> {
     if (this.audioBuffers.has(audioId)) return true;
+    const builtinSpec = BUILTIN_SAMPLE_SPECS.find((s) => s.id === audioId);
+    if (builtinSpec) {
+      this.ensureBuiltinSamplesLoaded();
+      return this.audioBuffers.has(audioId);
+    }
     const blob = await loadAudioBlob(audioId);
     if (!blob) return false;
     try {
@@ -1109,6 +1314,13 @@ class DawAudioEngine {
 
   public getAudioBuffer(audioId: string): AudioBuffer | undefined {
     return this.audioBuffers.get(audioId);
+  }
+
+  public getDspLoadEstimate(): number {
+    if (!this.ctx) return 0;
+    const voiceLoad = Math.min(40, this.liveVoices.size * 2.5);
+    const trackLoad = Math.min(35, this.channels.size * 1.4 + (this.isPlaying ? 4 : 0));
+    return Math.max(1, Math.min(98, Math.round(voiceLoad + trackLoad)));
   }
 
   public getAudioBlobForExport(audioId: string): Blob | null {
@@ -1655,6 +1867,7 @@ class DawAudioEngine {
     const tailSec = 2.0; // Allow reverb/delay tails to fade cleanly
     const totalSec = beatsToSeconds(durationBeats, project.bpm) + tailSec;
     const offline = new OfflineAudioContext(2, Math.ceil(totalSec * sampleRate), sampleRate);
+    await ensureReverseWorklet(offline);
 
     const mEqOff = project.master.eq;
     const masterEqLow = offline.createBiquadFilter();
@@ -1768,52 +1981,60 @@ class DawAudioEngine {
     }
 
     const anySolo = project.tracks.some((tr) => tr.solo);
-    const offlineGroupMap = new Map<string, Track>();
-    const offlineGroupChannels = new Map<string, TrackChannelNodes>();
+    const offlineTrackMap = new Map<string, Track>();
+    const offlineChannels = new Map<string, TrackChannelNodes>();
+    project.tracks.forEach((tr) => offlineTrackMap.set(tr.id, tr));
 
-    // Pass 1: Build group bus channels first so member tracks route through group FX
+    // Pass 1: Build all audible track/bus channels in offline context
     project.tracks.forEach((track) => {
-      if (track.type !== 'group') return;
-      offlineGroupMap.set(track.id, track);
-      const hasSoloedChild = project.tracks.some((tr) => tr.groupId === track.id && tr.solo);
-      if (track.muted || (anySolo && !track.solo && !hasSoloedChild)) return;
-      const gch = buildTrackChannel(
+      const targetId = getTrackPrimaryOutputTarget(track);
+      const parentTrack =
+        targetId !== 'master' && !wouldCreateRoutingCycle(project.tracks, track.id, targetId)
+          ? offlineTrackMap.get(targetId)
+          : undefined;
+      const hasSoloedChild = project.tracks.some(
+        (tr) => getTrackPrimaryOutputTarget(tr) === track.id && tr.solo
+      );
+      if (track.muted) return;
+      if (parentTrack?.muted) return;
+      if (anySolo && !track.solo && !parentTrack?.solo && !hasSoloedChild) return;
+
+      const ch = buildTrackChannel(
         offline,
         masterEqLow,
         track.effects,
         false,
         offlineSendRevIn,
-        offlineSendDlyIn
-      );
-      gch.fader.gain.value = track.volume;
-      gch.panner.pan.value = track.pan;
-      gch.autoFilter.frequency.value = 20000;
-      gch.sendReverb.gain.value = track.sends?.reverb?.enabled ? track.sends.reverb.amount : 0;
-      gch.sendDelay.gain.value = track.sends?.delay?.enabled ? track.sends.delay.amount : 0;
-      offlineGroupChannels.set(track.id, gch);
-    });
-
-    project.tracks.forEach((track) => {
-      if (track.type === 'group') return;
-      const parentGroup = track.groupId ? offlineGroupMap.get(track.groupId) : undefined;
-      if (parentGroup && parentGroup.muted) return;
-      if (track.muted) return;
-      if (anySolo && !track.solo && !parentGroup?.solo) return;
-      if (parentGroup && !offlineGroupChannels.has(parentGroup.id)) return;
-      const destNode = parentGroup ? offlineGroupChannels.get(parentGroup.id)!.input : masterEqLow;
-      const ch = buildTrackChannel(
-        offline,
-        destNode,
-        track.effects,
-        false,
-        offlineSendRevIn,
-        offlineSendDlyIn
+        offlineSendDlyIn,
+        project.bpm
       );
       ch.fader.gain.value = track.volume;
       ch.panner.pan.value = track.pan;
       ch.autoFilter.frequency.value = 20000;
       ch.sendReverb.gain.value = track.sends?.reverb?.enabled ? track.sends.reverb.amount : 0;
       ch.sendDelay.gain.value = track.sends?.delay?.enabled ? track.sends.delay.amount : 0;
+      offlineChannels.set(track.id, ch);
+    });
+
+    // Pass 2: Connect primary track outputs, track-to-track sends, offline automation & clips
+    project.tracks.forEach((track) => {
+      const ch = offlineChannels.get(track.id);
+      if (!ch) return;
+
+      const targetId = getTrackPrimaryOutputTarget(track);
+      const validTarget =
+        targetId !== 'master' && !wouldCreateRoutingCycle(project.tracks, track.id, targetId)
+          ? offlineChannels.get(targetId)
+          : undefined;
+      rerouteTrackChannel(ch, validTarget ? validTarget.input : masterEqLow);
+
+      syncTrackExtraSends(
+        offline,
+        ch,
+        track.trackSendRoutes,
+        (id) => offlineChannels.get(id),
+        (id) => id !== track.id && offlineChannels.has(id) && !wouldCreateRoutingCycle(project.tracks, track.id, id)
+      );
 
       // Schedule offline automation curves sample-accurately across the export range
       const scheduleOfflineParam = (

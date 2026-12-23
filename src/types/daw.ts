@@ -72,7 +72,7 @@ export interface DelayEffect {
   mix: number; // 0..1
 }
 
-export type EffectSlotId = 'eq' | 'drive' | 'compressor' | 'delay' | 'reverb';
+export type EffectSlotId = 'eq' | 'drive' | 'compressor' | 'delay' | 'reverb' | 'reverse';
 export type MasterEffectSlotId = 'eq' | 'compressor' | 'reverb';
 
 export interface ReverbEffect {
@@ -88,12 +88,28 @@ export interface ReverbEffect {
   presetName?: string;
 }
 
+export type ReverseMode = 'reverse' | 'pingpong' | 'swell';
+export type ReverseSyncDivision = 'free' | '1/16' | '1/8' | '1/4' | '1/2' | '1bar';
+
+export interface ReverseEffect {
+  enabled: boolean;
+  mode: ReverseMode;
+  windowMs: number; // 80..2000 ms (when syncDivision === 'free')
+  syncDivision: ReverseSyncDivision;
+  crossfade: number; // 0.02..0.5
+  feedback: number; // 0..0.82
+  tone: number; // Hz 600..18000
+  mix: number; // 0..1
+  presetName?: string;
+}
+
 export interface TrackEffects {
   eq: EQEffect;
   drive: DriveEffect;
   compressor: CompressorEffect;
   delay: DelayEffect;
   reverb: ReverbEffect;
+  reverse?: ReverseEffect;
   chain?: EffectSlotId[]; // ordered list of inserted FX slots (empty = 0 FX)
 }
 
@@ -181,7 +197,12 @@ export type AutomationParamId =
   | 'fx.reverb.mix'
   | 'fx.reverb.preDelay'
   | 'fx.reverb.damping'
-  | 'fx.reverb.lowCut';
+  | 'fx.reverb.lowCut'
+  | 'fx.reverse.mix'
+  | 'fx.reverse.windowMs'
+  | 'fx.reverse.feedback'
+  | 'fx.reverse.tone'
+  | 'fx.reverse.crossfade';
 
 export interface AutomationPoint {
   id: string;
@@ -194,6 +215,12 @@ export interface AutomationLane {
   param: AutomationParamId;
   enabled: boolean;
   points: AutomationPoint[];
+}
+
+export interface TrackRouteSend {
+  targetTrackId: string;
+  amount: number; // 0..1
+  enabled: boolean;
 }
 
 export interface Track {
@@ -211,10 +238,28 @@ export interface Track {
   instrument: InstrumentParams;
   effects: TrackEffects;
   sends?: TrackSends;
+  trackSendRoutes?: TrackRouteSend[]; // arbitrary track-to-track signal sends
+  inputBus?: string; // 'default' | 'in-1' | 'in-2' | 'in-1-2' | 'midi-all'
+  outputTarget?: string; // 'master' or any track id (synced with groupId when routing to a group)
   automation?: AutomationLane[];
   clips: TimelineClip[];
   groupId?: string | null; // parent group track id for bus routing & FX
   collapsed?: boolean; // when type === 'group', hides member tracks in arrangement
+}
+
+export type SampleCategory = 'Drums' | 'SFX' | 'Guitar' | 'Beats' | 'User';
+
+export interface HexaSampleItem {
+  id: string;
+  name: string;
+  category: SampleCategory;
+  source: 'builtin' | 'user';
+  audioId?: string;
+  filePath?: string;
+  durationSec: number;
+  bpm?: number;
+  missing?: boolean;
+  addedAt?: number;
 }
 
 export interface MasterEffects {

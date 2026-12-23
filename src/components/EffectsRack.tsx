@@ -11,10 +11,13 @@ import {
   MasterEffectSlotId,
   MasterEffects,
   ReverbEffect,
+  ReverseEffect,
+  ReverseMode,
+  ReverseSyncDivision,
   Track,
   TrackEffects,
 } from '../types/daw';
-import { createDefaultEffects, createDefaultMasterEffects } from '../data/presets';
+import { createDefaultEffects, createDefaultMasterEffects, createDefaultReverseEffect } from '../data/presets';
 import { audioEngine } from '../audio/engine';
 import { Knob } from './Knob';
 import { UserPresetButton } from './UserPresetButton';
@@ -39,6 +42,7 @@ const TRACK_FX_MENU: { id: EffectSlotId; label: string; desc: string; color: str
   { id: 'compressor', label: 'Compressor', desc: 'Dynamics + live GR meter', color: '#34b37e' },
   { id: 'delay', label: 'Echo Delay', desc: 'Filtered feedback taps', color: '#5b8af0' },
   { id: 'reverb', label: 'Room Reverb', desc: 'Detailed algorithmic space', color: '#8b7be8' },
+  { id: 'reverse', label: 'Reverse FX', desc: 'Backward grain & tape swell', color: '#d475a2' },
 ];
 
 const MASTER_FX_MENU: { id: MasterEffectSlotId; label: string; desc: string; color: string }[] = [
@@ -2007,6 +2011,332 @@ const DetailedReverbModule: React.FC<DetailedReverbModuleProps> = ({
   );
 };
 
+const REVERSE_PRESETS: { name: string; patch: Partial<ReverseEffect> }[] = [
+  {
+    name: 'Backspin Quarter',
+    patch: { presetName: 'Backspin Quarter', mode: 'reverse', syncDivision: '1/4', windowMs: 500, crossfade: 0.16, feedback: 0.22, tone: 12000, mix: 0.5 },
+  },
+  {
+    name: 'Lush Tape Swell',
+    patch: { presetName: 'Lush Tape Swell', mode: 'swell', syncDivision: '1/2', windowMs: 900, crossfade: 0.42, feedback: 0.46, tone: 6400, mix: 0.65 },
+  },
+  {
+    name: 'Ping-Pong Glitch',
+    patch: { presetName: 'Ping-Pong Glitch', mode: 'pingpong', syncDivision: '1/8', windowMs: 250, crossfade: 0.09, feedback: 0.38, tone: 14500, mix: 0.58 },
+  },
+  {
+    name: 'Ambient Cloud',
+    patch: { presetName: 'Ambient Cloud', mode: 'swell', syncDivision: '1bar', windowMs: 1400, crossfade: 0.48, feedback: 0.62, tone: 4200, mix: 0.72 },
+  },
+];
+
+const ReverseGrainViz: React.FC<{
+  reverse: ReverseEffect;
+  color: string;
+}> = ({ reverse, color }) => {
+  const width = 260;
+  const height = 54;
+  const bars = 26;
+  const activeColor = '#d475a2';
+  const strokeColor = reverse.enabled ? color || activeColor : 'var(--text-muted)';
+
+  return (
+    <div
+      className="relative rounded border overflow-hidden select-none"
+      style={{
+        height,
+        backgroundColor: 'var(--bg-sunken)',
+        borderColor: 'var(--border-subtle)',
+      }}
+    >
+      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-full block">
+        <line x1={0} y1={height / 2} x2={width} y2={height / 2} stroke="var(--border-subtle)" strokeWidth={0.8} />
+        {Array.from({ length: bars }, (_, idx) => {
+          const p = idx / (bars - 1);
+          const x = 10 + p * (width - 20);
+          // Reverse envelope profile
+          const fade = Math.max(0.05, Math.min(0.48, reverse.crossfade));
+          let env = 1;
+          if (reverse.mode === 'swell') {
+            env = Math.pow(p, 1.75) * (p > 1 - Math.max(0.06, fade) ? (1 - p) / Math.max(0.06, fade) : 1);
+          } else {
+            if (p < fade) env = 0.5 * (1 - Math.cos((Math.PI * p) / fade));
+            else if (p > 1 - fade) env = 0.5 * (1 - Math.cos((Math.PI * (1 - p)) / fade));
+          }
+          const bounceMod = reverse.mode === 'pingpong' ? (idx % 2 === 0 ? 1 : 0.62) : 1;
+          const amp = (4 + env * 19 * bounceMod) * (0.35 + reverse.mix * 0.65);
+          return (
+            <line
+              key={idx}
+              x1={x}
+              y1={height / 2 - amp}
+              x2={x}
+              y2={height / 2 + amp}
+              stroke={strokeColor}
+              strokeWidth={4}
+              strokeLinecap="round"
+              opacity={reverse.enabled ? 0.25 + env * 0.72 : 0.28}
+            />
+          );
+        })}
+        {/* Backward play arrow indicator */}
+        <path
+          d={`M ${width - 14} 11 L 14 11 M 20 7 L 13 11 L 20 15`}
+          fill="none"
+          stroke={strokeColor}
+          strokeWidth={1.4}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          opacity={reverse.enabled ? 0.85 : 0.35}
+        />
+      </svg>
+      <div
+        className="absolute bottom-1 right-1.5 font-mono text-[8.5px] uppercase tracking-wider pointer-events-none"
+        style={{ color: 'var(--text-muted)' }}
+      >
+        {reverse.mode === 'pingpong' ? 'PING-PONG REV' : reverse.mode === 'swell' ? 'SWELL ENV' : 'BACKWARD GRAIN'}
+      </div>
+    </div>
+  );
+};
+
+interface ReverseModuleProps {
+  reverse: ReverseEffect;
+  accentColor: string;
+  automatedParams?: Set<AutomationParamId>;
+  onAddAutomation?: (param: AutomationParamId, currentNorm: number) => void;
+  onChange: (patch: Partial<ReverseEffect>) => void;
+  onRemove: () => void;
+}
+
+const ReverseModule: React.FC<ReverseModuleProps> = ({
+  reverse,
+  accentColor,
+  automatedParams,
+  onAddAutomation,
+  onChange,
+  onRemove,
+}) => {
+  const update = (patch: Partial<ReverseEffect>) =>
+    onChange({ ...patch, presetName: patch.presetName ?? 'Custom' });
+
+  return (
+    <div
+      className="relative flex flex-col justify-between p-2.5 rounded-lg border shrink-0 overflow-hidden w-[332px]"
+      style={{
+        backgroundColor: 'var(--bg-surface)',
+        borderColor: reverse.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
+      }}
+    >
+      <div
+        className="absolute inset-x-0 top-0 h-[2px]"
+        style={{ backgroundColor: accentColor, opacity: reverse.enabled ? 0.9 : 0.15 }}
+      />
+
+      {/* Header */}
+      <div className="flex items-center justify-between gap-1.5">
+        <span className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+          Reverse FX
+        </span>
+        <div className="flex items-center gap-1 shrink-0">
+          <select
+            value={reverse.presetName || 'Custom'}
+            onChange={(e) => {
+              const found = REVERSE_PRESETS.find((p) => p.name === e.target.value);
+              if (found) onChange(found.patch);
+            }}
+            className="rounded border px-1.5 py-0.5 text-[10px] font-mono outline-none cursor-pointer"
+            style={{
+              backgroundColor: 'var(--bg-sunken)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+            aria-label="Reverse Preset"
+          >
+            {REVERSE_PRESETS.map((p) => (
+              <option key={p.name} value={p.name} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                {p.name}
+              </option>
+            ))}
+            <option value="Custom" style={{ backgroundColor: 'var(--bg-surface)' }}>
+              Custom
+            </option>
+          </select>
+
+          <UserPresetButton<ReverseEffect>
+            scope="effect"
+            category="reverse"
+            label="Save"
+            accent={accentColor}
+            compact
+            getCurrentData={() => ({ ...reverse })}
+            onLoadData={(data) => onChange({ ...data })}
+          />
+
+          <button
+            onClick={() => onChange({ enabled: !reverse.enabled })}
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold transition-colors cursor-pointer"
+            style={{
+              backgroundColor: reverse.enabled ? `color-mix(in srgb, ${accentColor} 18%, transparent)` : 'var(--bg-sunken)',
+              color: reverse.enabled ? accentColor : 'var(--text-muted)',
+            }}
+            title={`${reverse.enabled ? 'Bypass' : 'Enable'} Reverse FX`}
+          >
+            <Power size={10} />
+            <span>{reverse.enabled ? 'On' : 'Off'}</span>
+          </button>
+
+          <button
+            onClick={onRemove}
+            className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+            title="Remove Reverse FX"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      </div>
+
+      {/* Mode & Tempo Sync Strip */}
+      <div className="flex items-center justify-between gap-1.5 my-1">
+        <div
+          className="flex items-center p-0.5 rounded border text-[9.5px] font-medium"
+          style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)' }}
+        >
+          {(
+            [
+              { id: 'reverse', label: 'Reverse' },
+              { id: 'pingpong', label: 'Ping-Pong' },
+              { id: 'swell', label: 'Swell' },
+            ] as { id: ReverseMode; label: string }[]
+          ).map((m) => (
+            <button
+              key={m.id}
+              onClick={() => update({ mode: m.id })}
+              className="px-1.5 py-0.5 rounded cursor-pointer transition-colors"
+              style={{
+                backgroundColor: reverse.mode === m.id ? 'var(--bg-elevated)' : 'transparent',
+                color: reverse.mode === m.id ? accentColor : 'var(--text-muted)',
+              }}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+
+        <select
+          value={reverse.syncDivision}
+          onChange={(e) => update({ syncDivision: e.target.value as ReverseSyncDivision })}
+          className="rounded border px-1.5 py-0.5 text-[10px] font-mono outline-none cursor-pointer"
+          style={{
+            backgroundColor: 'var(--bg-sunken)',
+            borderColor: 'var(--border-subtle)',
+            color: reverse.syncDivision === 'free' ? 'var(--text-secondary)' : accentColor,
+          }}
+          title="Tempo sync division for grain window"
+          aria-label="Reverse sync division"
+        >
+          <option value="free" style={{ backgroundColor: 'var(--bg-surface)' }}>Free ms</option>
+          <option value="1/16" style={{ backgroundColor: 'var(--bg-surface)' }}>Sync 1/16</option>
+          <option value="1/8" style={{ backgroundColor: 'var(--bg-surface)' }}>Sync 1/8</option>
+          <option value="1/4" style={{ backgroundColor: 'var(--bg-surface)' }}>Sync 1/4</option>
+          <option value="1/2" style={{ backgroundColor: 'var(--bg-surface)' }}>Sync 1/2</option>
+          <option value="1bar" style={{ backgroundColor: 'var(--bg-surface)' }}>Sync 1 Bar</option>
+        </select>
+      </div>
+
+      {/* Grain Envelope Preview */}
+      <div className="mb-1.5">
+        <ReverseGrainViz reverse={reverse} color={accentColor} />
+      </div>
+
+      {/* 5 Customizable Knobs */}
+      <div className="flex items-center justify-between gap-1">
+        <Knob
+          label="Grain"
+          value={reverse.windowMs}
+          min={80}
+          max={2000}
+          step={10}
+          size={32}
+          defaultValue={500}
+          disabled={!reverse.enabled || reverse.syncDivision !== 'free'}
+          color={accentColor}
+          formatValue={(v) => (reverse.syncDivision === 'free' ? `${Math.round(v)}ms` : reverse.syncDivision)}
+          onChange={(windowMs) => update({ windowMs })}
+          automationParam="fx.reverse.windowMs"
+          hasAutomation={automatedParams?.has('fx.reverse.windowMs')}
+          onAddAutomation={onAddAutomation}
+        />
+        <Knob
+          label="Smooth"
+          value={reverse.crossfade}
+          min={0.02}
+          max={0.5}
+          step={0.01}
+          size={32}
+          defaultValue={0.18}
+          disabled={!reverse.enabled}
+          color={accentColor}
+          formatValue={(v) => `${Math.round((v / 0.5) * 100)}%`}
+          onChange={(crossfade) => update({ crossfade })}
+          automationParam="fx.reverse.crossfade"
+          hasAutomation={automatedParams?.has('fx.reverse.crossfade')}
+          onAddAutomation={onAddAutomation}
+        />
+        <Knob
+          label="Fdbk"
+          value={reverse.feedback}
+          min={0}
+          max={0.82}
+          step={0.01}
+          size={32}
+          defaultValue={0.22}
+          disabled={!reverse.enabled}
+          color={accentColor}
+          formatValue={(v) => `${Math.round(v * 100)}%`}
+          onChange={(feedback) => update({ feedback })}
+          automationParam="fx.reverse.feedback"
+          hasAutomation={automatedParams?.has('fx.reverse.feedback')}
+          onAddAutomation={onAddAutomation}
+        />
+        <Knob
+          label="Tone"
+          value={reverse.tone}
+          min={600}
+          max={18000}
+          step={100}
+          size={32}
+          defaultValue={12000}
+          disabled={!reverse.enabled}
+          color={accentColor}
+          formatValue={(v) => formatHz(v)}
+          onChange={(tone) => update({ tone })}
+          automationParam="fx.reverse.tone"
+          hasAutomation={automatedParams?.has('fx.reverse.tone')}
+          onAddAutomation={onAddAutomation}
+        />
+        <Knob
+          label="Mix"
+          value={reverse.mix}
+          min={0}
+          max={1}
+          step={0.01}
+          size={32}
+          defaultValue={0.48}
+          disabled={!reverse.enabled}
+          color={accentColor}
+          formatValue={(v) => `${Math.round(v * 100)}%`}
+          onChange={(mix) => update({ mix })}
+          automationParam="fx.reverse.mix"
+          hasAutomation={automatedParams?.has('fx.reverse.mix')}
+          onAddAutomation={onAddAutomation}
+        />
+      </div>
+    </div>
+  );
+};
+
 export const EffectsRack: React.FC<EffectsRackProps> = ({
   target,
   track,
@@ -2058,20 +2388,22 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   const insertTrackFx = (slot: EffectSlotId) => {
     if (!track || !fx) return;
     const nextChain = trackChain.includes(slot) ? trackChain : [...trackChain, slot];
+    const currentSlot = slot === 'reverse' ? fx.reverse ?? createDefaultReverseEffect() : fx[slot];
     onUpdateTrackEffects(track.id, {
       ...fx,
       chain: nextChain,
-      [slot]: { ...fx[slot], enabled: true },
+      [slot]: { ...currentSlot, enabled: true },
     });
   };
 
   const removeTrackFx = (slot: EffectSlotId) => {
     if (!track || !fx) return;
     const nextChain = trackChain.filter((id) => id !== slot);
+    const currentSlot = slot === 'reverse' ? fx.reverse ?? createDefaultReverseEffect() : fx[slot];
     onUpdateTrackEffects(track.id, {
       ...fx,
       chain: nextChain,
-      [slot]: { ...fx[slot], enabled: false },
+      [slot]: { ...currentSlot, enabled: false },
     });
   };
 
@@ -2101,7 +2433,8 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
       rawId === 'drive' ||
       rawId === 'compressor' ||
       rawId === 'delay' ||
-      rawId === 'reverb'
+      rawId === 'reverb' ||
+      rawId === 'reverse'
     ) {
       insertTrackFx(rawId);
     }
@@ -2427,6 +2760,25 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
             />
           </div>
         </div>
+      );
+    }
+    if (slot === 'reverse') {
+      const revData = fx.reverse ?? createDefaultReverseEffect();
+      return (
+        <ReverseModule
+          key="reverse"
+          reverse={revData}
+          accentColor={trackColor}
+          automatedParams={automatedParams}
+          onAddAutomation={handleTrackAuto}
+          onChange={(patch) =>
+            onUpdateTrackEffects(track.id, {
+              ...fx,
+              reverse: { ...revData, ...patch },
+            })
+          }
+          onRemove={() => removeTrackFx('reverse')}
+        />
       );
     }
     return (

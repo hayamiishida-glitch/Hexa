@@ -1,8 +1,10 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, systemPreferences } = require('electron');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { createUpdater } = require('./updater.cjs');
 const { createStorageManager } = require('./storage.cjs');
+const { createPluginManager } = require('./plugins.cjs');
 
 app.setName('Hexa');
 // Allow Web Audio playback and previews without gesture blocks in the desktop app.
@@ -11,8 +13,48 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 let mainWindow = null;
 let updater = null;
 let storageManager = null;
+let pluginManager = null;
 let allowForceClose = false;
 const isMac = process.platform === 'darwin';
+
+let prevCpuTotals = null;
+function sampleCpuTotals() {
+  const cpus = os.cpus();
+  let idle = 0;
+  let total = 0;
+  for (const cpu of cpus) {
+    const t = cpu.times;
+    idle += t.idle;
+    total += t.user + t.nice + t.sys + t.idle + t.irq;
+  }
+  return { idle, total };
+}
+
+function getSystemStats() {
+  const now = sampleCpuTotals();
+  let systemCpuPercent = 0;
+  if (prevCpuTotals) {
+    const idleDelta = Math.max(0, now.idle - prevCpuTotals.idle);
+    const totalDelta = Math.max(1, now.total - prevCpuTotals.total);
+    systemCpuPercent = Math.round(((totalDelta - idleDelta) / totalDelta) * 100);
+  } else {
+    systemCpuPercent = Math.min(100, Math.round(process.getCPUUsage().percentCPUUsage * 10));
+  }
+  prevCpuTotals = now;
+
+  const totalMemBytes = os.totalmem();
+  const freeMemBytes = os.freemem();
+  const usedMemBytes = Math.max(0, totalMemBytes - freeMemBytes);
+  const appRssBytes = process.memoryUsage().rss;
+
+  return {
+    cpuPercent: Math.max(0, Math.min(100, systemCpuPercent)),
+    ramUsedMB: Math.round(usedMemBytes / (1024 * 1024)),
+    ramTotalMB: Math.round(totalMemBytes / (1024 * 1024)),
+    ramPercent: totalMemBytes > 0 ? Math.round((usedMemBytes / totalMemBytes) * 100) : 0,
+    appMemoryMB: Math.round(appRssBytes / (1024 * 1024)),
+  };
+}
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) {
@@ -272,6 +314,21 @@ if (hasSingleInstanceLock) {
     ipcMain.handle('hexa-storage:reset-folders', () => storageManager.resetFolders());
     ipcMain.handle('hexa-storage:open-folder', (_event, kind) => storageManager.openFolder(kind));
     ipcMain.handle('hexa-storage:clear-cache', () => storageManager.clearCache());
+    ipcMain.handle('hexa-storage:list-samples', () => storageManager.listSamples());
+    ipcMain.handle('hexa-storage:save-samples', (_event, items) => storageManager.saveSamples(items));
+    ipcMain.handle('hexa-storage:read-audio-file', (_event, filePath) => storageManager.readAudioFile(filePath));
+    ipcMain.handle('hexa-storage:pick-audio-files', () => storageManager.pickAudioFiles());
+    ipcMain.handle('hexa-storage:relocate-sample', (_event, name) => storageManager.relocateSample(name));
+
+    pluginManager = createPluginManager();
+    ipcMain.handle('hexa-plugins:get-state', () => pluginManager.getState());
+    ipcMain.handle('hexa-plugins:scan', () => pluginManager.scanPlugins());
+    ipcMain.handle('hexa-plugins:set-formats', (_event, formats) => pluginManager.setFormats(formats));
+    ipcMain.handle('hexa-plugins:add-folder', () => pluginManager.addCustomFolder(() => mainWindow));
+    ipcMain.handle('hexa-plugins:remove-folder', (_event, folderPath) => pluginManager.removeCustomFolder(folderPath));
+    ipcMain.handle('hexa-plugins:toggle-plugin', (_event, id, enabled) => pluginManager.togglePluginEnabled(id, enabled));
+
+    ipcMain.handle('hexa-system:get-stats', () => getSystemStats());
 
     updater = createUpdater({ getMainWindow: () => mainWindow });
 

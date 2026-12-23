@@ -52,11 +52,11 @@ export const AutomationLaneView: React.FC<AutomationLaneViewProps> = ({
     const relY = clientY - rect.top - padY;
     return Math.max(0, Math.min(1, 1 - relY / usableH));
   };
-  const beatFromClientX = (clientX: number) => {
+  const beatFromClientX = (clientX: number, ignoreSnap = false) => {
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) return 0;
     const raw = (clientX - rect.left) / Math.max(1, pxPerBeat);
-    return Math.max(0, snapValue(raw, snapBeats));
+    return Math.max(0, ignoreSnap ? raw : snapValue(raw, snapBeats));
   };
 
   const sorted = [...lane.points].sort((a, b) => a.beat - b.beat);
@@ -86,7 +86,7 @@ export const AutomationLaneView: React.FC<AutomationLaneViewProps> = ({
   const handleBackgroundPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     e.stopPropagation();
-    const beat = beatFromClientX(e.clientX);
+    const beat = beatFromClientX(e.clientX, e.altKey);
     const value = normFromClientY(e.clientY);
     const existing = sorted.find((p) => Math.abs(p.beat - beat) < 0.08);
     if (existing) {
@@ -123,7 +123,7 @@ export const AutomationLaneView: React.FC<AutomationLaneViewProps> = ({
 
     if (dragRef.current) {
       e.stopPropagation();
-      const beat = beatFromClientX(e.clientX);
+      const beat = beatFromClientX(e.clientX, e.altKey);
       const value = normFromClientY(e.clientY);
       const pid = dragRef.current.pointId;
       dragRef.current.moved = true;

@@ -444,16 +444,141 @@ function createStorageManager({ getMainWindow }) {
     return { ok: true, removed, config: getResolvedConfig() };
   }
 
+  function getSamplesIndexPath() {
+    const { presetsDir } = getResolvedConfig();
+    return path.join(path.dirname(presetsDir), 'hexa-samples.json');
+  }
+
+  function isAudioFilePath(filePath) {
+    const lower = String(filePath || '').toLowerCase();
+    return /\.(wav|mp3|ogg|flac|aac|m4a|aiff|aif|webm|opus)$/i.test(lower);
+  }
+
+  function listSamples() {
+    const idxPath = getSamplesIndexPath();
+    try {
+      if (!fs.existsSync(idxPath)) return [];
+      const parsed = JSON.parse(fs.readFileSync(idxPath, 'utf8'));
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((item) => item && typeof item.id === 'string' && typeof item.name === 'string')
+        .map((item) => {
+          const hasPath = typeof item.filePath === 'string' && item.filePath.trim().length > 0;
+          const exists = hasPath ? fs.existsSync(item.filePath) : false;
+          return {
+            ...item,
+            missing: hasPath ? !exists : Boolean(item.missing),
+          };
+        });
+    } catch {
+      return [];
+    }
+  }
+
+  function saveSamples(items) {
+    if (!Array.isArray(items)) return { ok: false, error: 'Invalid sample list.' };
+    const idxPath = getSamplesIndexPath();
+    try {
+      ensureDir(path.dirname(idxPath));
+      const clean = items.map((item) => ({
+        id: String(item.id),
+        name: String(item.name),
+        category: String(item.category || 'User'),
+        source: item.source === 'builtin' ? 'builtin' : 'user',
+        filePath: typeof item.filePath === 'string' ? item.filePath : undefined,
+        durationSec: typeof item.durationSec === 'number' ? item.durationSec : 0,
+        bpm: typeof item.bpm === 'number' ? item.bpm : undefined,
+        addedAt: typeof item.addedAt === 'number' ? item.addedAt : Date.now(),
+      }));
+      fs.writeFileSync(idxPath, JSON.stringify(clean, null, 2), 'utf8');
+      return { ok: true, samples: listSamples() };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Failed to save sample index.' };
+    }
+  }
+
+  function readAudioFile(filePath) {
+    if (!filePath || typeof filePath !== 'string') {
+      return { ok: false, missing: true, error: 'No file path provided.' };
+    }
+    const resolved = path.resolve(filePath);
+    if (!fs.existsSync(resolved)) {
+      return { ok: false, missing: true, error: 'Audio file is missing on disk.' };
+    }
+    if (!isAudioFilePath(resolved)) {
+      return { ok: false, error: 'Unsupported audio file extension.' };
+    }
+    try {
+      const stat = fs.statSync(resolved);
+      if (stat.size > 150 * 1024 * 1024) {
+        return { ok: false, error: 'Audio file exceeds 150 MB limit.' };
+      }
+      const buf = fs.readFileSync(resolved);
+      return {
+        ok: true,
+        name: path.basename(resolved).replace(/\.[^.]+$/, ''),
+        fileName: path.basename(resolved),
+        filePath: resolved,
+        bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+      };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Failed to read audio file.' };
+    }
+  }
+
+  async function pickAudioFiles() {
+    const win = getMainWindow();
+    const res = await dialog.showOpenDialog(win || undefined, {
+      title: 'Add Audio Samples to Hexa Library',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        {
+          name: 'Audio Files',
+          extensions: ['wav', 'mp3', 'ogg', 'flac', 'aac', 'm4a', 'aiff', 'aif', 'webm', 'opus'],
+        },
+      ],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return { ok: false, canceled: true, files: [] };
+    }
+    const files = [];
+    for (const fp of res.filePaths) {
+      const loaded = readAudioFile(fp);
+      if (loaded.ok) files.push(loaded);
+    }
+    return { ok: true, files };
+  }
+
+  async function relocateSample(sampleName) {
+    const win = getMainWindow();
+    const res = await dialog.showOpenDialog(win || undefined, {
+      title: `Relocate Missing Sample: ${sampleName || 'Audio File'}`,
+      properties: ['openFile'],
+      filters: [
+        {
+          name: 'Audio Files',
+          extensions: ['wav', 'mp3', 'ogg', 'flac', 'aac', 'm4a', 'aiff', 'aif', 'webm', 'opus'],
+        },
+      ],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return { ok: false, canceled: true };
+    }
+    return readAudioFile(res.filePaths[0]);
+  }
+
   function scanStartup() {
     const cfg = getResolvedConfig();
     const projects = listProjects();
     const presets = listPresets();
+    const samples = listSamples();
     return {
       ok: true,
       version: app.getVersion(),
       config: cfg,
       projectCount: projects.length,
       presetCount: presets.length,
+      sampleCount: samples.length,
       cacheBytes: cfg.stats.cache.totalBytes,
     };
   }
@@ -471,6 +596,11 @@ function createStorageManager({ getMainWindow }) {
     resetFolders,
     openFolder,
     clearCache,
+    listSamples,
+    saveSamples,
+    readAudioFile,
+    pickAudioFiles,
+    relocateSample,
     scanStartup,
   };
 }

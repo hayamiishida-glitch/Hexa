@@ -1,20 +1,14 @@
 # Hexa
 
-Hexa is a lightweight, customizable Digital Audio Workstation built on a single clean **TypeScript + React + Electron** codebase so the exact same app ships seamlessly as standalone offline installers for **Windows** and **macOS**.
+Hexa is a lightweight, customizable Digital Audio Workstation built on a single clean **TypeScript + React + Electron** codebase packaged as a standalone offline installer for **Windows**.
 
 ## Download & Install
 
-Pre-built standalone installers are generated automatically by GitHub Actions (all assets, audio engine, and fonts are bundled inside—no internet required after install):
+Pre-built standalone installers are generated and published automatically to **Releases** by GitHub Actions (all assets, audio engine, and fonts are bundled inside—no internet required after install):
 
-- **Windows (x64)** — `Hexa-v0.1.0-alpha.1-windows-x64-setup.exe` (wizard installer for `C:\Program Files\Hexa`, Start Menu & Desktop shortcuts, `.dawproject` association, uninstaller)
-- **macOS (Apple Silicon & Intel)** — `Hexa-v0.1.0-alpha.1-mac-arm64.dmg` / `Hexa-v0.1.0-alpha.1-mac-x64.dmg` (drag Hexa to Applications)
+- **Windows (x64)** — `Hexa-v0.2.0-alpha.1-windows-x64-setup.exe` (wizard installer for `C:\Program Files\Hexa`, Start Menu & Desktop shortcuts, `.dawproject` association, uninstaller)
 
-Download from **Actions** → latest **Hexa Desktop Release Build** → **Artifacts**, or from **Releases** after pushing a version tag:
-
-```bash
-git tag v0.1.0-alpha.1
-git push origin v0.1.0-alpha.1
-```
+Every push to `main`/`master` or version tag (`v*`) builds the Windows installer and publishes or updates the corresponding GitHub Release automatically.
 
 ## Features
 
@@ -33,9 +27,9 @@ git push origin v0.1.0-alpha.1
 ## Repository Layout
 
 - `src/` — Complete Hexa UI, audio engine, instruments, effects, and offline bundled fonts
-- `electron/` — Minimal native desktop wrapper (single-instance lock, window controls, macOS menu, mic permissions) and app icons (`icons/icon.ico`, `icons/icon.png`)
-- `electron-builder.yml` — Unified Windows + macOS standalone installer config
-- `.github/workflows/hexa-alpha-release.yml` — Automated parallel Windows + macOS release pipeline
+- `electron/` — Minimal native desktop wrapper (single-instance lock, window controls, storage manager, mic permissions) and app icons (`icons/icon.ico`, `icons/icon.png`)
+- `electron-builder.yml` — Windows standalone installer config
+- `.github/workflows/hexa-alpha-release.yml` — Automated Windows build & GitHub Release pipeline
 
 ## Local Development & Building
 
@@ -49,10 +43,8 @@ npm run dev
 # Install desktop packager (once)
 npm install --no-save electron electron-builder
 
-# Build standalone installers
+# Build standalone Windows installer
 npm run dist:win   # Windows .exe setup installer
-npm run dist:mac   # macOS .dmg installers (arm64 + x64)
-npm run dist:all   # Both platforms
 ```
 
 ## Code Signing Policy

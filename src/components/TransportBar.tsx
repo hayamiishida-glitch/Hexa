@@ -9,18 +9,20 @@ import {
   SlidersHorizontal,
   Download,
   FolderOpen,
-  PanelBottom,
-  PanelLeft,
   Music2,
   Plus,
   ChevronDown,
   RefreshCw,
   Home,
   Save,
+  Keyboard,
+  Cpu,
+  HardDrive,
 } from 'lucide-react';
 import { ProjectData, ScaleId, WorkspacePreferences } from '../types/daw';
 import { beatsToSeconds, formatBarBeatTick, formatTimeMMSS, NOTE_NAMES } from '../utils/music';
 import { formatKeyName, getKeyAtBeat, SCALE_DEFINITIONS } from '../utils/theory';
+import { DetectedMidiDevice } from '../utils/midiControllers';
 
 const MetronomeIcon: React.FC<{ size?: number; active?: boolean }> = ({ size = 14, active }) => (
   <svg
@@ -57,6 +59,10 @@ interface TransportBarProps {
   isRecording: boolean;
   playheadBeat: number;
   isMaximized?: boolean;
+  cpuPercent?: number;
+  ramUsedMB?: number;
+  ramTotalMB?: number;
+  midiDevices?: DetectedMidiDevice[];
   onWindowClose?: () => void;
   onWindowMinimize?: () => void;
   onWindowMaximize?: () => void;
@@ -70,9 +76,9 @@ interface TransportBarProps {
   onKeyChange?: (root: number, scale: ScaleId) => void;
   onAddKeyChangeAtPlayhead?: (root: number, scale: ScaleId) => void;
   onProjectNameChange: (name: string) => void;
-  onToggleBottomDock: () => void;
-  onToggleBrowser: () => void;
   onOpenCustomize: () => void;
+  onOpenMidiPrefs?: () => void;
+  onOpenShortcuts?: () => void;
   onOpenUpdates?: () => void;
   updateAvailable?: boolean;
   appVersion?: string;
@@ -90,6 +96,10 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   isRecording,
   playheadBeat,
   isMaximized = false,
+  cpuPercent = 0,
+  ramUsedMB = 0,
+  ramTotalMB = 0,
+  midiDevices = [],
   onWindowClose,
   onWindowMinimize,
   onWindowMaximize,
@@ -103,9 +113,9 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onKeyChange,
   onAddKeyChangeAtPlayhead,
   onProjectNameChange,
-  onToggleBottomDock,
-  onToggleBrowser,
   onOpenCustomize,
+  onOpenMidiPrefs,
+  onOpenShortcuts,
   onOpenUpdates,
   updateAvailable = false,
   appVersion,
@@ -266,28 +276,16 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             aria-expanded={showHexaMenu}
             title="Hexa menu — Project & Export"
           >
-            {/* Geometric Hexa Logo Mark */}
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path
-                d="M12 2L20.66 7V17L12 22L3.34 17V7L12 2Z"
-                fill="color-mix(in srgb, var(--accent) 18%, transparent)"
-                stroke="var(--accent)"
-                strokeWidth="1.9"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M12 6.8L16.5 9.4V14.6L12 17.2L7.5 14.6V9.4L12 6.8Z"
-                fill="var(--accent)"
-                fillOpacity="0.88"
-              />
-              <path
-                d="M9.6 12H10.9L11.7 9.8L12.6 14.2L13.4 11.4L14.4 12"
-                stroke="var(--accent-contrast)"
-                strokeWidth="1.35"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
+            {/* Hexa Logo Mark */}
+            <img
+              src="./assets/aistudio/centered_logo_icon_482c1a72.png"
+              alt=""
+              aria-hidden="true"
+              width={20}
+              height={20}
+              draggable={false}
+              className="w-5 h-5 rounded-[5px] object-cover shrink-0 border border-white/10"
+            />
             <span
               className="text-[15px] font-bold tracking-tight whitespace-nowrap"
               style={{ color: 'var(--text-primary)' }}
@@ -767,34 +765,84 @@ export const TransportBar: React.FC<TransportBarProps> = ({
         </div>
       </div>
 
-      {/* Right Zone: Layout toggles */}
+      {/* Right Zone: Real-time System CPU, RAM, Connected MIDI Controller & Shortcuts */}
       <div className="flex items-center gap-1.5 shrink-0">
-        <button
-          onClick={onToggleBrowser}
-          className="p-1.5 rounded border transition-colors cursor-pointer"
-          title="Toggle Side bar"
-          aria-label="Toggle Side bar"
+        {/* Live CPU & RAM meter */}
+        <div
+          className="hidden md:flex items-center gap-2 px-2 py-1 rounded-md border font-mono text-[10.5px] tabular-nums"
           style={{
-            backgroundColor: prefs.showBrowser ? 'var(--accent-soft)' : 'transparent',
-            borderColor: prefs.showBrowser ? 'var(--accent)' : 'transparent',
-            color: prefs.showBrowser ? 'var(--accent)' : 'var(--text-secondary)',
+            backgroundColor: 'var(--bg-sunken)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-secondary)',
           }}
+          title={`CPU / DSP load: ${cpuPercent.toFixed(0)}%${ramUsedMB > 0 ? ` · RAM: ${ramUsedMB >= 1024 ? `${(ramUsedMB / 1024).toFixed(1)} GB` : `${ramUsedMB} MB`}${ramTotalMB > 0 ? ` / ${(ramTotalMB / 1024).toFixed(0)} GB` : ''}` : ''}`}
         >
-          <PanelLeft size={15} />
-        </button>
-        <button
-          onClick={onToggleBottomDock}
-          className="p-1.5 rounded border transition-colors cursor-pointer"
-          title="Toggle bottom studio dock"
-          aria-label="Toggle bottom dock"
-          style={{
-            backgroundColor: prefs.showBottomDock ? 'var(--accent-soft)' : 'transparent',
-            borderColor: prefs.showBottomDock ? 'var(--accent)' : 'transparent',
-            color: prefs.showBottomDock ? 'var(--accent)' : 'var(--text-secondary)',
-          }}
-        >
-          <PanelBottom size={15} />
-        </button>
+          <span className="flex items-center gap-1" style={{ color: cpuPercent > 75 ? '#f06a71' : 'var(--text-secondary)' }}>
+            <Cpu size={11} style={{ color: cpuPercent > 75 ? '#f06a71' : 'var(--accent)' }} />
+            <span>{Math.round(cpuPercent)}%</span>
+          </span>
+          {ramUsedMB > 0 && (
+            <>
+              <span className="h-3 w-px" style={{ backgroundColor: 'var(--border-subtle)' }} />
+              <span className="flex items-center gap-1">
+                <HardDrive size={11} style={{ color: 'var(--text-muted)' }} />
+                <span>
+                  {ramUsedMB >= 1024 ? `${(ramUsedMB / 1024).toFixed(1)}G` : `${ramUsedMB}M`}
+                </span>
+              </span>
+            </>
+          )}
+        </div>
+
+        {/* Connected MIDI Controller indicator */}
+        {(() => {
+          const midiInputs = midiDevices.filter((d) => d.direction === 'input' && d.state === 'connected');
+          const primary = midiInputs[0];
+          return (
+            <button
+              type="button"
+              onClick={onOpenMidiPrefs ?? onOpenCustomize}
+              className="flex items-center gap-1.5 px-2 py-1 rounded-md border text-[10.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] transition-colors max-w-[155px]"
+              style={{
+                backgroundColor: primary ? 'var(--accent-soft)' : 'var(--bg-sunken)',
+                borderColor: primary ? 'var(--accent)' : 'var(--border-subtle)',
+                color: primary ? 'var(--text-primary)' : 'var(--text-muted)',
+              }}
+              title={
+                primary
+                  ? `Connected MIDI: ${midiInputs.map((d) => d.name).join(', ')} (Click for MIDI compatibility & settings)`
+                  : 'No MIDI controller connected (Click to view supported MIDI controllers)'
+              }
+            >
+              <Keyboard size={12} style={{ color: primary ? 'var(--accent)' : 'var(--text-muted)' }} className="shrink-0" />
+              <span className="truncate">
+                {primary
+                  ? midiInputs.length > 1
+                    ? `${primary.name} +${midiInputs.length - 1}`
+                    : primary.name
+                  : 'No MIDI'}
+              </span>
+            </button>
+          );
+        })()}
+
+        {/* Shortcuts Reference modal button */}
+        {onOpenShortcuts && (
+          <button
+            type="button"
+            onClick={onOpenShortcuts}
+            className="flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-mono font-semibold cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+            style={{
+              backgroundColor: 'var(--bg-sunken)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+            title="Keyboard & Mouse Shortcuts (Shift+?)"
+            aria-label="Keyboard shortcuts"
+          >
+            <span>?</span>
+          </button>
+        )}
       </div>
     </header>
   );

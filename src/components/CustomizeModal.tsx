@@ -15,17 +15,39 @@ import {
   FolderOpen,
   HardDrive,
   Trash2,
+  Puzzle,
+  Keyboard,
+  FolderPlus,
+  Search,
+  Radio,
 } from 'lucide-react';
 import { AccentId, DensityId, ThemeId, WorkspacePreferences } from '../types/daw';
 import { DEFAULT_PREFERENCES } from '../data/starterProject';
 import { audioEngine, AudioHardwareInfo } from '../audio/engine';
+import {
+  DetectedMidiDevice,
+  MIDI_CONTROLLER_COMPATIBILITY_LIST,
+  MidiNoteEvent,
+  midiManager,
+} from '../utils/midiControllers';
 
-export type PrefTab = 'general' | 'appearance' | 'audio' | 'storage' | 'updates';
+export type PrefTab =
+  | 'general'
+  | 'appearance'
+  | 'audio'
+  | 'plugins'
+  | 'midi'
+  | 'storage'
+  | 'updates';
 
 interface CustomizeModalProps {
   prefs: WorkspacePreferences;
   initialTab?: PrefTab;
   updateState?: HexaUpdateState | null;
+  pluginsState?: HexaPluginsState | null;
+  midiDevices?: DetectedMidiDevice[];
+  lastMidiEvent?: MidiNoteEvent | null;
+  onPluginsStateChange?: (next: HexaPluginsState) => void;
   onCheckUpdates?: () => void;
   onDownloadUpdate?: () => void;
   onInstallUpdate?: () => void;
@@ -97,6 +119,10 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   prefs,
   initialTab = 'general',
   updateState = null,
+  pluginsState: propPluginsState = null,
+  midiDevices: propMidiDevices = [],
+  lastMidiEvent = null,
+  onPluginsStateChange,
   onCheckUpdates,
   onDownloadUpdate,
   onInstallUpdate,
@@ -114,6 +140,28 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   const [storageCfg, setStorageCfg] = useState<HexaStorageConfig | null>(null);
   const [storageMsg, setStorageMsg] = useState<string | null>(null);
   const [storageBusy, setStorageBusy] = useState<string | null>(null);
+  const [localPluginsState, setLocalPluginsState] = useState<HexaPluginsState | null>(propPluginsState);
+  const [pluginBusy, setPluginBusy] = useState(false);
+  const [pluginSearch, setPluginSearch] = useState('');
+  const [midiSearch, setMidiSearch] = useState('');
+  const [localMidiDevices, setLocalMidiDevices] = useState<DetectedMidiDevice[]>(propMidiDevices);
+
+  const pluginsState = propPluginsState ?? localPluginsState;
+  const setPlugins = useCallback(
+    (next: HexaPluginsState) => {
+      setLocalPluginsState(next);
+      onPluginsStateChange?.(next);
+    },
+    [onPluginsStateChange]
+  );
+
+  useEffect(() => {
+    if (propPluginsState) setLocalPluginsState(propPluginsState);
+  }, [propPluginsState]);
+
+  useEffect(() => {
+    if (propMidiDevices.length > 0) setLocalMidiDevices(propMidiDevices);
+  }, [propMidiDevices]);
 
   useEffect(() => {
     if (updateState?.githubRepo !== undefined) {
@@ -124,6 +172,21 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   useEffect(() => {
     if (tab !== 'storage' || !window.hexaStorage) return;
     window.hexaStorage.getConfig().then(setStorageCfg).catch(() => {});
+  }, [tab]);
+
+  useEffect(() => {
+    if (tab !== 'plugins' || !window.hexaPlugins) return;
+    window.hexaPlugins.getState().then(setPlugins).catch(() => {});
+  }, [tab, setPlugins]);
+
+  useEffect(() => {
+    if (tab !== 'midi') return;
+    let unsub: (() => void) | undefined;
+    midiManager.init().then(() => {
+      setLocalMidiDevices(midiManager.getDevices());
+      unsub = midiManager.subscribeDevices(setLocalMidiDevices);
+    }).catch(() => {});
+    return () => unsub?.();
   }, [tab]);
 
   const refreshDevices = useCallback(async (requestPermission = false) => {
@@ -171,7 +234,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-xl border shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
+        className="w-full max-w-2xl rounded-xl border shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
@@ -198,7 +261,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
 
         {/* Tabs */}
         <div
-          className="flex items-center gap-1 px-3 pt-2.5 pb-2 border-b shrink-0"
+          className="flex items-center gap-1 px-3 pt-2.5 pb-2 border-b shrink-0 overflow-x-auto"
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
         >
           {(
@@ -206,6 +269,8 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
               { id: 'general', label: 'General', icon: Sliders },
               { id: 'appearance', label: 'Appearance', icon: Palette },
               { id: 'audio', label: 'Audio', icon: Volume2 },
+              { id: 'plugins', label: 'Plugins', icon: Puzzle },
+              { id: 'midi', label: 'MIDI', icon: Keyboard },
               { id: 'storage', label: 'Storage', icon: HardDrive },
               { id: 'updates', label: 'Updates', icon: Download },
             ] as const
@@ -219,7 +284,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
               <button
                 key={item.id}
                 onClick={() => setTab(item.id)}
-                className="relative flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium cursor-pointer transition-colors"
+                className="relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0"
                 style={{
                   backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
                   color: active ? 'var(--text-primary)' : 'var(--text-muted)',
@@ -622,6 +687,492 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                     ))}
                   </select>
                 </label>
+              </div>
+            </div>
+          )}
+
+          {tab === 'plugins' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    VST / Plugin Scanner
+                  </div>
+                  <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    Scans system plugin directories, app dependencies, and custom folders for VST3, VST2, AU, and AAX.
+                  </div>
+                </div>
+                {window.hexaPlugins && (
+                  <button
+                    type="button"
+                    disabled={pluginBusy}
+                    onClick={async () => {
+                      if (!window.hexaPlugins) return;
+                      setPluginBusy(true);
+                      try {
+                        const res = await window.hexaPlugins.scan();
+                        if (res?.state) setPlugins(res.state);
+                      } finally {
+                        setPluginBusy(false);
+                      }
+                    }}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11.5px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                    style={{
+                      backgroundColor: 'var(--accent)',
+                      color: 'var(--accent-contrast)',
+                    }}
+                  >
+                    <RefreshCw size={12} className={pluginBusy ? 'animate-spin' : ''} />
+                    <span>{pluginBusy ? 'Scanning…' : 'Scan Plugins'}</span>
+                  </button>
+                )}
+              </div>
+
+              {!window.hexaPlugins ? (
+                <div
+                  className="p-4 rounded-lg border text-[12px] space-y-2"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    Desktop Plugin Scanner Ready in Hexa Desktop
+                  </div>
+                  <p className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                    Local disk scanning for VST2 (.dll / .vst), VST3 (.vst3), AU (.component), and AAX (.aaxplugin) runs
+                    in the installed Hexa desktop app. All built-in Hexa Instruments and FX (including Reverse FX) are
+                    active in every mode.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {/* Format Toggles */}
+                  <div
+                    className="p-3 rounded-lg border space-y-2"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      Enabled Plugin Formats
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {(
+                        [
+                          { key: 'vst3', label: 'VST3', ext: '.vst3' },
+                          { key: 'vst2', label: 'VST2', ext: '.dll / .vst' },
+                          { key: 'au', label: 'AU', ext: '.component' },
+                          { key: 'aax', label: 'AAX', ext: '.aaxplugin' },
+                        ] as const
+                      ).map((fmt) => {
+                        const checked = pluginsState?.enabledFormats?.[fmt.key] ?? true;
+                        return (
+                          <label
+                            key={fmt.key}
+                            className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-md border cursor-pointer"
+                            style={{
+                              backgroundColor: checked ? 'var(--accent-soft)' : 'var(--bg-sunken)',
+                              borderColor: checked ? 'var(--accent)' : 'var(--border-subtle)',
+                            }}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                {fmt.label}
+                              </div>
+                              <div className="text-[9.5px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                                {fmt.ext}
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={pluginBusy}
+                              onChange={async (e) => {
+                                if (!window.hexaPlugins) return;
+                                setPluginBusy(true);
+                                try {
+                                  const res = await window.hexaPlugins.setFormats({
+                                    [fmt.key]: e.target.checked,
+                                  });
+                                  if (res?.state) setPlugins(res.state);
+                                } finally {
+                                  setPluginBusy(false);
+                                }
+                              }}
+                              className="accent-[var(--accent)]"
+                            />
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Custom Locations */}
+                  <div
+                    className="p-3 rounded-lg border space-y-2.5"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        Custom Plugin Locations
+                      </span>
+                      <button
+                        type="button"
+                        disabled={pluginBusy}
+                        onClick={async () => {
+                          if (!window.hexaPlugins) return;
+                          setPluginBusy(true);
+                          try {
+                            const res = await window.hexaPlugins.addFolder();
+                            if (res?.state) setPlugins(res.state);
+                          } finally {
+                            setPluginBusy(false);
+                          }
+                        }}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        <FolderPlus size={12} style={{ color: 'var(--accent)' }} />
+                        <span>Add Folder…</span>
+                      </button>
+                    </div>
+
+                    {(pluginsState?.customLocations ?? []).length === 0 ? (
+                      <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        No custom VST folders added yet. Click “Add Folder…” to include any custom plugin directory.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {pluginsState?.customLocations.map((loc) => (
+                          <div
+                            key={loc.path}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border text-[11px] font-mono"
+                            style={{
+                              backgroundColor: 'var(--bg-sunken)',
+                              borderColor: 'var(--border-subtle)',
+                              color: loc.exists ? 'var(--text-secondary)' : '#e09f3e',
+                            }}
+                          >
+                            <span className="truncate">{loc.path}</span>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!window.hexaPlugins) return;
+                                setPluginBusy(true);
+                                try {
+                                  const res = await window.hexaPlugins.removeFolder(loc.path);
+                                  if (res?.state) setPlugins(res.state);
+                                } finally {
+                                  setPluginBusy(false);
+                                }
+                              }}
+                              className="p-0.5 rounded hover:bg-[rgba(239,75,83,0.16)] cursor-pointer shrink-0"
+                              style={{ color: '#f06a71' }}
+                              title="Remove custom folder"
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* System & Dependency Locations */}
+                    <details className="pt-1">
+                      <summary
+                        className="text-[10.5px] font-medium cursor-pointer select-none"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        Standard OS &amp; Dependency Paths ({(pluginsState?.standardLocations ?? []).filter((l) => l.exists).length} active)
+                      </summary>
+                      <div className="mt-2 space-y-1 max-h-28 overflow-y-auto">
+                        {(pluginsState?.standardLocations ?? []).map((loc) => (
+                          <div
+                            key={loc.path}
+                            className="flex items-center justify-between gap-2 px-2 py-1 rounded text-[10px] font-mono"
+                            style={{
+                              backgroundColor: 'var(--bg-sunken)',
+                              color: loc.exists ? 'var(--text-secondary)' : 'var(--text-muted)',
+                              opacity: loc.exists ? 1 : 0.6,
+                            }}
+                          >
+                            <span className="truncate">{loc.path}</span>
+                            <span className="shrink-0">
+                              {loc.formats.join('/')} · {loc.exists ? 'Found' : 'Missing'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  </div>
+
+                  {/* Discovered Plugins List */}
+                  <div
+                    className="p-3 rounded-lg border space-y-2.5"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        Discovered Plugins ({pluginsState?.plugins.length ?? 0})
+                      </span>
+                      <div
+                        className="flex items-center gap-1.5 px-2 py-1 rounded border w-44"
+                        style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)' }}
+                      >
+                        <Search size={11} style={{ color: 'var(--text-muted)' }} />
+                        <input
+                          value={pluginSearch}
+                          onChange={(e) => setPluginSearch(e.target.value)}
+                          placeholder="Filter plugins…"
+                          className="w-full bg-transparent text-[11px] outline-none"
+                          style={{ color: 'var(--text-primary)' }}
+                        />
+                      </div>
+                    </div>
+
+                    {(() => {
+                      const q = pluginSearch.trim().toLowerCase();
+                      const filtered = (pluginsState?.plugins ?? []).filter(
+                        (p) =>
+                          !q ||
+                          p.name.toLowerCase().includes(q) ||
+                          p.vendor.toLowerCase().includes(q) ||
+                          p.format.toLowerCase().includes(q)
+                      );
+                      if (filtered.length === 0) {
+                        return (
+                          <div className="text-[11px] py-3 text-center" style={{ color: 'var(--text-muted)' }}>
+                            {(pluginsState?.plugins.length ?? 0) === 0
+                              ? 'No external plugins found yet. Click “Scan Plugins” or add your custom VST folder.'
+                              : 'No discovered plugins match your filter.'}
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
+                          {filtered.map((plug) => (
+                            <label
+                              key={plug.id}
+                              className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-sunken)',
+                                borderColor: plug.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
+                                opacity: plug.enabled ? 1 : 0.6,
+                              }}
+                              title={plug.filePath}
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className="px-1 py-0.5 rounded font-mono text-[9px] font-bold"
+                                    style={{
+                                      backgroundColor: 'var(--accent-soft)',
+                                      color: 'var(--accent)',
+                                    }}
+                                  >
+                                    {plug.format}
+                                  </span>
+                                  <span className="text-[11.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                                    {plug.name}
+                                  </span>
+                                </div>
+                                <div className="text-[10px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                                  {plug.vendor} · {plug.filePath}
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={plug.enabled}
+                                onChange={async (e) => {
+                                  if (!window.hexaPlugins) return;
+                                  const res = await window.hexaPlugins.togglePlugin(plug.id, e.target.checked);
+                                  if (res?.state) setPlugins(res.state);
+                                }}
+                                className="accent-[var(--accent)] shrink-0"
+                              />
+                            </label>
+                          ))}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {tab === 'midi' && (
+            <div className="space-y-4">
+              {/* Connected Controllers */}
+              <div
+                className="p-3 rounded-lg border space-y-2.5"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      Connected MIDI Controllers
+                    </div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                      Plug in any class-compliant USB MIDI keyboard or pad controller to play &amp; record live.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      midiManager.init().then(() => setLocalMidiDevices(midiManager.getDevices())).catch(() => {});
+                    }}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <RefreshCw size={11} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                {lastMidiEvent && (
+                  <div
+                    className="flex items-center justify-between px-2.5 py-1.5 rounded border font-mono text-[10.5px]"
+                    style={{
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Radio size={11} style={{ color: 'var(--accent)' }} />
+                      <span>Last Signal: {lastMidiEvent.deviceName}</span>
+                    </span>
+                    <span>
+                      {lastMidiEvent.type === 'cc'
+                        ? `CC #${lastMidiEvent.ccNumber} = ${Math.round((lastMidiEvent.ccValue ?? 0) * 127)}`
+                        : `${lastMidiEvent.type.toUpperCase()} Note ${lastMidiEvent.note} · Vel ${Math.round(lastMidiEvent.velocity * 127)}`}
+                    </span>
+                  </div>
+                )}
+
+                {(() => {
+                  const inputs = (propMidiDevices.length ? propMidiDevices : localMidiDevices).filter(
+                    (d) => d.direction === 'input'
+                  );
+                  if (inputs.length === 0) {
+                    return (
+                      <div
+                        className="px-3 py-3 rounded border text-[11.5px]"
+                        style={{
+                          backgroundColor: 'var(--bg-sunken)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        No external MIDI controller detected right now. You can also play notes using your computer
+                        keyboard (<span className="font-mono">A–;</span>) or click keys in the Instrument tab.
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="space-y-1.5">
+                      {inputs.map((dev) => (
+                        <div
+                          key={dev.id}
+                          className="p-2.5 rounded border space-y-1"
+                          style={{
+                            backgroundColor: 'var(--bg-sunken)',
+                            borderColor: dev.state === 'connected' ? 'var(--accent)' : 'var(--border-subtle)',
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[12px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                              {dev.name}
+                            </span>
+                            <span
+                              className="px-1.5 py-0.5 rounded font-mono text-[9.5px] font-semibold shrink-0"
+                              style={{
+                                backgroundColor: 'var(--accent-soft)',
+                                color: 'var(--accent)',
+                              }}
+                            >
+                              {dev.matchedProfile ? dev.matchedProfile.compatibility : 'USB MIDI Ready'}
+                            </span>
+                          </div>
+                          {dev.matchedProfile && (
+                            <div className="text-[10.5px]" style={{ color: 'var(--text-secondary)' }}>
+                              {dev.matchedProfile.setupTip}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* Supported / Recommended Controllers Compatibility Guide */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    Compatible MIDI Controllers Reference
+                  </div>
+                  <div
+                    className="flex items-center gap-1.5 px-2 py-1 rounded border w-44"
+                    style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <Search size={11} style={{ color: 'var(--text-muted)' }} />
+                    <input
+                      value={midiSearch}
+                      onChange={(e) => setMidiSearch(e.target.value)}
+                      placeholder="Search brand / model…"
+                      className="w-full bg-transparent text-[11px] outline-none"
+                      style={{ color: 'var(--text-primary)' }}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {MIDI_CONTROLLER_COMPATIBILITY_LIST.filter((c) => {
+                    const q = midiSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      c.brand.toLowerCase().includes(q) ||
+                      c.model.toLowerCase().includes(q) ||
+                      c.formFactor.toLowerCase().includes(q)
+                    );
+                  }).map((ctrl) => (
+                    <div
+                      key={ctrl.id}
+                      className="p-2.5 rounded-lg border space-y-1.5"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                            {ctrl.brand} · {ctrl.model}
+                          </div>
+                          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            {ctrl.formFactor}
+                          </div>
+                        </div>
+                        <span
+                          className="px-1.5 py-0.5 rounded font-mono text-[9px] shrink-0"
+                          style={{ backgroundColor: 'var(--bg-sunken)', color: 'var(--accent)' }}
+                        >
+                          {ctrl.compatibility}
+                        </span>
+                      </div>
+                      <div className="text-[10px] leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                        {ctrl.setupTip}
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
           )}

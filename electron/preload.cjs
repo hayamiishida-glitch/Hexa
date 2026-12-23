@@ -33,6 +33,24 @@ contextBridge.exposeInMainWorld('hexaStorage', {
   resetFolders: () => ipcRenderer.invoke('hexa-storage:reset-folders'),
   openFolder: (kind) => ipcRenderer.invoke('hexa-storage:open-folder', kind),
   clearCache: () => ipcRenderer.invoke('hexa-storage:clear-cache'),
+  listSamples: () => ipcRenderer.invoke('hexa-storage:list-samples'),
+  saveSamples: (items) => ipcRenderer.invoke('hexa-storage:save-samples', items),
+  readAudioFile: (filePath) => ipcRenderer.invoke('hexa-storage:read-audio-file', filePath),
+  pickAudioFiles: () => ipcRenderer.invoke('hexa-storage:pick-audio-files'),
+  relocateSample: (name) => ipcRenderer.invoke('hexa-storage:relocate-sample', name),
+});
+
+contextBridge.exposeInMainWorld('hexaPlugins', {
+  getState: () => ipcRenderer.invoke('hexa-plugins:get-state'),
+  scan: () => ipcRenderer.invoke('hexa-plugins:scan'),
+  setFormats: (formats) => ipcRenderer.invoke('hexa-plugins:set-formats', formats),
+  addFolder: () => ipcRenderer.invoke('hexa-plugins:add-folder'),
+  removeFolder: (folderPath) => ipcRenderer.invoke('hexa-plugins:remove-folder', folderPath),
+  togglePlugin: (id, enabled) => ipcRenderer.invoke('hexa-plugins:toggle-plugin', id, enabled),
+});
+
+contextBridge.exposeInMainWorld('hexaSystem', {
+  getStats: () => ipcRenderer.invoke('hexa-system:get-stats'),
 });
 
 contextBridge.exposeInMainWorld('hexaUpdater', {

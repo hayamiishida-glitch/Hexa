@@ -111,20 +111,14 @@ export const StartupPage: React.FC<StartupPageProps> = ({
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex items-center gap-3">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path
-              d="M12 2L20.66 7V17L12 22L3.34 17V7L12 2Z"
-              fill="color-mix(in srgb, var(--accent) 18%, transparent)"
-              stroke="var(--accent)"
-              strokeWidth="1.8"
-              strokeLinejoin="round"
-            />
-            <path
-              d="M12 6.8L16.5 9.4V14.6L12 17.2L7.5 14.6V9.4L12 6.8Z"
-              fill="var(--accent)"
-              fillOpacity="0.9"
-            />
-          </svg>
+          <img
+            src="./assets/aistudio/centered_logo_icon_482c1a72.png"
+            alt="Hexa Studio"
+            width={28}
+            height={28}
+            draggable={false}
+            className="w-7 h-7 rounded-[7px] object-cover shrink-0 border border-white/10"
+          />
           <span className="text-[16px] font-bold tracking-tight">Hexa Studio</span>
           <span className="font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
             v{appVersion}

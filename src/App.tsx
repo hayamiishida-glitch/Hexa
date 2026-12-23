@@ -4,16 +4,28 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Sliders, Piano, AudioLines, LayoutGrid, ChevronDown } from 'lucide-react';
+import {
+  Sliders,
+  Piano,
+  AudioLines,
+  LayoutGrid,
+  ChevronDown,
+  ChevronUp,
+  ChevronLeft,
+  ChevronRight,
+} from 'lucide-react';
 import {
   AutomationLane,
   AutomationParamId,
   DockTab,
+  HexaSampleItem,
   InstrumentKind,
   InstrumentParams,
   KeyChangeMarker,
   MasterEffects,
+  MidiNote,
   ProjectData,
+  SampleCategory,
   ScaleId,
   SendBuses,
   TimelineClip,
@@ -36,7 +48,13 @@ import {
   INSTRUMENT_LABELS,
   INSTRUMENT_PRESETS,
 } from './data/presets';
-import { PIANO_KEY_BINDINGS, secondsToBeats, uid } from './utils/music';
+import {
+  computeWaveformPeaks,
+  PIANO_KEY_BINDINGS,
+  secondsToBeats,
+  snapValue,
+  uid,
+} from './utils/music';
 import {
   classifyDragTransfer,
   classifyDroppedFile,
@@ -60,6 +78,8 @@ import {
   saveProjectToLibrary,
   saveProjectToStorage,
 } from './utils/storage';
+import { DetectedMidiDevice, MidiNoteEvent, midiManager } from './utils/midiControllers';
+import { getBuiltinSampleCatalog } from './utils/builtinSamples';
 import { audioEngine, MeterSnapshot } from './audio/engine';
 import { TransportBar } from './components/TransportBar';
 import { BrowserPanel } from './components/BrowserPanel';
@@ -74,10 +94,21 @@ import { ExportModal } from './components/ExportModal';
 import { ProjectModal } from './components/ProjectModal';
 import { SplashScreen } from './components/SplashScreen';
 import { StartupPage } from './components/StartupPage';
+import { ShortcutsModal } from './components/ShortcutsModal';
 
 const APP_VERSION_FALLBACK = '0.2.0-alpha.1';
 const MIN_BOTTOM_DOCK_HEIGHT = 348;
 const MAX_BOTTOM_DOCK_HEIGHT = 600;
+const USER_SAMPLES_STORAGE_KEY = 'hexa_user_samples_v1';
+
+function inferSampleCategory(name: string): SampleCategory {
+  const lower = name.toLowerCase();
+  if (/kick|snare|hat|clap|drum|perc|tom|rim|cym/.test(lower)) return 'Drums';
+  if (/guitar|gtr|strum|pluck|acoustic|chord/.test(lower)) return 'Guitar';
+  if (/riser|drop|fx|sfx|sweep|impact|vinyl|noise|whoosh/.test(lower)) return 'SFX';
+  if (/beat|loop|bpm|groove|break/.test(lower)) return 'Beats';
+  return 'User';
+}
 
 export default function App() {
   const [project, setProject] = useState<ProjectData>(
@@ -149,6 +180,28 @@ export default function App() {
 
   const [showCustomize, setShowCustomize] = useState(false);
   const [customizeTab, setCustomizeTab] = useState<PrefTab>('general');
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [pluginsState, setPluginsState] = useState<HexaPluginsState | null>(null);
+  const [midiDevices, setMidiDevices] = useState<DetectedMidiDevice[]>([]);
+  const [lastMidiEvent, setLastMidiEvent] = useState<MidiNoteEvent | null>(null);
+  const [systemStats, setSystemStats] = useState<{ cpuPercent: number; ramUsedMB: number; ramTotalMB: number }>({
+    cpuPercent: 0,
+    ramUsedMB: 0,
+    ramTotalMB: 0,
+  });
+  const [samples, setSamples] = useState<HexaSampleItem[]>(() => getBuiltinSampleCatalog());
+  const samplesRef = useRef<HexaSampleItem[]>(samples);
+  samplesRef.current = samples;
+  const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>([]);
+  const selectedNoteIdsRef = useRef<string[]>([]);
+  selectedNoteIdsRef.current = selectedNoteIds;
+  const [copiedNotes, setCopiedNotes] = useState<MidiNote[]>([]);
+  const copiedNotesRef = useRef<MidiNote[]>([]);
+  copiedNotesRef.current = copiedNotes;
+  const editorFocusedRef = useRef(false);
+  const relocateFileInputRef = useRef<HTMLInputElement | null>(null);
+  const relocateTargetSampleIdRef = useRef<string | null>(null);
+
   const [updateState, setUpdateState] = useState<HexaUpdateState | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
@@ -170,6 +223,8 @@ export default function App() {
   historyRef.current = history;
   const selectedTrackIdRef = useRef(selectedTrackId);
   selectedTrackIdRef.current = selectedTrackId;
+  const selectedClipIdRef = useRef(selectedClipId);
+  selectedClipIdRef.current = selectedClipId;
   const playheadRef = useRef(playheadBeat);
   playheadRef.current = playheadBeat;
   const isRecordingRef = useRef(isRecording);
@@ -267,19 +322,170 @@ export default function App() {
     }
   }, [refreshLibraryProjects, showToast]);
 
-  // Subscribe to GitHub Releases desktop updater when running inside Electron
+  // Subscribe to GitHub Releases desktop updater & VST plugin scanner when running inside Electron
   useEffect(() => {
     const bridge = window.hexaUpdater;
-    if (!bridge) return;
-    bridge.getState().then((s) => setUpdateState(s)).catch(() => {});
-    const offState = bridge.onStateChange((s) => setUpdateState(s));
-    const offOpen = bridge.onOpenUpdates(() => {
+    if (bridge) {
+      bridge.getState().then((s) => setUpdateState(s)).catch(() => {});
+    }
+    const offState = bridge?.onStateChange((s) => setUpdateState(s));
+    const offOpen = bridge?.onOpenUpdates(() => {
       setCustomizeTab('updates');
       setShowCustomize(true);
     });
+    window.hexaPlugins?.getState().then((st) => setPluginsState(st)).catch(() => {});
     return () => {
-      offState();
-      offOpen();
+      offState?.();
+      offOpen?.();
+    };
+  }, []);
+
+  // Poll real-time CPU % & RAM usage for top bar readout
+  useEffect(() => {
+    let active = true;
+    const poll = async () => {
+      if (!active) return;
+      if (window.hexaSystem?.getStats) {
+        try {
+          const st = await window.hexaSystem.getStats();
+          if (active && st) {
+            setSystemStats({
+              cpuPercent: st.cpuPercent || 0,
+              ramUsedMB: st.ramUsedMB || 0,
+              ramTotalMB: st.ramTotalMB || 0,
+            });
+            return;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const perfMem = (performance as unknown as {
+        memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number };
+      }).memory;
+      setSystemStats({
+        cpuPercent: audioEngine.getDspLoadEstimate(),
+        ramUsedMB: perfMem ? Math.round(perfMem.usedJSHeapSize / 1048576) : 0,
+        ramTotalMB: perfMem ? Math.round(perfMem.jsHeapSizeLimit / 1048576) : 0,
+      });
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1200);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  // Persist user samples catalog helper (Electron JSON + browser localStorage fallback)
+  const persistUserSamples = useCallback(async (allSamples: HexaSampleItem[]) => {
+    const userOnly = allSamples.filter((s) => s.source === 'user');
+    try {
+      localStorage.setItem(USER_SAMPLES_STORAGE_KEY, JSON.stringify(userOnly));
+    } catch {
+      // ignore quota
+    }
+    if (window.hexaStorage?.saveSamples) {
+      try {
+        await window.hexaStorage.saveSamples(
+          userOnly.map((s) => ({
+            id: s.id,
+            name: s.name,
+            category: s.category,
+            source: 'user',
+            filePath: s.filePath,
+            durationSec: s.durationSec,
+            bpm: s.bpm,
+            missing: s.missing,
+            addedAt: s.addedAt,
+          }))
+        );
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  // Initialize built-in starter samples + load remembered user samples & verify missing files
+  useEffect(() => {
+    let cancelled = false;
+    const initSamples = async () => {
+      const builtinCatalog = getBuiltinSampleCatalog();
+      let savedUser: HexaSampleItem[] = [];
+
+      if (window.hexaStorage?.listSamples) {
+        try {
+          const rows = await window.hexaStorage.listSamples();
+          savedUser = rows.map((r) => ({
+            id: r.id,
+            name: r.name,
+            category: (r.category as SampleCategory) || 'User',
+            source: 'user',
+            audioId: r.id,
+            filePath: r.filePath,
+            durationSec: r.durationSec || 1,
+            bpm: r.bpm,
+            missing: Boolean(r.missing),
+            addedAt: r.addedAt,
+          }));
+        } catch {
+          // ignore
+        }
+      } else {
+        try {
+          const raw = localStorage.getItem(USER_SAMPLES_STORAGE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw) as HexaSampleItem[];
+            if (Array.isArray(parsed)) savedUser = parsed;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!cancelled) {
+        setSamples([...savedUser, ...builtinCatalog]);
+      }
+
+      // Restore user sample audio buffers in background
+      for (const s of savedUser) {
+        if (cancelled) break;
+        if (s.filePath && window.hexaStorage?.readAudioFile && !s.missing) {
+          try {
+            const res = await window.hexaStorage.readAudioFile(s.filePath);
+            if (res.ok && res.bytes) {
+              const loaded = await audioEngine.loadAudioBytes(res.bytes, { audioId: s.audioId });
+              if (!cancelled) {
+                setSamples((prev) =>
+                  prev.map((item) =>
+                    item.id === s.id
+                      ? { ...item, durationSec: loaded.durationSec, missing: false }
+                      : item
+                  )
+                );
+              }
+            } else if (res.missing && !cancelled) {
+              setSamples((prev) =>
+                prev.map((item) => (item.id === s.id ? { ...item, missing: true } : item))
+              );
+            }
+          } catch {
+            // ignore
+          }
+        } else if (s.audioId && !window.hexaStorage) {
+          const ok = await audioEngine.restoreAudioBuffer(s.audioId);
+          if (!ok && !cancelled) {
+            setSamples((prev) =>
+              prev.map((item) => (item.id === s.id ? { ...item, missing: true } : item))
+            );
+          }
+        }
+      }
+    };
+
+    void initSamples();
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -825,35 +1031,34 @@ export default function App() {
     [mutateProject]
   );
 
-  // Optional Web MIDI hardware controller support
+  // Real Web MIDI hardware controller support + hotplug detection
   useEffect(() => {
-    const nav = navigator as Navigator & {
-      requestMIDIAccess?: () => Promise<{
-        inputs: Map<string, { onmidimessage: ((e: { data: Uint8Array | null }) => void) | null }>;
-      }>;
-    };
-    if (!nav.requestMIDIAccess) return;
-    let active = true;
-    nav
-      .requestMIDIAccess()
-      .then((access) => {
-        if (!active) return;
-        access.inputs.forEach((input) => {
-          input.onmidimessage = (ev) => {
-            if (!ev.data || ev.data.length < 3) return;
-            const [status, note, velocity] = ev.data;
-            const cmd = status & 0xf0;
-            if (cmd === 0x90 && velocity > 0) {
-              triggerNoteOn(note, velocity / 127);
-            } else if (cmd === 0x80 || (cmd === 0x90 && velocity === 0)) {
-              triggerNoteOff(note);
-            }
-          };
-        });
+    let mounted = true;
+    midiManager
+      .init()
+      .then(() => {
+        if (mounted) setMidiDevices(midiManager.getDevices());
       })
       .catch(() => {});
+
+    const unsubDevices = midiManager.subscribeDevices((devs) => {
+      if (mounted) setMidiDevices(devs);
+    });
+
+    const unsubMessages = midiManager.subscribeMessages((msg) => {
+      if (!mounted) return;
+      setLastMidiEvent(msg);
+      if (msg.type === 'noteon') {
+        triggerNoteOn(msg.note, msg.velocity);
+      } else if (msg.type === 'noteoff') {
+        triggerNoteOff(msg.note);
+      }
+    });
+
     return () => {
-      active = false;
+      mounted = false;
+      unsubDevices();
+      unsubMessages();
     };
   }, [triggerNoteOn, triggerNoteOff]);
 
@@ -1445,6 +1650,28 @@ export default function App() {
     showToast(`Copied "${clip.name}"`);
   }, [selectedClipId, selectedTrackId, showToast]);
 
+  const handleCutClip = useCallback(() => {
+    const ids = selectedClipIds.length > 0 ? selectedClipIds : selectedClipId ? [selectedClipId] : [];
+    if (ids.length === 0) {
+      showToast('Select a clip to cut');
+      return;
+    }
+    const track =
+      projectRef.current.tracks.find((t) => t.id === selectedTrackId) ||
+      projectRef.current.tracks.find((t) => t.clips.some((c) => c.id === ids[0]));
+    const clip = track?.clips.find((c) => c.id === (selectedClipId || ids[0]));
+    if (!clip) return;
+    const cloned: TimelineClip = {
+      ...clip,
+      notes: clip.notes?.map((n) => ({ ...n })),
+      peaks: clip.peaks ? [...clip.peaks] : undefined,
+    };
+    setClipboardClip(cloned);
+    clipboardClipRef.current = cloned;
+    handleDeleteClip();
+    showToast(`Cut "${clip.name}"`);
+  }, [handleDeleteClip, selectedClipId, selectedClipIds, selectedTrackId, showToast]);
+
   const handlePasteClip = useCallback(() => {
     const src = clipboardClipRef.current;
     if (!src) {
@@ -1486,8 +1713,145 @@ export default function App() {
     }));
     setSelectedTrackId(targetTrack.id);
     setSelectedClipId(pasted.id);
+    setSelectedClipIds([pasted.id]);
     showToast(`Pasted "${pasted.name}"`);
   }, [mutateProject, prefs.snapBeats, showToast]);
+
+  // MIDI Note Clipboard & Quantize Actions
+  const handleCopyNotes = useCallback(
+    (notesToCopy: MidiNote[]) => {
+      if (notesToCopy.length === 0) return;
+      const minBeat = Math.min(...notesToCopy.map((n) => n.startBeat));
+      const normalized = notesToCopy.map((n) => ({
+        ...n,
+        startBeat: Math.max(0, n.startBeat - minBeat),
+      }));
+      setCopiedNotes(normalized);
+      copiedNotesRef.current = normalized;
+      showToast(`Copied ${normalized.length} MIDI note${normalized.length === 1 ? '' : 's'}`);
+    },
+    [showToast]
+  );
+
+  const handleCutNotes = useCallback(
+    (noteIdsToCut: string[]) => {
+      const trId = selectedTrackIdRef.current;
+      const cId = selectedClipIdRef.current;
+      if (!trId || !cId || noteIdsToCut.length === 0) return;
+      const track = projectRef.current.tracks.find((t) => t.id === trId);
+      const clip = track?.clips.find((c) => c.id === cId);
+      if (!clip?.notes) return;
+      const idSet = new Set(noteIdsToCut);
+      const targetNotes = clip.notes.filter((n) => idSet.has(n.id));
+      if (targetNotes.length === 0) return;
+      handleCopyNotes(targetNotes);
+      handleUpdateClip(trId, cId, {
+        notes: clip.notes.filter((n) => !idSet.has(n.id)),
+      });
+      setSelectedNoteIds([]);
+      showToast(`Cut ${targetNotes.length} MIDI note${targetNotes.length === 1 ? '' : 's'}`);
+    },
+    [handleCopyNotes, handleUpdateClip, showToast]
+  );
+
+  const handlePasteNotes = useCallback(() => {
+    const srcNotes = copiedNotesRef.current;
+    const trId = selectedTrackIdRef.current;
+    const cId = selectedClipIdRef.current;
+    if (!srcNotes || srcNotes.length === 0) {
+      showToast('No copied MIDI notes');
+      return;
+    }
+    if (!trId || !cId) {
+      showToast('Select a MIDI/Drum clip to paste notes into');
+      return;
+    }
+    const track = projectRef.current.tracks.find((t) => t.id === trId);
+    const clip = track?.clips.find((c) => c.id === cId);
+    if (!clip || clip.type === 'audio') return;
+
+    const localPlayhead = playheadRef.current - clip.startBeat;
+    const baseOffset =
+      localPlayhead >= 0 && localPlayhead < clip.durationBeats
+        ? snapValue(localPlayhead, prefs.snapBeats > 0 ? prefs.snapBeats : 0.25)
+        : 0;
+
+    const newNotes = srcNotes.map((n) => ({
+      ...n,
+      id: uid('n'),
+      startBeat: Math.min(Math.max(0, clip.durationBeats - 0.125), baseOffset + n.startBeat),
+    }));
+    handleUpdateClip(trId, cId, {
+      notes: [...(clip.notes || []), ...newNotes],
+    });
+    setSelectedNoteIds(newNotes.map((n) => n.id));
+    showToast(`Pasted ${newNotes.length} note${newNotes.length === 1 ? '' : 's'}`);
+  }, [handleUpdateClip, prefs.snapBeats, showToast]);
+
+  const handleQuantizeAction = useCallback(() => {
+    const snapRes = prefs.snapBeats > 0 ? prefs.snapBeats : 0.25;
+    const trId = selectedTrackIdRef.current;
+    const cId = selectedClipIdRef.current;
+    const selNotes = selectedNoteIdsRef.current;
+
+    if (
+      (editorFocusedRef.current || selNotes.length > 0) &&
+      trId &&
+      cId
+    ) {
+      const tr = projectRef.current.tracks.find((t) => t.id === trId);
+      const clip = tr?.clips.find((c) => c.id === cId);
+      if (clip && clip.notes && clip.notes.length > 0) {
+        const noteSet = new Set(selNotes);
+        const onlySelected = noteSet.size > 0;
+        let count = 0;
+        const nextNotes = clip.notes.map((n) => {
+          if (onlySelected && !noteSet.has(n.id)) return n;
+          count++;
+          return {
+            ...n,
+            startBeat: Math.min(
+              Math.max(0, clip.durationBeats - 0.125),
+              snapValue(n.startBeat, snapRes)
+            ),
+          };
+        });
+        handleUpdateClip(trId, cId, { notes: nextNotes });
+        showToast(`Quantized ${count} MIDI note${count === 1 ? '' : 's'} to grid`);
+        return;
+      }
+    }
+
+    const clipIds = new Set(
+      selectedClipIds.length > 0 ? selectedClipIds : cId ? [cId] : []
+    );
+    if (clipIds.size === 0) {
+      showToast('Select clips or MIDI notes to quantize');
+      return;
+    }
+
+    mutateProject((p) => ({
+      ...p,
+      tracks: p.tracks.map((tr) => ({
+        ...tr,
+        clips: tr.clips.map((c) => {
+          if (!clipIds.has(c.id)) return c;
+          return {
+            ...c,
+            startBeat: Math.max(0, snapValue(c.startBeat, snapRes)),
+            notes: c.notes?.map((n) => ({
+              ...n,
+              startBeat: Math.min(
+                Math.max(0, c.durationBeats - 0.125),
+                snapValue(n.startBeat, snapRes)
+              ),
+            })),
+          };
+        }),
+      })),
+    }));
+    showToast(`Quantized ${clipIds.size} selected clip${clipIds.size === 1 ? '' : 's'}`);
+  }, [handleUpdateClip, mutateProject, prefs.snapBeats, selectedClipIds, showToast]);
 
   const handleQuickSave = useCallback(async () => {
     saveProjectToStorage(projectRef.current);
@@ -1695,6 +2059,282 @@ export default function App() {
       }
     },
     [mutateProject, showToast]
+  );
+
+  // Sample Library: Import, Desktop Picker, Relocate Missing, Remove, Preview & Insert
+  const handleImportSampleFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const list = Array.from(files);
+      if (list.length === 0) return;
+      const added: HexaSampleItem[] = [];
+      for (const file of list) {
+        try {
+          const decoded = await audioEngine.loadAudioFile(file);
+          const cleanName = file.name.replace(/\.[^/.]+$/, '') || 'Sample';
+          const nativePath = (file as File & { path?: string }).path;
+          added.push({
+            id: decoded.audioId,
+            name: cleanName,
+            category: inferSampleCategory(cleanName),
+            source: 'user',
+            audioId: decoded.audioId,
+            filePath: nativePath || undefined,
+            durationSec: decoded.durationSec,
+            missing: false,
+            addedAt: Date.now(),
+          });
+        } catch {
+          showToast(`Could not decode audio file "${file.name}"`);
+        }
+      }
+      if (added.length > 0) {
+        setSamples((prev) => {
+          const next = [...added, ...prev];
+          void persistUserSamples(next);
+          return next;
+        });
+        showToast(`Added ${added.length} sample${added.length === 1 ? '' : 's'} to Samples tab`);
+      }
+    },
+    [persistUserSamples, showToast]
+  );
+
+  const handlePickDesktopSamples = useCallback(async () => {
+    if (!window.hexaStorage?.pickAudioFiles) return;
+    const res = await window.hexaStorage.pickAudioFiles();
+    if (!res.ok || res.canceled || !res.files?.length) return;
+    const added: HexaSampleItem[] = [];
+    for (const f of res.files) {
+      if (!f.ok || !f.bytes) continue;
+      try {
+        const decoded = await audioEngine.loadAudioBytes(f.bytes);
+        const cleanName = f.name || 'Sample';
+        added.push({
+          id: decoded.audioId,
+          name: cleanName,
+          category: inferSampleCategory(cleanName),
+          source: 'user',
+          audioId: decoded.audioId,
+          filePath: f.filePath,
+          durationSec: decoded.durationSec,
+          missing: false,
+          addedAt: Date.now(),
+        });
+      } catch {
+        // skip unreadable file
+      }
+    }
+    if (added.length > 0) {
+      setSamples((prev) => {
+        const next = [...added, ...prev];
+        void persistUserSamples(next);
+        return next;
+      });
+      showToast(`Added ${added.length} sample${added.length === 1 ? '' : 's'} to Samples tab`);
+    }
+  }, [persistUserSamples, showToast]);
+
+  const applyRelocatedBytesToSample = useCallback(
+    async (sampleId: string, bytes: Uint8Array, nextFilePath?: string, nextName?: string) => {
+      const target = samplesRef.current.find((s) => s.id === sampleId);
+      const oldAudioId = target?.audioId || sampleId;
+      const loaded = await audioEngine.loadAudioBytes(bytes, { audioId: oldAudioId });
+      setSamples((prev) => {
+        const next = prev.map((s) =>
+          s.id === sampleId
+            ? {
+                ...s,
+                name: nextName || s.name,
+                filePath: nextFilePath ?? s.filePath,
+                audioId: loaded.audioId,
+                durationSec: loaded.durationSec,
+                missing: false,
+              }
+            : s
+        );
+        void persistUserSamples(next);
+        return next;
+      });
+      showToast(`Relocated "${target?.name || nextName || 'sample'}"`);
+    },
+    [persistUserSamples, showToast]
+  );
+
+  const handleRelocateSample = useCallback(
+    async (sampleId: string) => {
+      const sample = samplesRef.current.find((s) => s.id === sampleId);
+      if (window.hexaStorage?.relocateSample) {
+        const res = await window.hexaStorage.relocateSample(sample?.name);
+        if (!res.ok || res.canceled || !res.bytes) return;
+        await applyRelocatedBytesToSample(sampleId, res.bytes, res.filePath, res.name);
+        return;
+      }
+      relocateTargetSampleIdRef.current = sampleId;
+      relocateFileInputRef.current?.click();
+    },
+    [applyRelocatedBytesToSample]
+  );
+
+  const handleRemoveUserSample = useCallback(
+    (sampleId: string) => {
+      setSamples((prev) => {
+        const next = prev.filter((s) => s.id !== sampleId);
+        void persistUserSamples(next);
+        return next;
+      });
+    },
+    [persistUserSamples]
+  );
+
+  const ensureSampleReady = useCallback(
+    async (sample: HexaSampleItem): Promise<boolean> => {
+      const audioId = sample.audioId || sample.id;
+      if (sample.source === 'builtin') {
+        audioEngine.ensureBuiltinSamplesLoaded();
+        return audioEngine.hasAudioBuffer(audioId);
+      }
+      if (audioEngine.hasAudioBuffer(audioId)) return true;
+      if (sample.filePath && window.hexaStorage?.readAudioFile) {
+        const res = await window.hexaStorage.readAudioFile(sample.filePath);
+        if (res.ok && res.bytes) {
+          await audioEngine.loadAudioBytes(res.bytes, { audioId });
+          setSamples((prev) => {
+            const next = prev.map((s) => (s.id === sample.id ? { ...s, audioId, missing: false } : s));
+            void persistUserSamples(next);
+            return next;
+          });
+          return true;
+        }
+        setSamples((prev) => {
+          const next = prev.map((s) => (s.id === sample.id ? { ...s, missing: true } : s));
+          void persistUserSamples(next);
+          return next;
+        });
+        return false;
+      }
+      return await audioEngine.restoreAudioBuffer(audioId);
+    },
+    [persistUserSamples]
+  );
+
+  const handlePreviewSample = useCallback(
+    async (sample: HexaSampleItem) => {
+      if (sample.missing) {
+        await handleRelocateSample(sample.id);
+        return;
+      }
+      const ready = await ensureSampleReady(sample);
+      if (!ready) {
+        showToast(`"${sample.name}" file is missing — click Relocate to locate it`);
+        setSamples((prev) =>
+          prev.map((s) => (s.id === sample.id ? { ...s, missing: true } : s))
+        );
+        return;
+      }
+      audioEngine.previewSampleBuffer(sample.audioId || sample.id);
+    },
+    [ensureSampleReady, handleRelocateSample, showToast]
+  );
+
+  const handleInsertSampleToTimeline = useCallback(
+    async (sample: HexaSampleItem, targetTrackId?: string | null, startBeat?: number) => {
+      if (sample.missing) {
+        await handleRelocateSample(sample.id);
+        return;
+      }
+      const ready = await ensureSampleReady(sample);
+      if (!ready) {
+        showToast(`"${sample.name}" is missing — please relocate the audio file`);
+        return;
+      }
+      const audioId = sample.audioId || sample.id;
+      const buf = audioEngine.getAudioBuffer(audioId);
+      if (!buf) return;
+      const peaks = computeWaveformPeaks(buf, 360);
+      const durBeats = Math.max(0.5, secondsToBeats(buf.duration, projectRef.current.bpm));
+      const clipStart = Math.max(0, startBeat ?? playheadRef.current);
+
+      const resolvedTarget = targetTrackId
+        ? projectRef.current.tracks.find((t) => t.id === targetTrackId)
+        : null;
+
+      if (!resolvedTarget || resolvedTarget.type !== 'audio') {
+        const newTrackId = uid('trk');
+        const color = TRACK_COLORS[projectRef.current.tracks.length % TRACK_COLORS.length];
+        const newClip: TimelineClip = {
+          id: uid('clip'),
+          trackId: newTrackId,
+          name: sample.name,
+          type: 'audio',
+          startBeat: clipStart,
+          durationBeats: durBeats,
+          audioId,
+          audioOffsetSec: 0,
+          audioDurationSec: buf.duration,
+          peaks,
+          gain: 1,
+        };
+        const newTrack: Track = {
+          id: newTrackId,
+          name: sample.name,
+          type: 'audio',
+          channelMode: 'stereo',
+          color,
+          volume: 0.85,
+          pan: 0,
+          muted: false,
+          solo: false,
+          armed: false,
+          monitor: false,
+          instrument: getDefaultInstrument('poly-synth'),
+          effects: createDefaultEffects(),
+          sends: createDefaultTrackSends(),
+          clips: [newClip],
+        };
+        mutateProject((p) => ({
+          ...p,
+          totalBars: Math.max(
+            p.totalBars,
+            Math.ceil((clipStart + durBeats) / (p.timeSignature[0] || 4)) + 2
+          ),
+          tracks: [...p.tracks, newTrack],
+        }));
+        setSelectedTrackId(newTrackId);
+        setSelectedClipId(newClip.id);
+        setSelectedClipIds([newClip.id]);
+        showToast(`Added sample "${sample.name}" to new Audio track`);
+        return;
+      }
+
+      const newClip: TimelineClip = {
+        id: uid('clip'),
+        trackId: resolvedTarget.id,
+        name: sample.name,
+        type: 'audio',
+        startBeat: clipStart,
+        durationBeats: durBeats,
+        audioId,
+        audioOffsetSec: 0,
+        audioDurationSec: buf.duration,
+        peaks,
+        gain: 1,
+      };
+      mutateProject((p) => ({
+        ...p,
+        totalBars: Math.max(
+          p.totalBars,
+          Math.ceil((clipStart + durBeats) / (p.timeSignature[0] || 4)) + 2
+        ),
+        tracks: p.tracks.map((tr) =>
+          tr.id === resolvedTarget.id ? { ...tr, clips: [...tr.clips, newClip] } : tr
+        ),
+      }));
+      setSelectedTrackId(resolvedTarget.id);
+      setSelectedClipId(newClip.id);
+      setSelectedClipIds([newClip.id]);
+      showToast(`Inserted "${sample.name}" on ${resolvedTarget.name}`);
+    },
+    [ensureSampleReady, handleRelocateSample, mutateProject, showToast]
   );
 
   // Instrument & Effects updates
@@ -1955,8 +2595,33 @@ export default function App() {
       }
 
       const key = e.key.toLowerCase();
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        setPrefs((p) => {
+          if (p.showBottomDock && dockTab === 'mixer') {
+            return { ...p, showBottomDock: false };
+          }
+          setDockTab('mixer');
+          return { ...p, showBottomDock: true };
+        });
+        return;
+      }
+      if ((e.key === '?' && e.shiftKey) || e.key === 'F1') {
+        e.preventDefault();
+        setShowShortcuts((v) => !v);
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && key === 'a') {
         e.preventDefault();
+        if (editorFocusedRef.current && selectedTrackIdRef.current && selectedClipIdRef.current) {
+          const tr = projectRef.current.tracks.find((t) => t.id === selectedTrackIdRef.current);
+          const cl = tr?.clips.find((c) => c.id === selectedClipIdRef.current);
+          if (cl?.notes && cl.notes.length > 0) {
+            setSelectedNoteIds(cl.notes.map((n) => n.id));
+            showToast(`Selected all ${cl.notes.length} MIDI notes`);
+            return;
+          }
+        }
         handleSelectAllClips();
         return;
       }
@@ -1966,14 +2631,42 @@ export default function App() {
         else handleUndo();
         return;
       }
+      if ((e.metaKey || e.ctrlKey) && key === 'x') {
+        e.preventDefault();
+        if (editorFocusedRef.current && selectedNoteIdsRef.current.length > 0) {
+          handleCutNotes(selectedNoteIdsRef.current);
+        } else {
+          handleCutClip();
+        }
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && key === 'c') {
         e.preventDefault();
+        if (editorFocusedRef.current && selectedNoteIdsRef.current.length > 0) {
+          const tr = projectRef.current.tracks.find((t) => t.id === selectedTrackIdRef.current);
+          const cl = tr?.clips.find((c) => c.id === selectedClipIdRef.current);
+          const selSet = new Set(selectedNoteIdsRef.current);
+          const picked = cl?.notes?.filter((n) => selSet.has(n.id)) || [];
+          if (picked.length > 0) {
+            handleCopyNotes(picked);
+            return;
+          }
+        }
         handleCopyClip();
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && key === 'p') {
+      if ((e.metaKey || e.ctrlKey) && (key === 'v' || key === 'p')) {
         e.preventDefault();
-        handlePasteClip();
+        if (editorFocusedRef.current && copiedNotesRef.current.length > 0) {
+          handlePasteNotes();
+        } else {
+          handlePasteClip();
+        }
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && key === 'u') {
+        e.preventDefault();
+        handleQuantizeAction();
         return;
       }
       if ((e.metaKey || e.ctrlKey) && key === 'e') {
@@ -1992,6 +2685,8 @@ export default function App() {
         return;
       }
       if (e.key === 'Escape') {
+        setShowShortcuts(false);
+        setSelectedNoteIds([]);
         setSelectedClipId(null);
         setSelectedClipIds([]);
         return;
@@ -2007,6 +2702,19 @@ export default function App() {
         return;
       }
       if (e.key === 'Backspace' || e.key === 'Delete') {
+        if (editorFocusedRef.current && selectedNoteIdsRef.current.length > 0 && selectedTrackIdRef.current && selectedClipIdRef.current) {
+          e.preventDefault();
+          const tr = projectRef.current.tracks.find((t) => t.id === selectedTrackIdRef.current);
+          const cl = tr?.clips.find((c) => c.id === selectedClipIdRef.current);
+          if (cl?.notes) {
+            const delSet = new Set(selectedNoteIdsRef.current);
+            handleUpdateClip(selectedTrackIdRef.current, selectedClipIdRef.current, {
+              notes: cl.notes.filter((n) => !delSet.has(n.id)),
+            });
+            setSelectedNoteIds([]);
+          }
+          return;
+        }
         if (selectedClipIds.length > 0 || selectedClipId) {
           e.preventDefault();
           handleDeleteClip();
@@ -2049,10 +2757,16 @@ export default function App() {
       window.removeEventListener('keyup', onKeyUp);
     };
   }, [
+    dockTab,
     handleCopyClip,
+    handleCopyNotes,
+    handleCutClip,
+    handleCutNotes,
     handleDeleteClip,
     handleDuplicateClip,
     handlePasteClip,
+    handlePasteNotes,
+    handleQuantizeAction,
     handleQuickSave,
     handleRedo,
     handleSelectAllClips,
@@ -2061,10 +2775,12 @@ export default function App() {
     handleTogglePlay,
     handleToggleRecord,
     handleUndo,
+    handleUpdateClip,
     mutateProject,
     octave,
     selectedClipId,
     selectedClipIds,
+    showToast,
     triggerNoteOff,
     triggerNoteOn,
   ]);
@@ -2166,6 +2882,32 @@ export default function App() {
         }}
       />
 
+      {/* Hidden sample relocate input (web fallback) */}
+      <input
+        ref={relocateFileInputRef}
+        type="file"
+        accept="audio/*"
+        className="hidden"
+        onChange={async (e) => {
+          const f = e.target.files?.[0];
+          const targetId = relocateTargetSampleIdRef.current;
+          e.target.value = '';
+          if (!f || !targetId) return;
+          try {
+            const bytes = new Uint8Array(await f.arrayBuffer());
+            const cleanName = f.name.replace(/\.[^/.]+$/, '');
+            await applyRelocatedBytesToSample(
+              targetId,
+              bytes,
+              (f as File & { path?: string }).path,
+              cleanName
+            );
+          } catch {
+            showToast('Could not decode relocated audio file.');
+          }
+        }}
+      />
+
       {/* Top Transport & Workspace Bar */}
       <TransportBar
         project={project}
@@ -2174,6 +2916,10 @@ export default function App() {
         isRecording={isRecording}
         playheadBeat={playheadBeat}
         isMaximized={isWindowMaximized}
+        cpuPercent={systemStats.cpuPercent}
+        ramUsedMB={systemStats.ramUsedMB}
+        ramTotalMB={systemStats.ramTotalMB}
+        midiDevices={midiDevices}
         onWindowClose={() => setShowCloseConfirm(true)}
         onWindowMinimize={() => {
           if (window.hexaWindow?.isDesktop) {
@@ -2217,14 +2963,15 @@ export default function App() {
           handleAddKeyChange(barBeat, root, scale);
         }}
         onProjectNameChange={(name) => mutateProject((p) => ({ ...p, name }), false)}
-        onToggleBottomDock={() =>
-          setPrefs((p) => ({ ...p, showBottomDock: !p.showBottomDock }))
-        }
-        onToggleBrowser={() => setPrefs((p) => ({ ...p, showBrowser: !p.showBrowser }))}
         onOpenCustomize={() => {
           setCustomizeTab('general');
           setShowCustomize(true);
         }}
+        onOpenMidiPrefs={() => {
+          setCustomizeTab('midi');
+          setShowCustomize(true);
+        }}
+        onOpenShortcuts={() => setShowShortcuts(true)}
         onOpenUpdates={
           window.hexaUpdater
             ? () => {
@@ -2250,7 +2997,7 @@ export default function App() {
       />
 
       {/* Main Studio Body */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
+      <div className="relative flex flex-1 min-h-0 overflow-hidden">
         {/* Animated Left Side Panel (Browser) */}
         <div
           aria-hidden={!prefs.showBrowser}
@@ -2272,6 +3019,23 @@ export default function App() {
           >
             <BrowserPanel
               selectedTrackType={selectedTrack?.type || null}
+              externalPlugins={pluginsState?.plugins || []}
+              samples={samples}
+              onOpenPluginPrefs={() => {
+                setCustomizeTab('plugins');
+                setShowCustomize(true);
+              }}
+              onImportSampleFiles={handleImportSampleFiles}
+              onPickDesktopSamples={window.hexaStorage?.pickAudioFiles ? handlePickDesktopSamples : undefined}
+              onRelocateSample={handleRelocateSample}
+              onRemoveUserSample={handleRemoveUserSample}
+              onInsertSampleToTimeline={(sample) => {
+                void handleInsertSampleToTimeline(sample, selectedTrack?.type === 'audio' ? selectedTrack.id : null);
+              }}
+              onPreviewSample={(sample) => {
+                void handlePreviewSample(sample);
+              }}
+              onNotify={showToast}
               onAddTrackWithPreset={(type, kind, presetIdx) =>
                 handleAddTrack(type, kind, presetIdx)
               }
@@ -2307,8 +3071,36 @@ export default function App() {
           </div>
         </div>
 
+        {/* Sleek Edge Arrow Handle to Collapse / Expand Side Bar */}
+        <div
+          className="relative w-0 z-40 shrink-0 flex items-center"
+          style={{ pointerEvents: 'none' }}
+        >
+          <button
+            type="button"
+            onClick={() => setPrefs((p) => ({ ...p, showBrowser: !p.showBrowser }))}
+            className="pointer-events-auto flex items-center justify-center w-4 h-12 rounded-r-md border border-l-0 shadow-md cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-strong)',
+              color: prefs.showBrowser ? 'var(--text-secondary)' : 'var(--accent)',
+            }}
+            title={prefs.showBrowser ? 'Collapse Side Bar' : 'Expand Side Bar'}
+            aria-label={prefs.showBrowser ? 'Collapse Side Bar' : 'Expand Side Bar'}
+          >
+            {prefs.showBrowser ? <ChevronLeft size={12} /> : <ChevronRight size={12} />}
+          </button>
+        </div>
+
         {/* Right Primary Column: Arrangement + Resizable Dock */}
-        <div className="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
+        <div
+          className="relative flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden"
+          onMouseDown={(e) => {
+            if (!(e.target as HTMLElement)?.closest('[data-piano-roll-root]')) {
+              editorFocusedRef.current = false;
+            }
+          }}
+        >
           <ArrangementView
             project={project}
             prefs={prefs}
@@ -2427,6 +3219,10 @@ export default function App() {
             onDeleteClip={handleDeleteClip}
             onImportAudioFile={handleImportAudioFile}
             onImportMidiFile={handleImportMidiFile}
+            onDropSample={(sampleId, targetTrackId, beat) => {
+              const s = samplesRef.current.find((item) => item.id === sampleId);
+              if (s) void handleInsertSampleToTimeline(s, targetTrackId, beat);
+            }}
             onNotify={showToast}
             onSnapChange={(snapBeats) => setPrefs((p) => ({ ...p, snapBeats }))}
             onZoomChange={(zoomX) => setPrefs((p) => ({ ...p, zoomX }))}
@@ -2441,6 +3237,24 @@ export default function App() {
             onRequestAddAutomation={handleRequestAddAutomation}
             automationRevealRequest={automationRevealRequest}
           />
+
+          {/* Sleek Edge Arrow Handle to Collapse / Expand Studio Dock */}
+          <div className="relative h-0 z-40 shrink-0 flex justify-center pointer-events-none">
+            <button
+              type="button"
+              onClick={() => setPrefs((p) => ({ ...p, showBottomDock: !p.showBottomDock }))}
+              className="pointer-events-auto -translate-y-full flex items-center justify-center w-14 h-4 rounded-t-md border border-b-0 shadow-md cursor-pointer hover:bg-[var(--bg-hover)] transition-colors"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-strong)',
+                color: prefs.showBottomDock ? 'var(--text-secondary)' : 'var(--accent)',
+              }}
+              title={prefs.showBottomDock ? 'Collapse Studio Dock' : 'Expand Studio Dock (Tab for Mixer)'}
+              aria-label={prefs.showBottomDock ? 'Collapse Studio Dock' : 'Expand Studio Dock'}
+            >
+              {prefs.showBottomDock ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+            </button>
+          </div>
 
           {/* Animated Bottom Studio Area: Resizable Dock + Compact Stereo Master Output Bar */}
           <div
@@ -2566,7 +3380,7 @@ export default function App() {
                   </div>
 
                   {/* Active Dock Content */}
-                  <div className="flex-1 min-h-0 overflow-hidden">
+                  <div className="flex-1 min-h-0 overflow-hidden" data-piano-roll-root>
                     {dockTab === 'editor' && (
                       <PianoRollEditor
                         project={project}
@@ -2574,6 +3388,18 @@ export default function App() {
                         clip={selectedClip}
                         playheadBeat={playheadBeat}
                         bpm={project.bpm}
+                        selectedNoteIds={selectedNoteIds}
+                        hasCopiedNotes={copiedNotes.length > 0}
+                        onSelectedNoteIdsChange={(ids) => {
+                          editorFocusedRef.current = true;
+                          setSelectedNoteIds(ids);
+                        }}
+                        onCopyNotes={handleCopyNotes}
+                        onCutNotes={handleCutNotes}
+                        onPasteNotes={handlePasteNotes}
+                        onFocusEditor={() => {
+                          editorFocusedRef.current = true;
+                        }}
                         onUpdateClip={handleUpdateClip}
                         onCreateClip={(tid) => handleAddClip(tid, Math.floor(playheadBeat / 4) * 4, 4)}
                       />
@@ -2730,11 +3556,16 @@ export default function App() {
       )}
 
       {/* Modals */}
+      {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
       {showCustomize && (
         <CustomizeModal
           prefs={prefs}
           initialTab={customizeTab}
           updateState={updateState}
+          pluginsState={pluginsState}
+          midiDevices={midiDevices}
+          lastMidiEvent={lastMidiEvent}
+          onPluginsStateChange={setPluginsState}
           onCheckUpdates={() => {
             window.hexaUpdater?.checkForUpdates().catch(() => {});
           }}
@@ -2869,15 +3700,15 @@ export default function App() {
             </div>
             <span className="h-4 w-px" style={{ backgroundColor: 'var(--border-strong)' }} />
             <div className="flex items-center gap-2">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <path
-                  d="M12 2L20.66 7V17L12 22L3.34 17V7L12 2Z"
-                  fill="color-mix(in srgb, var(--accent) 22%, transparent)"
-                  stroke="var(--accent)"
-                  strokeWidth="2"
-                  strokeLinejoin="round"
-                />
-              </svg>
+              <img
+                src="./assets/aistudio/centered_logo_icon_482c1a72.png"
+                alt=""
+                aria-hidden="true"
+                width={16}
+                height={16}
+                draggable={false}
+                className="w-4 h-4 rounded-[4px] object-cover shrink-0"
+              />
               <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
                 Hexa — {project.name}
               </span>

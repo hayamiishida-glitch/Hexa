@@ -84,6 +84,84 @@ interface HexaStorageBridge {
   resetFolders: () => Promise<{ ok: boolean; config: HexaStorageConfig }>;
   openFolder: (kind: 'base' | 'projects' | 'presets' | 'cache') => Promise<{ ok: boolean; path?: string; error?: string }>;
   clearCache: () => Promise<{ ok: boolean; removed: number; config: HexaStorageConfig }>;
+  listSamples?: () => Promise<HexaPersistedSampleEntry[]>;
+  saveSamples?: (items: HexaPersistedSampleEntry[]) => Promise<{ ok: boolean; samples?: HexaPersistedSampleEntry[]; error?: string }>;
+  readAudioFile?: (filePath: string) => Promise<HexaAudioFileReadResult>;
+  pickAudioFiles?: () => Promise<{ ok: boolean; canceled?: boolean; files: HexaAudioFileReadResult[] }>;
+  relocateSample?: (sampleName?: string) => Promise<HexaAudioFileReadResult>;
+}
+
+interface HexaPersistedSampleEntry {
+  id: string;
+  name: string;
+  category: string;
+  source: 'builtin' | 'user';
+  filePath?: string;
+  durationSec: number;
+  bpm?: number;
+  missing?: boolean;
+  addedAt?: number;
+}
+
+interface HexaAudioFileReadResult {
+  ok: boolean;
+  canceled?: boolean;
+  missing?: boolean;
+  name?: string;
+  fileName?: string;
+  filePath?: string;
+  bytes?: Uint8Array;
+  error?: string;
+}
+
+type HexaExternalPluginFormat = 'VST2' | 'VST3' | 'AU' | 'AAX';
+
+interface HexaPluginFormatFlags {
+  vst2: boolean;
+  vst3: boolean;
+  au: boolean;
+  aax: boolean;
+}
+
+interface HexaExternalPlugin {
+  id: string;
+  name: string;
+  format: HexaExternalPluginFormat;
+  vendor: string;
+  filePath: string;
+  source: 'system' | 'custom' | 'dependency';
+  enabled: boolean;
+  sizeBytes: number;
+}
+
+interface HexaPluginsState {
+  enabledFormats: HexaPluginFormatFlags;
+  customPaths: string[];
+  customLocations: Array<{ path: string; exists: boolean }>;
+  standardLocations: Array<{ path: string; formats: string[]; source: string; exists: boolean }>;
+  plugins: HexaExternalPlugin[];
+  lastScannedAt: number | null;
+}
+
+interface HexaPluginsBridge {
+  getState: () => Promise<HexaPluginsState>;
+  scan: () => Promise<{ ok: boolean; state: HexaPluginsState }>;
+  setFormats: (formats: Partial<HexaPluginFormatFlags>) => Promise<{ ok: boolean; state: HexaPluginsState }>;
+  addFolder: () => Promise<{ ok: boolean; canceled?: boolean; state?: HexaPluginsState }>;
+  removeFolder: (folderPath: string) => Promise<{ ok: boolean; state: HexaPluginsState }>;
+  togglePlugin: (id: string, enabled: boolean) => Promise<{ ok: boolean; state: HexaPluginsState }>;
+}
+
+interface HexaSystemStats {
+  cpuPercent: number;
+  ramUsedMB: number;
+  ramTotalMB: number;
+  ramPercent: number;
+  appMemoryMB: number;
+}
+
+interface HexaSystemBridge {
+  getStats: () => Promise<HexaSystemStats>;
 }
 
 type HexaUpdateStatus =
@@ -136,4 +214,6 @@ interface Window {
   hexaWindow?: HexaWindowBridge;
   hexaUpdater?: HexaUpdaterBridge;
   hexaStorage?: HexaStorageBridge;
+  hexaPlugins?: HexaPluginsBridge;
+  hexaSystem?: HexaSystemBridge;
 }

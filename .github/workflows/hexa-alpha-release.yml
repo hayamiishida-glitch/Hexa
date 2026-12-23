@@ -93,17 +93,42 @@ jobs:
           path: release/Hexa-v${{ steps.meta.outputs.version }}-windows-x64-setup.exe
           if-no-files-found: error
 
-  # Signs release installers via SignPath Foundation once repository variables/secrets are configured.
-  # Required GitHub Secret:   SIGNPATH_API_TOKEN
-  # Required GitHub Variable: SIGNPATH_ORG_ID
-  # Optional GitHub Variables: SIGNPATH_PROJECT_SLUG (default: hexa), SIGNPATH_SIGNING_POLICY_SLUG (default: release-signing)
-  sign-windows:
-    name: Sign Windows Installer (SignPath)
+  publish-release:
+    name: Publish GitHub Release
     needs: [build-windows]
-    if: needs.build-windows.result == 'success' && vars.SIGNPATH_ORG_ID != '' && github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - name: Submit signing request to SignPath
+      - name: Compute release tag
+        id: release-meta
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          PKG_VERSION: ${{ needs.build-windows.outputs.version }}
+        run: |
+          if [[ "$REF" == refs/tags/v* ]]; then
+            TAG="$REF_NAME"
+          else
+            TAG="v$PKG_VERSION"
+          fi
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Download Windows installer artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: Hexa-v${{ needs.build-windows.outputs.version }}-windows-x64-setup
+          path: release-files
+
+      # Optional SignPath Foundation code signing when SIGNPATH_ORG_ID & SIGNPATH_API_TOKEN are configured
+      - name: Submit signing request to SignPath (optional)
+        if: vars.SIGNPATH_ORG_ID != ''
         uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -114,116 +139,21 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: signed-release
 
-      - name: Upload signed Windows installer artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: Hexa-v${{ needs.build-windows.outputs.version }}-windows-x64-setup-signed
-          path: signed-release/*.exe
-          if-no-files-found: error
-
-  # Paused for now while focusing on Windows releases. Re-enable by removing `if: false`.
-  build-macos:
-    name: macOS Installer (.dmg) — Paused
-    if: false
-    runs-on: macos-15-intel
-    timeout-minutes: 30
-    env:
-      CSC_IDENTITY_AUTO_DISCOVERY: "false"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: 22
-
-      - name: Read app version
-        id: meta
+      - name: Use signed installer when available
+        if: vars.SIGNPATH_ORG_ID != ''
+        shell: bash
         run: |
-          VER=$(node -p "require('./package.json').version")
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-
-      - name: Install dependencies
-        run: npm install --legacy-peer-deps
-
-      - name: Lint, build, and verify Hexa
-        run: |
-          npm run lint
-          npm run build
-          node --check electron/main.cjs
-          node --check electron/preload.cjs
-          node --check electron/updater.cjs
-          npm run verify
-
-      - name: Embed release update source
-        run: |
-          node -e "require('fs').writeFileSync('electron/release-source.json', JSON.stringify({ githubRepo: process.env.GITHUB_REPOSITORY }))"
-
-      - name: Install Electron packager
-        run: npm install --no-save --legacy-peer-deps electron electron-builder
-
-      - name: Build macOS standalone installers (Apple Silicon & Intel)
-        run: npx electron-builder --mac dmg --arm64 --x64 --publish never
-
-      - name: Verify macOS standalone packages
-        run: |
-          VER="${{ steps.meta.outputs.version }}"
-          for ARCH in arm64 x64; do
-            DMG="release/Hexa-v${VER}-mac-${ARCH}.dmg"
-            if [ ! -f "$DMG" ]; then
-              echo "Missing expected macOS installer: $DMG"
-              exit 1
-            fi
-            SIZE_MB=$(node -e "const fs=require('fs'); console.log(Math.round(fs.statSync('$DMG').size / 1048576));")
-            echo "macOS ($ARCH) installer size: ${SIZE_MB} MB"
-            if [ "$SIZE_MB" -lt 50 ]; then
-              echo "macOS ($ARCH) installer is unexpectedly small (${SIZE_MB} MB < 50 MB)"
-              exit 1
-            fi
-          done
-          for APP in release/mac-arm64/Hexa.app release/mac/Hexa.app; do
-            if [ ! -d "$APP" ]; then
-              echo "Missing expected macOS app bundle: $APP"
-              exit 1
-            fi
-            test -f "$APP/Contents/Resources/app.asar"
-            test -f "$APP/Contents/Resources/icons/icon.png"
-          done
-
-      - name: Upload macOS installer artifacts
-        uses: actions/upload-artifact@v6
-        with:
-          name: Hexa-v${{ steps.meta.outputs.version }}-macos-dmg
-          path: release/Hexa-v${{ steps.meta.outputs.version }}-mac-*.dmg
-          if-no-files-found: error
-
-  publish-release:
-    name: Publish GitHub Release
-    needs: [build-windows, sign-windows]
-    if: startsWith(github.ref, 'refs/tags/v') && !cancelled() && needs.build-windows.result == 'success' && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download signed Windows artifact
-        if: needs.sign-windows.result == 'success'
-        uses: actions/download-artifact@v7
-        with:
-          name: Hexa-v${{ needs.build-windows.outputs.version }}-windows-x64-setup-signed
-          path: release-files
-
-      - name: Download unsigned Windows artifact (SignPath not configured yet)
-        if: needs.sign-windows.result != 'success'
-        uses: actions/download-artifact@v7
-        with:
-          name: Hexa-v${{ needs.build-windows.outputs.version }}-windows-x64-setup
-          path: release-files
+          if compgen -G "signed-release/*.exe" > /dev/null; then
+            rm -f release-files/*.exe
+            cp signed-release/*.exe release-files/
+          fi
 
       - name: Generate SHA-256 checksums
         shell: bash
         run: |
           cd release-files
           shopt -s nullglob
-          FILES=(*.exe *.dmg)
+          FILES=(*.exe)
           if [ ${#FILES[@]} -eq 0 ]; then
             echo "No installer files found to publish."
             exit 1
@@ -231,12 +161,15 @@ jobs:
           sha256sum "${FILES[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          tag_name: ${{ steps.release-meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          draft: false
+          prerelease: ${{ steps.release-meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
-          name: Hexa ${{ github.ref_name }}
+          name: Hexa ${{ steps.release-meta.outputs.tag }}
           files: |
             release-files/*.exe
             release-files/SHA256SUMS.txt

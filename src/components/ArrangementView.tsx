@@ -156,6 +156,7 @@ interface ArrangementViewProps {
   onDeleteClip: () => void;
   onImportAudioFile: (trackId: string | null, file: File, startBeat?: number) => void;
   onImportMidiFile?: (trackId: string | null, file: File, startBeat?: number) => void;
+  onDropSample?: (sampleId: string, targetTrackId: string | null, beat: number) => void;
   onNotify?: (msg: string) => void;
   onSnapChange: (snap: number) => void;
   onZoomChange: (zoom: number) => void;
@@ -212,6 +213,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   onDeleteClip,
   onImportAudioFile,
   onImportMidiFile,
+  onDropSample,
   onNotify,
   onSnapChange,
   onZoomChange,
@@ -220,6 +222,12 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   onRequestAddAutomation,
   automationRevealRequest,
 }) => {
+  const lastNonZeroSnapRef = useRef(prefs.snapBeats > 0 ? prefs.snapBeats : 0.25);
+  if (prefs.snapBeats > 0) {
+    lastNonZeroSnapRef.current = prefs.snapBeats;
+  }
+  const onZoomChangeRef = useRef(onZoomChange);
+  onZoomChangeRef.current = onZoomChange;
   const vScrollRef = useRef<HTMLDivElement | null>(null);
   const hTrackRef = useRef<HTMLDivElement | null>(null);
   const hThumbRef = useRef<HTMLDivElement | null>(null);
@@ -447,11 +455,25 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     };
   };
 
+  const isSampleDrag = (dt: DataTransfer | null) =>
+    Boolean(dt && Array.from(dt.types || []).includes('application/x-hexa-sample'));
+
   const handleFileDropOnTarget = (
     e: React.DragEvent,
     targetTrack: Track | null,
     beat: number
   ) => {
+    const sampleId = e.dataTransfer?.getData('application/x-hexa-sample');
+    if (sampleId && onDropSample) {
+      e.preventDefault();
+      e.stopPropagation();
+      fileDragDepthRef.current = 0;
+      setDragOverTrackId(null);
+      setFileDropPreview(null);
+      onDropSample(sampleId, targetTrack ? targetTrack.id : null, Math.max(0, beat));
+      return;
+    }
+
     const kind = classifyDragTransfer(e.dataTransfer);
     if (kind === 'none') return;
     e.preventDefault();
@@ -690,7 +712,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     applyHorizontalScroll(nextLeft);
   };
 
-  // Route trackpad horizontal wheel (deltaX) and Shift+Wheel smoothly into timeline horizontal scroll
+  // Route Ctrl+Wheel (smooth zoom), Alt+Wheel (smooth horizontal pan), and trackpad horizontal / Shift+Wheel
   useEffect(() => {
     const targets = [rulerViewportRef.current, lanesViewportRef.current, hTrackRef.current].filter(
       (n): n is HTMLDivElement => Boolean(n)
@@ -698,6 +720,30 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     if (targets.length === 0) return;
 
     const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const curZoom = pxPerBeatRef.current;
+        const factor = Math.exp(-e.deltaY * 0.0022);
+        const nextZoom = Math.max(24, Math.min(480, Math.round(curZoom * factor)));
+        if (nextZoom !== curZoom) {
+          const vp = lanesViewportRef.current || rulerViewportRef.current;
+          const rect = vp?.getBoundingClientRect();
+          const mouseX = rect ? Math.max(0, e.clientX - rect.left) : 0;
+          const beatAtCursor = (scrollLeftRef.current + mouseX) / curZoom;
+          pxPerBeatRef.current = nextZoom;
+          onZoomChangeRef.current(nextZoom);
+          window.requestAnimationFrame(() => {
+            applyHorizontalScroll(Math.max(0, beatAtCursor * nextZoom - mouseX));
+          });
+        }
+        return;
+      }
+      if (e.altKey) {
+        e.preventDefault();
+        const panDelta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+        applyHorizontalScroll(scrollLeftRef.current + panDelta);
+        return;
+      }
       const horizontalDelta = e.shiftKey && Math.abs(e.deltaX) < Math.abs(e.deltaY)
         ? e.deltaY
         : e.deltaX;
@@ -1141,6 +1187,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     const dx = e.clientX - d.startX;
     const dy = e.clientY - d.startY;
     const dBeats = dx / pxPerBeat;
+    const effectiveSnap = e.altKey ? 0 : prefs.snapBeats;
 
     if (d.mode === 'scrub') {
       const beat = Math.max(0, beatFromClientX(e.clientX));
@@ -1151,14 +1198,16 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     }
 
     if (d.mode === 'loop-start') {
-      const next = snapValue(d.originBeat + dBeats, prefs.snapBeats || 1);
-      onUpdateLoop(Math.max(0, Math.min(project.loopEndBeat - 1, next)), project.loopEndBeat);
+      const raw = d.originBeat + dBeats;
+      const next = effectiveSnap > 0 ? snapValue(raw, effectiveSnap) : Math.max(0, raw);
+      onUpdateLoop(Math.max(0, Math.min(project.loopEndBeat - 0.5, next)), project.loopEndBeat);
       return;
     }
 
     if (d.mode === 'loop-end') {
-      const next = snapValue(d.originBeat + dBeats, prefs.snapBeats || 1);
-      onUpdateLoop(project.loopStartBeat, Math.max(project.loopStartBeat + 1, next));
+      const raw = d.originBeat + dBeats;
+      const next = effectiveSnap > 0 ? snapValue(raw, effectiveSnap) : Math.max(0, raw);
+      onUpdateLoop(project.loopStartBeat, Math.max(project.loopStartBeat + 0.5, next));
       return;
     }
 
@@ -1167,7 +1216,8 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
         return;
       }
       d.moved = true;
-      const nextStart = Math.max(0, snapValue(d.originBeat + dBeats, prefs.snapBeats));
+      const rawStart = d.originBeat + dBeats;
+      const nextStart = Math.max(0, effectiveSnap > 0 ? snapValue(rawStart, effectiveSnap) : rawStart);
       const hoveredTrack = trackAtClientY(e.clientY);
       const targetTrackId = hoveredTrack?.id ?? d.trackId;
       const valid = (hoveredTrack?.type ?? d.clipType) === d.clipType;
@@ -1217,9 +1267,9 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
 
     if (d.mode === 'resize' && d.trackId && d.clipId && typeof d.originDur === 'number') {
       const rawDur = d.originDur + dBeats;
-      const snapped = prefs.snapBeats ? Math.round(rawDur / prefs.snapBeats) * prefs.snapBeats : rawDur;
+      const snapped = effectiveSnap > 0 ? Math.round(rawDur / effectiveSnap) * effectiveSnap : rawDur;
       onUpdateClip(d.trackId, d.clipId, {
-        durationBeats: Math.max(0.5, snapped),
+        durationBeats: Math.max(0.25, snapped),
       });
     }
   };
@@ -1795,6 +1845,15 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                       e.dataTransfer.dropEffect = 'move';
                       const pos = getTrackDropPosition(e, track);
                       setTrackDropIndicator({ targetTrackId: track.id, position: pos });
+                      return;
+                    }
+                    if (isSampleDrag(e.dataTransfer)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const preview = buildFileDropPreview('audio', track, playheadBeat);
+                      e.dataTransfer.dropEffect = preview.valid ? 'copy' : 'none';
+                      setDragOverTrackId(track.id);
+                      setFileDropPreview(preview);
                       return;
                     }
                     const kind = classifyDragTransfer(e.dataTransfer);
@@ -2570,6 +2629,14 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
             <div
               onClick={() => onSelectTrack(null)}
               onDragOver={(e) => {
+                if (isSampleDrag(e.dataTransfer)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = 'copy';
+                  setDragOverTrackId(null);
+                  setFileDropPreview(buildFileDropPreview('audio', null, playheadBeat));
+                  return;
+                }
                 const kind = classifyDragTransfer(e.dataTransfer);
                 if (kind === 'none') return;
                 e.preventDefault();
@@ -2603,11 +2670,21 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                 fileDragDepthRef.current++;
               }}
               onDragOver={(e) => {
+                const activeSnap = e.altKey ? 0 : prefs.snapBeats;
+                if (isSampleDrag(e.dataTransfer)) {
+                  e.preventDefault();
+                  const rawBeat = beatFromClientX(e.clientX);
+                  const beat = Math.max(0, activeSnap > 0 ? snapValue(rawBeat, activeSnap) : rawBeat);
+                  e.dataTransfer.dropEffect = 'copy';
+                  setDragOverTrackId(null);
+                  setFileDropPreview(buildFileDropPreview('audio', null, beat));
+                  return;
+                }
                 const kind = classifyDragTransfer(e.dataTransfer);
                 if (kind === 'none') return;
                 e.preventDefault();
                 const rawBeat = beatFromClientX(e.clientX);
-                const beat = Math.max(0, prefs.snapBeats > 0 ? snapValue(rawBeat, prefs.snapBeats) : rawBeat);
+                const beat = Math.max(0, activeSnap > 0 ? snapValue(rawBeat, activeSnap) : rawBeat);
                 e.dataTransfer.dropEffect = 'copy';
                 setDragOverTrackId(null);
                 setFileDropPreview(buildFileDropPreview(kind, null, beat));
@@ -2620,8 +2697,9 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                 }
               }}
               onDrop={(e) => {
+                const activeSnap = e.altKey ? 0 : prefs.snapBeats;
                 const rawBeat = beatFromClientX(e.clientX);
-                const beat = Math.max(0, prefs.snapBeats > 0 ? snapValue(rawBeat, prefs.snapBeats) : rawBeat);
+                const beat = Math.max(0, activeSnap > 0 ? snapValue(rawBeat, activeSnap) : rawBeat);
                 handleFileDropOnTarget(e, null, beat);
               }}
               className="relative flex-1 min-w-0 overflow-hidden"
@@ -2714,31 +2792,46 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                       };
                     }}
                     onContextMenu={(e) => {
-                      const beat = Math.max(0, snapValue(beatFromClientX(e.clientX), prefs.snapBeats || beatsPerBar));
+                      const rawBeat = beatFromClientX(e.clientX);
+                      const beat = Math.max(0, prefs.snapBeats > 0 ? snapValue(rawBeat, prefs.snapBeats) : rawBeat);
                       onSelectTrack(track.id);
                       onSelectClip(track.id, null);
                       openContextMenu(e, { kind: 'empty', trackId: track.id, beat });
                     }}
                     onDoubleClick={(e) => {
                       if (track.type === 'audio' || isGroup) return;
-                      const beat = Math.max(0, snapValue(beatFromClientX(e.clientX), beatsPerBar));
+                      const rawBeat = beatFromClientX(e.clientX);
+                      const beat = Math.max(0, prefs.snapBeats > 0 ? snapValue(rawBeat, prefs.snapBeats) : rawBeat);
                       onAddClip(track.id, beat, beatsPerBar);
                     }}
                     onDragOver={(e) => {
+                      const activeSnap = e.altKey ? 0 : prefs.snapBeats;
+                      if (isSampleDrag(e.dataTransfer)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const rawBeat = beatFromClientX(e.clientX);
+                        const beat = Math.max(0, activeSnap > 0 ? snapValue(rawBeat, activeSnap) : rawBeat);
+                        const preview = buildFileDropPreview('audio', track, beat);
+                        e.dataTransfer.dropEffect = preview.valid ? 'copy' : 'none';
+                        setDragOverTrackId(track.id);
+                        setFileDropPreview(preview);
+                        return;
+                      }
                       const kind = classifyDragTransfer(e.dataTransfer);
                       if (kind === 'none') return;
                       e.preventDefault();
                       e.stopPropagation();
                       const rawBeat = beatFromClientX(e.clientX);
-                      const beat = Math.max(0, prefs.snapBeats > 0 ? snapValue(rawBeat, prefs.snapBeats) : rawBeat);
+                      const beat = Math.max(0, activeSnap > 0 ? snapValue(rawBeat, activeSnap) : rawBeat);
                       const preview = buildFileDropPreview(kind, track, beat);
                       e.dataTransfer.dropEffect = preview.valid ? 'copy' : 'none';
                       setDragOverTrackId(track.id);
                       setFileDropPreview(preview);
                     }}
                     onDrop={(e) => {
+                      const activeSnap = e.altKey ? 0 : prefs.snapBeats;
                       const rawBeat = beatFromClientX(e.clientX);
-                      const beat = Math.max(0, prefs.snapBeats > 0 ? snapValue(rawBeat, prefs.snapBeats) : rawBeat);
+                      const beat = Math.max(0, activeSnap > 0 ? snapValue(rawBeat, activeSnap) : rawBeat);
                       handleFileDropOnTarget(e, track, beat);
                     }}
                     className="relative flex flex-col border-b transition-[height,background-color,box-shadow] duration-150"
@@ -3255,22 +3348,40 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
             boxShadow: '0 6px 20px rgba(0, 0, 0, 0.32)',
           }}
         >
-          {/* Snap selector */}
+          {/* Snap ON/OFF toggle button + resolution selector */}
           <div className="flex items-center gap-1.5 text-[10.5px]">
-            <span
-              className="uppercase tracking-wider font-medium"
-              style={{ color: 'var(--text-muted)' }}
+            <button
+              type="button"
+              onClick={() => {
+                if (prefs.snapBeats > 0) {
+                  lastNonZeroSnapRef.current = prefs.snapBeats;
+                  onSnapChange(0);
+                } else {
+                  onSnapChange(lastNonZeroSnapRef.current || 0.25);
+                }
+              }}
+              className="px-2 py-0.5 rounded-full border uppercase tracking-wider font-semibold cursor-pointer transition-colors"
+              style={{
+                backgroundColor: prefs.snapBeats > 0 ? 'var(--accent-soft)' : 'transparent',
+                borderColor: prefs.snapBeats > 0 ? 'var(--accent)' : 'var(--border-subtle)',
+                color: prefs.snapBeats > 0 ? 'var(--accent)' : 'var(--text-muted)',
+              }}
+              title={prefs.snapBeats > 0 ? 'Click to turn Snap OFF · Hold Alt while dragging for free move' : 'Click to turn Snap ON'}
             >
-              Snap
-            </span>
+              {prefs.snapBeats > 0 ? 'Snap' : 'Snap Off'}
+            </button>
             <select
               value={prefs.snapBeats}
-              onChange={(e) => onSnapChange(Number(e.target.value))}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                if (next > 0) lastNonZeroSnapRef.current = next;
+                onSnapChange(next);
+              }}
               className="rounded-full border px-2 py-0.5 text-[10.5px] font-mono outline-none cursor-pointer"
               style={{
                 backgroundColor: 'var(--bg-sunken)',
                 borderColor: 'var(--border-subtle)',
-                color: 'var(--text-primary)',
+                color: prefs.snapBeats > 0 ? 'var(--text-primary)' : 'var(--text-muted)',
               }}
               aria-label="Timeline snap resolution"
             >

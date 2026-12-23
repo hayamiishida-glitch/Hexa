@@ -1,5 +1,17 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { Trash2, AlignLeft, Grid3X3, Music2, Lock, Sparkles } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Trash2,
+  AlignLeft,
+  Grid3X3,
+  Music2,
+  Lock,
+  Sparkles,
+  Scissors,
+  Copy,
+  ClipboardPaste,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import { DRUM_LANES, MidiNote, ProjectData, TimelineClip, Track } from '../types/daw';
 import { isBlackKey, midiToName, snapValue, uid } from '../utils/music';
 import {
@@ -19,15 +31,21 @@ interface PianoRollEditorProps {
   clip: TimelineClip | null;
   playheadBeat: number;
   bpm: number;
+  selectedNoteIds?: string[];
+  hasCopiedNotes?: boolean;
+  onSelectedNoteIdsChange?: (ids: string[]) => void;
+  onCopyNotes?: (notes: MidiNote[]) => void;
+  onCutNotes?: (noteIds: string[]) => void;
+  onPasteNotes?: () => void;
   onUpdateClip: (trackId: string, clipId: string, patch: Partial<TimelineClip>) => void;
   onCreateClip: (trackId: string) => void;
+  onFocusEditor?: () => void;
 }
 
 const PITCH_MIN = 36; // C2
 const PITCH_MAX = 83; // B5
 const ROW_H = 18;
 const KEY_W = 54;
-const BEAT_W = 68;
 
 export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
   project,
@@ -35,19 +53,81 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
   clip,
   playheadBeat,
   bpm,
+  selectedNoteIds = [],
+  hasCopiedNotes = false,
+  onSelectedNoteIdsChange,
+  onCopyNotes,
+  onCutNotes,
+  onPasteNotes,
   onUpdateClip,
   onCreateClip,
+  onFocusEditor,
 }) => {
   const [gridSnap, setGridSnap] = useState(0.25); // 1/16 note
+  const [beatWidth, setBeatWidth] = useState(68);
   const [viewMode, setViewMode] = useState<'auto' | 'piano' | 'drum'>('auto');
   const [scaleLock, setScaleLock] = useState(true);
-  const resizeRef = useRef<{ noteId: string; startX: number; origDur: number } | null>(null);
+  const [localSelectedIds, setLocalSelectedIds] = useState<string[]>([]);
+
+  const activeSelectedIds = onSelectedNoteIdsChange ? selectedNoteIds : localSelectedIds;
+  const setSelection = (ids: string[]) => {
+    if (onSelectedNoteIdsChange) onSelectedNoteIdsChange(ids);
+    else setLocalSelectedIds(ids);
+  };
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const beatWidthRef = useRef(beatWidth);
+  beatWidthRef.current = beatWidth;
+
+  const dragNoteRef = useRef<{
+    mode: 'move' | 'resize';
+    noteId: string;
+    startX: number;
+    startY: number;
+    origBeat: number;
+    origPitch: number;
+    origDur: number;
+    moved: boolean;
+  } | null>(null);
 
   const pitches = useMemo(() => {
     const arr: number[] = [];
     for (let p = PITCH_MAX; p >= PITCH_MIN; p--) arr.push(p);
     return arr;
   }, []);
+
+  // Ctrl + Scroll => smooth zoom in/out; Alt + Scroll => smooth horizontal pan
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const factor = Math.exp(-e.deltaY * 0.0024);
+        const cur = beatWidthRef.current;
+        const next = Math.max(28, Math.min(220, Math.round(cur * factor)));
+        if (next !== cur) {
+          const rect = el.getBoundingClientRect();
+          const mouseX = Math.max(0, e.clientX - rect.left - KEY_W);
+          const beatAtCursor = (el.scrollLeft + mouseX) / cur;
+          setBeatWidth(next);
+          window.requestAnimationFrame(() => {
+            if (scrollRef.current) {
+              scrollRef.current.scrollLeft = Math.max(0, beatAtCursor * next - mouseX);
+            }
+          });
+        }
+        return;
+      }
+      if (e.altKey) {
+        e.preventDefault();
+        const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+        el.scrollLeft = Math.max(0, el.scrollLeft + delta);
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [clip?.id, viewMode]);
 
   if (!track) {
     return (
@@ -93,7 +173,7 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
     const barCount = Math.min(200, peaks.length || 1);
     const step = (peaks.length || 1) / barCount;
     return (
-      <div className="flex flex-col h-full p-3 gap-3">
+      <div className="flex flex-col h-full p-3 gap-3" onMouseDown={() => onFocusEditor?.()}>
         <div className="flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <span className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
@@ -162,6 +242,8 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
   }
 
   const notes = clip.notes || [];
+  const selectedSet = new Set(activeSelectedIds);
+  const selectedNotes = notes.filter((n) => selectedSet.has(n.id));
   const isDrumView = viewMode === 'drum' || (viewMode === 'auto' && clip.type === 'drum');
   const localPlayhead = playheadBeat - clip.startBeat;
 
@@ -170,15 +252,26 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
   };
 
   const handleQuantize = () => {
+    const snapRes = gridSnap || 0.25;
+    const onlySelected = selectedSet.size > 0;
     updateNotes(
-      notes.map((n) => ({
-        ...n,
-        startBeat: Math.min(
-          Math.max(0, clip.durationBeats - 0.125),
-          snapValue(n.startBeat, gridSnap)
-        ),
-      }))
+      notes.map((n) => {
+        if (onlySelected && !selectedSet.has(n.id)) return n;
+        return {
+          ...n,
+          startBeat: Math.min(
+            Math.max(0, clip.durationBeats - 0.125),
+            snapValue(n.startBeat, snapRes)
+          ),
+        };
+      })
     );
+  };
+
+  const handleDeleteSelected = () => {
+    if (selectedSet.size === 0) return;
+    updateNotes(notes.filter((n) => !selectedSet.has(n.id)));
+    setSelection([]);
   };
 
   // Drum Step Sequencer View
@@ -209,7 +302,7 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
     };
 
     return (
-      <div className="flex flex-col h-full overflow-hidden">
+      <div className="flex flex-col h-full overflow-hidden" onMouseDown={() => onFocusEditor?.()}>
         {/* Toolbar */}
         <div
           className="flex items-center justify-between px-3 h-8 shrink-0 border-b text-[11px]"
@@ -224,6 +317,15 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
             </span>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              onClick={handleQuantize}
+              className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+              title="Quantize hits (Ctrl+U)"
+            >
+              <AlignLeft size={11} />
+              <span>Quantize</span>
+            </button>
             <button
               onClick={() => setViewMode('piano')}
               className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
@@ -309,7 +411,7 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
   }
 
   // Melodic Piano Roll View
-  const gridWidth = Math.max(640, clip.durationBeats * BEAT_W);
+  const gridWidth = Math.max(640, clip.durationBeats * beatWidth);
   const activeClipKey = project
     ? getKeyAtBeat(project, clip.startBeat)
     : { root: 0, scale: 'major' as const, source: 'base' as const, markerBeat: 0 };
@@ -334,12 +436,13 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
   };
 
   const handleCellClick = (e: React.MouseEvent, pitch: number) => {
+    onFocusEditor?.();
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const x = e.clientX - rect.left;
-    const rawBeat = x / BEAT_W;
+    const rawBeat = x / beatWidth;
     const startBeat = Math.min(
       Math.max(0, clip.durationBeats - 0.125),
-      snapValue(rawBeat, gridSnap)
+      gridSnap > 0 ? snapValue(rawBeat, gridSnap) : rawBeat
     );
     const defaultDur = Math.max(gridSnap || 0.5, 0.5);
     const keyHere = project ? getKeyAtBeat(project, clip.startBeat + startBeat) : activeClipKey;
@@ -351,38 +454,67 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
       id: uid('n'),
       pitch: finalPitch,
       startBeat,
-      durationBeats: Math.min(defaultDur, clip.durationBeats - startBeat),
+      durationBeats: Math.min(defaultDur, Math.max(0.125, clip.durationBeats - startBeat)),
       velocity: 0.78,
     };
     updateNotes([...notes, newNote]);
+    setSelection([newNote.id]);
   };
 
-  const handleNoteResizeMove = (e: React.PointerEvent) => {
-    const r = resizeRef.current;
+  const handleNotePointerMove = (e: React.PointerEvent) => {
+    const r = dragNoteRef.current;
     if (!r) return;
-    const dBeats = (e.clientX - r.startX) / BEAT_W;
-    const nextDur = Math.max(
-      gridSnap || 0.125,
-      snapValue(r.origDur + dBeats, gridSnap || 0.125)
+    const dx = e.clientX - r.startX;
+    const dy = e.clientY - r.startY;
+    if (!r.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+    r.moved = true;
+
+    const freeMove = e.altKey;
+
+    if (r.mode === 'resize') {
+      const dBeats = dx / beatWidth;
+      const snapRes = freeMove ? 0 : gridSnap || 0.125;
+      const rawDur = r.origDur + dBeats;
+      const nextDur = Math.max(0.0625, snapRes > 0 ? snapValue(rawDur, snapRes) : rawDur);
+      updateNotes(notes.map((n) => (n.id === r.noteId ? { ...n, durationBeats: nextDur } : n)));
+      return;
+    }
+
+    // Move note pitch + startBeat
+    const dBeats = dx / beatWidth;
+    const snapRes = freeMove ? 0 : gridSnap > 0 ? gridSnap : 0;
+    const rawBeat = r.origBeat + dBeats;
+    const snappedBeat = snapRes > 0 ? snapValue(rawBeat, snapRes) : rawBeat;
+    const nextStart = Math.max(0, Math.min(clip.durationBeats - 0.125, snappedBeat));
+    const rowShift = Math.round(dy / ROW_H);
+    const rawPitch = Math.max(PITCH_MIN, Math.min(PITCH_MAX, r.origPitch - rowShift));
+    const keyHere = project ? getKeyAtBeat(project, clip.startBeat + nextStart) : activeClipKey;
+    const nextPitch =
+      scaleLock && project ? snapPitchToScale(rawPitch, keyHere.root, keyHere.scale) : rawPitch;
+
+    updateNotes(
+      notes.map((n) =>
+        n.id === r.noteId ? { ...n, startBeat: nextStart, pitch: nextPitch } : n
+      )
     );
-    updateNotes(notes.map((n) => (n.id === r.noteId ? { ...n, durationBeats: nextDur } : n)));
   };
 
   return (
     <div
       className="flex flex-col h-full overflow-hidden"
-      onPointerMove={handleNoteResizeMove}
+      onMouseDown={() => onFocusEditor?.()}
+      onPointerMove={handleNotePointerMove}
       onPointerUp={() => {
-        resizeRef.current = null;
+        dragNoteRef.current = null;
       }}
     >
       {/* Toolbar */}
       <div
-        className="flex items-center justify-between px-3 h-8 shrink-0 border-b text-[11px]"
+        className="flex items-center justify-between px-3 h-8 shrink-0 border-b text-[11px] gap-2 overflow-x-auto"
         style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
+          <span className="font-semibold truncate max-w-[140px]" style={{ color: 'var(--text-primary)' }}>
             {clip.name}
           </span>
           {project && (
@@ -398,12 +530,49 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
               {formatKeyName(activeClipKey.root, activeClipKey.scale, true)}
             </span>
           )}
-          <span className="truncate hidden md:inline" style={{ color: 'var(--text-muted)' }}>
-            · {notes.length} notes{outOfKeyCount > 0 ? ` · ${outOfKeyCount} out of key` : ''}
+          <span className="truncate hidden lg:inline font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+            · {notes.length} notes
+            {selectedNotes.length > 0 ? ` (${selectedNotes.length} sel)` : ''}
+            {outOfKeyCount > 0 ? ` · ${outOfKeyCount} out of key` : ''}
           </span>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Edit / Clipboard Actions */}
+          <button
+            onClick={() => {
+              const target = selectedNotes.length > 0 ? selectedNotes : notes;
+              if (target.length > 0) onCopyNotes?.(target);
+            }}
+            disabled={notes.length === 0}
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer"
+            style={{ color: 'var(--text-secondary)' }}
+            title="Copy selected notes (Ctrl+C)"
+          >
+            <Copy size={11} />
+          </button>
+          <button
+            onClick={() => {
+              const ids = selectedNotes.length > 0 ? selectedNotes.map((n) => n.id) : notes.map((n) => n.id);
+              if (ids.length > 0) onCutNotes?.(ids);
+            }}
+            disabled={notes.length === 0}
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer"
+            style={{ color: 'var(--text-secondary)' }}
+            title="Cut selected notes (Ctrl+X)"
+          >
+            <Scissors size={11} />
+          </button>
+          <button
+            onClick={() => onPasteNotes?.()}
+            disabled={!hasCopiedNotes}
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer"
+            style={{ color: 'var(--text-secondary)' }}
+            title="Paste notes (Ctrl+V)"
+          >
+            <ClipboardPaste size={11} />
+          </button>
+
           {project && (
             <>
               <button
@@ -436,6 +605,7 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
               )}
             </>
           )}
+
           <label className="flex items-center gap-1" style={{ color: 'var(--text-muted)' }}>
             <span>Grid</span>
             <select
@@ -448,20 +618,44 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
                 color: 'var(--text-primary)',
               }}
             >
+              <option value={0}>Free</option>
               <option value={1}>1/4</option>
               <option value={0.5}>1/8</option>
               <option value={0.25}>1/16</option>
+              <option value={0.125}>1/32</option>
             </select>
           </label>
+
           <button
             onClick={handleQuantize}
             className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
             style={{ color: 'var(--text-secondary)' }}
-            title="Quantize all notes to grid"
+            title={selectedNotes.length > 0 ? 'Quantize selected notes (Ctrl+U)' : 'Quantize all notes (Ctrl+U)'}
           >
             <AlignLeft size={11} />
             <span>Quantize</span>
           </button>
+
+          {/* Zoom buttons */}
+          <div className="flex items-center gap-0.5 border-l pl-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+            <button
+              onClick={() => setBeatWidth((w) => Math.max(28, Math.round(w * 0.85)))}
+              className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+              title="Zoom out (Ctrl+Scroll)"
+            >
+              <ZoomOut size={11} />
+            </button>
+            <button
+              onClick={() => setBeatWidth((w) => Math.min(220, Math.round(w * 1.18)))}
+              className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+              title="Zoom in (Ctrl+Scroll)"
+            >
+              <ZoomIn size={11} />
+            </button>
+          </div>
+
           {clip.type === 'drum' && (
             <button
               onClick={() => setViewMode('drum')}
@@ -473,18 +667,19 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
             </button>
           )}
           <button
-            onClick={() => updateNotes([])}
+            onClick={() => (selectedNotes.length > 0 ? handleDeleteSelected() : updateNotes([]))}
             className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
             style={{ color: 'var(--text-secondary)' }}
+            title={selectedNotes.length > 0 ? 'Delete selected notes' : 'Clear all notes'}
           >
             <Trash2 size={11} />
-            <span>Clear</span>
+            <span>{selectedNotes.length > 0 ? 'Del Sel' : 'Clear'}</span>
           </button>
         </div>
       </div>
 
       {/* Piano Keys + Scrollable Grid */}
-      <div className="flex-1 overflow-auto relative">
+      <div ref={scrollRef} className="flex-1 overflow-auto relative">
         <div className="flex min-w-max">
           {/* Sticky left piano keys */}
           <div
@@ -543,7 +738,7 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
                     key={i}
                     className="absolute top-0 bottom-0 w-px"
                     style={{
-                      left: beat * BEAT_W,
+                      left: beat * beatWidth,
                       backgroundColor: isBar
                         ? 'var(--grid-bar)'
                         : isWhole
@@ -589,7 +784,7 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
                   key={kc.id}
                   className="absolute top-0 bottom-0 z-10 pointer-events-none"
                   style={{
-                    left: relBeat * BEAT_W,
+                    left: relBeat * beatWidth,
                     borderLeft: `1.5px dashed ${kColor}`,
                   }}
                 >
@@ -609,37 +804,89 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
               if (rowIdx < 0 || rowIdx >= pitches.length) return null;
               const noteKey = project ? getKeyAtBeat(project, clip.startBeat + note.startBeat) : activeClipKey;
               const inKey = project ? isPitchInScale(note.pitch, noteKey.root, noteKey.scale) : true;
+              const isSelected = selectedSet.has(note.id);
               return (
                 <div
                   key={note.id}
-                  onClick={(e) => {
+                  onPointerDown={(e) => {
+                    if (e.button !== 0) return;
+                    e.stopPropagation();
+                    onFocusEditor?.();
+                    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                      const next = isSelected
+                        ? activeSelectedIds.filter((id) => id !== note.id)
+                        : [...activeSelectedIds, note.id];
+                      setSelection(next);
+                    } else if (!isSelected) {
+                      setSelection([note.id]);
+                    }
+                    audioEngine.previewNote(track, note.pitch, note.velocity, 0.22);
+                    try {
+                      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                    } catch {
+                      // ignore
+                    }
+                    dragNoteRef.current = {
+                      mode: 'move',
+                      noteId: note.id,
+                      startX: e.clientX,
+                      startY: e.clientY,
+                      origBeat: note.startBeat,
+                      origPitch: note.pitch,
+                      origDur: note.durationBeats,
+                      moved: false,
+                    };
+                  }}
+                  onDoubleClick={(e) => {
                     e.stopPropagation();
                     updateNotes(notes.filter((n) => n.id !== note.id));
+                    setSelection(activeSelectedIds.filter((id) => id !== note.id));
                   }}
-                  className="absolute z-10 rounded-[2px] flex items-center justify-between px-1 overflow-hidden cursor-pointer border"
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    updateNotes(notes.filter((n) => n.id !== note.id));
+                    setSelection(activeSelectedIds.filter((id) => id !== note.id));
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute z-10 rounded-[2px] flex items-center justify-between px-1 overflow-hidden cursor-grab active:cursor-grabbing border"
                   style={{
                     top: rowIdx * ROW_H + 1,
-                    left: note.startBeat * BEAT_W + 1,
-                    width: Math.max(8, note.durationBeats * BEAT_W - 2),
+                    left: note.startBeat * beatWidth + 1,
+                    width: Math.max(8, note.durationBeats * beatWidth - 2),
                     height: ROW_H - 2,
                     backgroundColor: track.color,
-                    borderColor: inKey ? 'rgba(255,255,255,0.28)' : '#f2bd6b',
-                    borderStyle: inKey ? 'solid' : 'dashed',
-                    opacity: 0.65 + note.velocity * 0.35,
+                    borderColor: isSelected
+                      ? '#ffffff'
+                      : inKey
+                      ? 'rgba(255,255,255,0.28)'
+                      : '#f2bd6b',
+                    borderStyle: inKey || isSelected ? 'solid' : 'dashed',
+                    boxShadow: isSelected ? '0 0 0 1px rgba(255,255,255,0.65)' : undefined,
+                    opacity: isSelected ? 1 : 0.65 + note.velocity * 0.35,
                   }}
-                  title={`${midiToName(note.pitch)}${inKey ? '' : ` · Outside ${formatKeyName(noteKey.root, noteKey.scale)}`} · Click to delete, drag right edge to resize`}
+                  title={`${midiToName(note.pitch)}${inKey ? '' : ` · Outside ${formatKeyName(noteKey.root, noteKey.scale)}`} · Click select, drag move, right-edge resize, right/2x-click delete`}
                 >
                   <span className="font-mono text-[9px] font-semibold text-white drop-shadow truncate pointer-events-none">
-                    {note.durationBeats >= 0.4 ? midiToName(note.pitch) : ''}
+                    {note.durationBeats * beatWidth >= 24 ? midiToName(note.pitch) : ''}
                   </span>
                   <div
                     onPointerDown={(e) => {
                       e.stopPropagation();
-                      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                      resizeRef.current = {
+                      try {
+                        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                      } catch {
+                        // ignore
+                      }
+                      dragNoteRef.current = {
+                        mode: 'resize',
                         noteId: note.id,
                         startX: e.clientX,
+                        startY: e.clientY,
+                        origBeat: note.startBeat,
+                        origPitch: note.pitch,
                         origDur: note.durationBeats,
+                        moved: false,
                       };
                     }}
                     onClick={(e) => e.stopPropagation()}
@@ -654,7 +901,7 @@ export const PianoRollEditor: React.FC<PianoRollEditorProps> = ({
               <div
                 className="absolute top-0 bottom-0 w-px z-30 pointer-events-none"
                 style={{
-                  left: localPlayhead * BEAT_W,
+                  left: localPlayhead * beatWidth,
                   backgroundColor: 'var(--accent)',
                 }}
               />

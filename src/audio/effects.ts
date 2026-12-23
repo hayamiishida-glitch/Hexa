@@ -1,4 +1,5 @@
-import { EQEffect, MAX_EXTRA_EQ_BANDS, TrackEffects } from '../types/daw';
+import { EQEffect, MAX_EXTRA_EQ_BANDS, TrackEffects, TrackRouteSend } from '../types/daw';
+import { createReverseDspNode, resolveReverseWindowMs, ReverseDspHandle } from './reverseProcessor';
 
 export function createExtraEqPool(ctx: BaseAudioContext): BiquadFilterNode[] {
   const pool: BiquadFilterNode[] = [];
@@ -155,12 +156,18 @@ export interface TrackChannelNodes {
   reverbDry: GainNode;
   reverbWet: GainNode;
   reverbOut: GainNode;
+  reverseDsp: ReverseDspHandle;
+  reverseTone: BiquadFilterNode;
+  reverseDry: GainNode;
+  reverseWet: GainNode;
+  reverseOut: GainNode;
   autoFilter: BiquadFilterNode;
   panner: StereoPannerNode;
   fader: GainNode;
   destination: AudioNode;
   sendReverb: GainNode;
   sendDelay: GainNode;
+  extraSendGains: Map<string, { gain: GainNode; targetInput: AudioNode }>;
   splitter: ChannelSplitterNode | null;
   analyserL: AnalyserNode | null;
   analyserR: AnalyserNode | null;
@@ -179,7 +186,8 @@ export function buildTrackChannel(
   effects: TrackEffects,
   withAnalyser = true,
   reverbSendDest?: AudioNode,
-  delaySendDest?: AudioNode
+  delaySendDest?: AudioNode,
+  bpm = 120
 ): TrackChannelNodes {
   const input = ctx.createGain();
 
@@ -293,6 +301,38 @@ export function buildTrackChannel(
   reverbDry.connect(reverbOut);
   reverbWet.connect(reverbOut);
 
+  // Reverse VST Stage (real-time / offline ring-buffer backward grain processor)
+  const revCfg = effects.reverse ?? {
+    enabled: false,
+    mode: 'reverse' as const,
+    windowMs: 500,
+    syncDivision: '1/4' as const,
+    crossfade: 0.18,
+    feedback: 0.22,
+    tone: 12000,
+    mix: 0.48,
+  };
+  const reverseDsp = createReverseDspNode(ctx, {
+    enabled: revCfg.enabled,
+    mode: revCfg.mode,
+    windowMs: resolveReverseWindowMs(revCfg, bpm),
+    crossfade: revCfg.crossfade,
+    feedback: revCfg.feedback,
+  });
+  const reverseTone = ctx.createBiquadFilter();
+  reverseTone.type = 'lowpass';
+  reverseTone.frequency.value = Math.max(600, Math.min(18000, revCfg.tone));
+  const reverseDry = ctx.createGain();
+  const reverseWet = ctx.createGain();
+  const reverseOut = ctx.createGain();
+
+  reverbOut.connect(reverseDry);
+  reverbOut.connect(reverseDsp.input);
+  reverseDsp.output.connect(reverseTone);
+  reverseTone.connect(reverseWet);
+  reverseDry.connect(reverseOut);
+  reverseWet.connect(reverseOut);
+
   const autoFilter = ctx.createBiquadFilter();
   autoFilter.type = 'lowpass';
   autoFilter.frequency.value = 20000;
@@ -304,6 +344,7 @@ export function buildTrackChannel(
   sendReverb.gain.value = 0;
   const sendDelay = ctx.createGain();
   sendDelay.gain.value = 0;
+  const extraSendGains = new Map<string, { gain: GainNode; targetInput: AudioNode }>();
 
   const hasAnalyser = withAnalyser && 'createAnalyser' in ctx;
   const splitter = hasAnalyser ? (ctx as AudioContext).createChannelSplitter(2) : null;
@@ -330,7 +371,7 @@ export function buildTrackChannel(
     reverbWet.connect(reverbWetAnalyser);
   }
 
-  reverbOut.connect(autoFilter);
+  reverseOut.connect(autoFilter);
   autoFilter.connect(panner);
   panner.connect(fader);
 
@@ -376,12 +417,18 @@ export function buildTrackChannel(
     reverbDry,
     reverbWet,
     reverbOut,
+    reverseDsp,
+    reverseTone,
+    reverseDry,
+    reverseWet,
+    reverseOut,
     autoFilter,
     panner,
     fader,
     destination,
     sendReverb,
     sendDelay,
+    extraSendGains,
     splitter,
     analyserL,
     analyserR,
@@ -394,14 +441,15 @@ export function buildTrackChannel(
     reverbMeterBuf: new Float32Array(new ArrayBuffer(512 * 4)),
   };
 
-  applyTrackEffects(ctx, nodes, effects);
+  applyTrackEffects(ctx, nodes, effects, bpm);
   return nodes;
 }
 
 export function applyTrackEffects(
   ctx: BaseAudioContext,
   nodes: TrackChannelNodes,
-  effects: TrackEffects
+  effects: TrackEffects,
+  bpm = 120
 ): void {
   const t = ctx.currentTime;
   const smooth = 0.025;
@@ -516,6 +564,83 @@ export function applyTrackEffects(
     nodes.reverbDry.gain.setTargetAtTime(1, t, smooth);
     nodes.reverbWet.gain.setTargetAtTime(0, t, smooth);
   }
+
+  // Reverse VST Effect
+  const rev = effects.reverse;
+  if (rev && rev.enabled) {
+    const mix = Math.max(0, Math.min(1, rev.mix));
+    nodes.reverseDsp.update({
+      enabled: true,
+      mode: rev.mode,
+      windowMs: resolveReverseWindowMs(rev, bpm),
+      crossfade: rev.crossfade,
+      feedback: rev.feedback,
+    });
+    nodes.reverseTone.frequency.setTargetAtTime(Math.max(600, Math.min(18000, rev.tone)), t, smooth);
+    nodes.reverseDry.gain.setTargetAtTime(Math.max(0, 1 - mix * 0.85), t, smooth);
+    nodes.reverseWet.gain.setTargetAtTime(mix, t, smooth);
+  } else {
+    nodes.reverseDsp.update({
+      enabled: false,
+      mode: rev?.mode ?? 'reverse',
+      windowMs: resolveReverseWindowMs(rev, bpm),
+      crossfade: rev?.crossfade ?? 0.18,
+      feedback: 0,
+    });
+    nodes.reverseDry.gain.setTargetAtTime(1, t, smooth);
+    nodes.reverseWet.gain.setTargetAtTime(0, t, smooth);
+  }
+}
+
+export function syncTrackExtraSends(
+  ctx: BaseAudioContext,
+  sourceNodes: TrackChannelNodes,
+  routes: TrackRouteSend[] | undefined,
+  getTargetChannel: (targetTrackId: string) => TrackChannelNodes | undefined,
+  canRouteTo: (targetTrackId: string) => boolean
+): void {
+  const desired = new Map<string, { amount: number; targetInput: AudioNode }>();
+  if (Array.isArray(routes)) {
+    for (const r of routes) {
+      if (!r || !r.enabled || !r.targetTrackId || !canRouteTo(r.targetTrackId)) continue;
+      const targetCh = getTargetChannel(r.targetTrackId);
+      if (!targetCh) continue;
+      desired.set(r.targetTrackId, {
+        amount: Math.max(0, Math.min(1.25, r.amount)),
+        targetInput: targetCh.input,
+      });
+    }
+  }
+
+  // Disconnect stale sends
+  sourceNodes.extraSendGains.forEach((entry, targetId) => {
+    const next = desired.get(targetId);
+    if (!next || next.targetInput !== entry.targetInput) {
+      try {
+        sourceNodes.fader.disconnect(entry.gain);
+        entry.gain.disconnect();
+      } catch {
+        // ignore
+      }
+      sourceNodes.extraSendGains.delete(targetId);
+    }
+  });
+
+  // Connect or update active sends
+  const t = ctx.currentTime;
+  desired.forEach((cfg, targetId) => {
+    let entry = sourceNodes.extraSendGains.get(targetId);
+    if (!entry) {
+      const gain = ctx.createGain();
+      gain.gain.value = cfg.amount;
+      sourceNodes.fader.connect(gain);
+      gain.connect(cfg.targetInput);
+      entry = { gain, targetInput: cfg.targetInput };
+      sourceNodes.extraSendGains.set(targetId, entry);
+    } else {
+      entry.gain.gain.setTargetAtTime(cfg.amount, t, 0.025);
+    }
+  });
 }
 
 export function rerouteTrackChannel(nodes: TrackChannelNodes, nextDestination: AudioNode): void {
@@ -532,10 +657,23 @@ export function rerouteTrackChannel(nodes: TrackChannelNodes, nextDestination: A
 export function disconnectTrackChannel(nodes: TrackChannelNodes): void {
   try {
     nodes.input.disconnect();
+    nodes.reverseDsp.disconnect();
+    nodes.reverseDry.disconnect();
+    nodes.reverseWet.disconnect();
+    nodes.reverseTone.disconnect();
+    nodes.reverseOut.disconnect();
     nodes.autoFilter.disconnect();
     nodes.fader.disconnect();
     nodes.sendReverb.disconnect();
     nodes.sendDelay.disconnect();
+    nodes.extraSendGains.forEach((entry) => {
+      try {
+        entry.gain.disconnect();
+      } catch {
+        // ignore
+      }
+    });
+    nodes.extraSendGains.clear();
     nodes.splitter?.disconnect();
     nodes.analyserL?.disconnect();
     nodes.analyserR?.disconnect();
