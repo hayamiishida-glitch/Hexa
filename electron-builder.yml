@@ -1,12 +1,12 @@
 appId: com.hexastudio.hexa
 productName: Hexa
 copyright: Copyright © 2026 Hexa Studio
-compression: maximum
+compression: normal
 npmRebuild: false
 asar: true
 
 directories:
-  buildResources: build
+  buildResources: electron/icons
   output: release
 
 files:
@@ -16,8 +16,13 @@ files:
   - "!dist/assets/aistudio/**"
   - "!node_modules/**"
 
+extraResources:
+  - from: electron/icons
+    to: icons
+
 win:
-  icon: build/icon.ico
+  icon: electron/icons/icon.ico
+  signAndEditExecutable: true
   target:
     - target: nsis
       arch:
@@ -28,19 +33,20 @@ nsis:
   perMachine: true
   allowToChangeInstallationDirectory: true
   allowElevation: true
+  differentialPackage: false
   createDesktopShortcut: always
   createStartMenuShortcut: true
   menuCategory: Hexa Studio
   shortcutName: Hexa
-  installerIcon: build/icon.ico
-  uninstallerIcon: build/icon.ico
-  installerHeaderIcon: build/icon.ico
+  installerIcon: electron/icons/icon.ico
+  uninstallerIcon: electron/icons/icon.ico
+  installerHeaderIcon: electron/icons/icon.ico
   deleteAppDataOnUninstall: false
   license: LICENSE
   artifactName: Hexa-v${version}-windows-x64-setup.${ext}
 
 mac:
-  icon: build/icon.png
+  icon: electron/icons/icon.png
   category: public.app-category.music
   hardenedRuntime: false
   identity: null

@@ -13,9 +13,10 @@
     "preview": "vite preview",
     "clean": "rm -rf dist release",
     "lint": "tsc --noEmit",
-    "dist:win": "npm run build && electron-builder --win nsis --x64 --publish never",
-    "dist:mac": "npm run build && electron-builder --mac dmg --arm64 --x64 --publish never",
-    "dist:all": "npm run build && electron-builder --win nsis --mac dmg --publish never"
+    "verify": "node scripts/verify-app.mjs",
+    "dist:win": "npm run build && npm run verify && electron-builder --win nsis --x64 --publish never",
+    "dist:mac": "npm run build && npm run verify && electron-builder --mac dmg --arm64 --x64 --publish never",
+    "dist:all": "npm run build && npm run verify && electron-builder --win nsis --mac dmg --publish never"
   },
   "dependencies": {
     "@fontsource/jetbrains-mono": "^5.3.1",

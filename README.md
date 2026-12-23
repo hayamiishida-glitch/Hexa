@@ -33,8 +33,7 @@ git push origin v0.1.0-alpha.1
 ## Repository Layout
 
 - `src/` — Complete Hexa UI, audio engine, instruments, effects, and offline bundled fonts
-- `electron/` — Minimal native desktop wrapper (single-instance lock, window controls, macOS menu, mic permissions)
-- `build/` — App icons (`icon.ico` for Windows, `icon.png` for macOS)
+- `electron/` — Minimal native desktop wrapper (single-instance lock, window controls, macOS menu, mic permissions) and app icons (`icons/icon.ico`, `icons/icon.png`)
 - `electron-builder.yml` — Unified Windows + macOS standalone installer config
 - `.github/workflows/hexa-alpha-release.yml` — Automated parallel Windows + macOS release pipeline
 

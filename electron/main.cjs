@@ -1,7 +1,10 @@
-const { app, BrowserWindow, Menu, ipcMain, session, shell, systemPreferences } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, systemPreferences } = require('electron');
+const fs = require('fs');
 const path = require('path');
 
 app.setName('Hexa');
+// Allow Web Audio playback and previews without gesture blocks in the desktop app.
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 let mainWindow = null;
 const isMac = process.platform === 'darwin';
@@ -20,7 +23,21 @@ if (!hasSingleInstanceLock) {
 
 function getAppIcon() {
   const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
-  return path.join(__dirname, '..', 'build', iconFile);
+  if (app.isPackaged) {
+    const resourceIcon = path.join(process.resourcesPath, 'icons', iconFile);
+    if (fs.existsSync(resourceIcon)) {
+      return resourceIcon;
+    }
+  }
+  return path.join(__dirname, 'icons', iconFile);
+}
+
+function showLoadError(title, detail) {
+  try {
+    dialog.showErrorBox(title, detail);
+  } catch {
+    // Fallback if dialog is unavailable during teardown
+  }
 }
 
 function setupAppMenu() {
@@ -73,6 +90,8 @@ function setupAppMenu() {
 }
 
 function createWindow() {
+  const iconPath = getAppIcon();
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -80,7 +99,7 @@ function createWindow() {
     minHeight: 680,
     frame: false,
     backgroundColor: '#0b0d10',
-    icon: getAppIcon(),
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -88,6 +107,8 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
       backgroundThrottling: false,
+      spellcheck: false,
+      devTools: true,
     },
   });
 
@@ -95,10 +116,36 @@ function createWindow() {
     mainWindow.removeMenu();
   }
 
-  mainWindow.once('ready-to-show', () => {
+  let shown = false;
+  const revealWindow = () => {
+    if (shown) return;
+    shown = true;
+    clearTimeout(fallbackShowTimer);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
     }
+  };
+
+  // Fallback in case 'ready-to-show' does not fire on specific GPU/driver combinations.
+  const fallbackShowTimer = setTimeout(revealWindow, 3000);
+
+  mainWindow.once('ready-to-show', revealWindow);
+
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return;
+    revealWindow();
+    showLoadError(
+      'Hexa failed to load',
+      `Unable to load interface (${errorCode}: ${errorDescription}).\n${validatedURL || ''}`
+    );
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (details.reason === 'clean-exit') return;
+    showLoadError(
+      'Hexa renderer stopped',
+      `The audio workstation interface stopped unexpectedly (${details.reason}). Please restart Hexa.`
+    );
   });
 
   mainWindow.on('maximize', () => {
@@ -114,6 +161,7 @@ function createWindow() {
   });
 
   mainWindow.on('closed', () => {
+    clearTimeout(fallbackShowTimer);
     mainWindow = null;
   });
 
@@ -126,9 +174,16 @@ function createWindow() {
 
   const devUrl = process.env.HEXA_DEV_URL;
   if (devUrl) {
-    mainWindow.loadURL(devUrl);
+    mainWindow.loadURL(devUrl).catch((err) => {
+      revealWindow();
+      showLoadError('Hexa failed to start', `Could not connect to ${devUrl}\n${err?.message || err}`);
+    });
   } else {
-    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+    const entryHtml = path.join(__dirname, '..', 'dist', 'index.html');
+    mainWindow.loadFile(entryHtml).catch((err) => {
+      revealWindow();
+      showLoadError('Hexa failed to start', `Could not load ${entryHtml}\n${err?.message || err}`);
+    });
   }
 }
 

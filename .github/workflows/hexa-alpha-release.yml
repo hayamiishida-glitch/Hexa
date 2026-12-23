@@ -35,11 +35,14 @@ jobs:
         shell: pwsh
         run: npm install --legacy-peer-deps
 
-      - name: Type-check and build Hexa
+      - name: Lint, build, and verify Hexa
         shell: pwsh
         run: |
-          npx tsc --noEmit
+          npm run lint
           npm run build
+          node --check electron/main.cjs
+          node --check electron/preload.cjs
+          npm run verify
 
       - name: Install Electron packager
         shell: pwsh
@@ -48,6 +51,27 @@ jobs:
       - name: Build Windows standalone installer
         shell: pwsh
         run: npx electron-builder --win nsis --x64 --publish never
+
+      - name: Verify Windows standalone package
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $installer = "release/Hexa-v$ver-windows-x64-setup.exe"
+          $unpackedExe = "release/win-unpacked/Hexa.exe"
+          $asar = "release/win-unpacked/resources/app.asar"
+          $icon = "release/win-unpacked/resources/icons/icon.ico"
+          foreach ($path in @($installer, $unpackedExe, $asar, $icon)) {
+            if (-not (Test-Path $path)) {
+              Write-Error "Missing expected packaged file: $path"
+              exit 1
+            }
+          }
+          $sizeMB = [math]::Round((Get-Item $installer).Length / 1MB, 2)
+          Write-Host "Windows installer size: $sizeMB MB"
+          if ($sizeMB -lt 50) {
+            Write-Error "Windows installer is unexpectedly small ($sizeMB MB < 50 MB)"
+            exit 1
+          }
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
@@ -79,16 +103,44 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Type-check and build Hexa
+      - name: Lint, build, and verify Hexa
         run: |
-          npx tsc --noEmit
+          npm run lint
           npm run build
+          node --check electron/main.cjs
+          node --check electron/preload.cjs
+          npm run verify
 
       - name: Install Electron packager
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
       - name: Build macOS standalone installers (Apple Silicon & Intel)
         run: npx electron-builder --mac dmg --arm64 --x64 --publish never
+
+      - name: Verify macOS standalone packages
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          for ARCH in arm64 x64; do
+            DMG="release/Hexa-v${VER}-mac-${ARCH}.dmg"
+            if [ ! -f "$DMG" ]; then
+              echo "Missing expected macOS installer: $DMG"
+              exit 1
+            fi
+            SIZE_MB=$(node -e "const fs=require('fs'); console.log(Math.round(fs.statSync('$DMG').size / 1048576));")
+            echo "macOS ($ARCH) installer size: ${SIZE_MB} MB"
+            if [ "$SIZE_MB" -lt 50 ]; then
+              echo "macOS ($ARCH) installer is unexpectedly small (${SIZE_MB} MB < 50 MB)"
+              exit 1
+            fi
+          done
+          for APP in release/mac-arm64/Hexa.app release/mac/Hexa.app; do
+            if [ ! -d "$APP" ]; then
+              echo "Missing expected macOS app bundle: $APP"
+              exit 1
+            fi
+            test -f "$APP/Contents/Resources/app.asar"
+            test -f "$APP/Contents/Resources/icons/icon.png"
+          done
 
       - name: Upload macOS installer artifacts
         uses: actions/upload-artifact@v4
