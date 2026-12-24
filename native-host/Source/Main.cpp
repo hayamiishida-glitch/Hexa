@@ -130,7 +130,7 @@ public:
 
         // Initialize audio hardware asynchronously after ready handshake
         juce::MessageManager::callAsync([this]() {
-            if (!engine_) return;
+            if (!running_.load() || !engine_) return;
             std::string audioErr;
             engine_->initializeAudio(audioErr);
         });
@@ -208,7 +208,9 @@ private:
 
                 if (needsMessageThread) {
                     juce::MessageManager::callAsync([this, reqId, cmd, req]() {
+                        if (!running_.load()) return;
                         nlohmann::json resp = handleCommand(cmd, req);
+                        if (!running_.load()) return;
                         resp["id"] = reqId;
                         sendJson(resp);
                     });

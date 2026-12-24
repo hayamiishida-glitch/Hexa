@@ -287,6 +287,10 @@ class DawAudioEngine {
   private diagnosticLog: Array<{ timestamp: number; time: string; category: string; message: string }> = [];
   private nativeEventsSubscribed = false;
   private activeDriverName: string | undefined;
+  private selectedNativeDevice = 'auto';
+  private lastBoundOutputLabel = '';
+  private listDevicesInFlight: Promise<AudioHardwareInfo> | null = null;
+  private listDevicesInFlightWithPerm = false;
   private micMonitorGain: GainNode | null = null;
   private micMonitorConnected = false;
   private micMonitorEnabled = false;
@@ -322,7 +326,10 @@ class DawAudioEngine {
     if (this.nativeEventsSubscribed || !window.hexaVst) return;
     this.nativeEventsSubscribed = true;
 
-    window.hexaVst.onDeviceReset?.((payload) => {
+    window.hexaVst.onDeviceReset?.((rawPayload) => {
+      if (!rawPayload) return;
+      const wrapped = rawPayload as HexaAudioDeviceState & { device?: HexaAudioDeviceState };
+      const payload = wrapped.device && typeof wrapped.device === 'object' ? wrapped.device : wrapped;
       if (!payload) return;
       if (payload.currentType) this.activeDriverName = payload.currentType;
       if (typeof payload.currentInput === 'string') this.nativeInputDeviceName = payload.currentInput;
@@ -2463,6 +2470,21 @@ class DawAudioEngine {
   }
 
   public async listAudioDevices(requestPermission = false): Promise<AudioHardwareInfo> {
+    if (this.listDevicesInFlight && (!requestPermission || this.listDevicesInFlightWithPerm)) {
+      return this.listDevicesInFlight;
+    }
+    const run = this.performListAudioDevices(requestPermission).finally(() => {
+      if (this.listDevicesInFlight === run) {
+        this.listDevicesInFlight = null;
+        this.listDevicesInFlightWithPerm = false;
+      }
+    });
+    this.listDevicesInFlight = run;
+    this.listDevicesInFlightWithPerm = requestPermission;
+    return run;
+  }
+
+  private async performListAudioDevices(requestPermission = false): Promise<AudioHardwareInfo> {
     this.setupNativeEventListeners();
     if (requestPermission && typeof navigator.mediaDevices?.getUserMedia === 'function') {
       await this.ensureMicAccess();
@@ -2583,6 +2605,9 @@ class DawAudioEngine {
       outputs.find((d) => d.deviceId === this.selectedOutputDeviceId) ||
       outputs.find((d) => d.deviceId === 'default') ||
       outputs[0];
+    if (boundOutObj?.label) {
+      this.lastBoundOutputLabel = boundOutObj.label;
+    }
     const boundOutputLabel = this.nativeOutputDeviceName || boundOutObj?.label || 'System Default Output';
 
     const ctxRateMismatch = Boolean(
@@ -2793,6 +2818,7 @@ class DawAudioEngine {
     bufferSize?: number;
     safeMode?: boolean;
     driverType?: string;
+    nativeDevice?: string;
     clockSource?: string;
     inputChannels?: number;
     outputChannels?: number;
@@ -2814,6 +2840,9 @@ class DawAudioEngine {
     }
     if (opts.driverType !== undefined) {
       this.preferredDriverType = opts.driverType || 'auto';
+    }
+    if (opts.nativeDevice !== undefined) {
+      this.selectedNativeDevice = opts.nativeDevice || 'auto';
     }
     if (opts.clockSource !== undefined) {
       this.clockSource = opts.clockSource || 'usb-internal';
@@ -2852,6 +2881,7 @@ class DawAudioEngine {
     bufferSize?: number;
     safeMode?: boolean;
     driverType?: string;
+    nativeDevice?: string;
     inputDeviceId?: string;
     outputDeviceId?: string;
     clockSource?: string;
@@ -2872,15 +2902,24 @@ class DawAudioEngine {
 
     if (window.hexaVst?.setAudioDevice) {
       try {
+        const explicitNative =
+          this.selectedNativeDevice && this.selectedNativeDevice !== 'auto'
+            ? this.selectedNativeDevice
+            : undefined;
         const res = await window.hexaVst.setAudioDevice({
           deviceType: this.preferredDriverType !== 'auto' ? this.preferredDriverType : undefined,
+          inputDevice: explicitNative,
+          outputDevice: explicitNative,
+          preferredDeviceHint: this.lastBoundOutputLabel || undefined,
           sampleRate: this.preferredSampleRate,
           bufferSize: this.preferredBufferSize,
           inputChannels: this.preferredInputChannels,
           outputChannels: this.preferredOutputChannels,
         });
-        if (res?.ok) {
+        if (res) {
           if (res.currentType) this.activeDriverName = res.currentType;
+          if (Array.isArray(res.deviceTypes)) this.nativeDriverTypes = res.deviceTypes;
+          if (Array.isArray(res.installedAsioDrivers)) this.nativeInstalledAsioDrivers = res.installedAsioDrivers;
           if (Array.isArray(res.sampleRates)) this.nativeSupportedSampleRates = res.sampleRates;
           if (Array.isArray(res.bufferSizes)) this.nativeSupportedBufferSizes = res.bufferSizes;
           if (typeof res.hasControlPanel === 'boolean') this.nativeHasControlPanel = res.hasControlPanel;
@@ -2900,13 +2939,15 @@ class DawAudioEngine {
           this.nativeIsExclusive = Boolean(res.isExclusive);
           this.nativeIsSharedMode = Boolean(res.isSharedMode);
           this.nativeCallbackAttached = Boolean(res.callbackAttached);
-          this.pushDiagnostic(
-            'audio',
-            `RE-SYNC: driver="${this.activeDriverName || this.preferredDriverType}" requested=${this.preferredSampleRate}Hz/${this.preferredBufferSize}smp actual=${this.nativeActualSampleRate || 0}Hz/${this.nativeActualBufferSize || 0}smp open=${this.nativeDeviceOpen}`
-          );
-        } else if (res?.error) {
-          message = res.error;
-          this.pushDiagnostic('fault', `RE-SYNC error: ${res.error}`);
+          if (res.ok) {
+            this.pushDiagnostic(
+              'audio',
+              `RE-SYNC: driver="${this.activeDriverName || this.preferredDriverType}" dev="${this.nativeOutputDeviceName || 'auto'}" requested=${this.preferredSampleRate}Hz/${this.preferredBufferSize}smp actual=${this.nativeActualSampleRate || 0}Hz/${this.nativeActualBufferSize || 0}smp open=${this.nativeDeviceOpen}`
+            );
+          } else if (res.error) {
+            message = res.error;
+            this.pushDiagnostic('fault', `RE-SYNC error: ${res.error}`);
+          }
         }
       } catch {
         // ignore native device error when running without native host

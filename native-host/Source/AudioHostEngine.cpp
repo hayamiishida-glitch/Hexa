@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -93,6 +94,223 @@ int driverTypeRank(const juce::String& name) noexcept {
     if (name.equalsIgnoreCase("Windows Audio")) return 3;
     if (name.equalsIgnoreCase("DirectSound")) return 4;
     return 5;
+}
+
+#if defined(_MSC_VER)
+  #define HEXA_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+  #define HEXA_NOINLINE __attribute__((noinline))
+#else
+  #define HEXA_NOINLINE
+#endif
+
+struct ScopedFlagGuard {
+    std::atomic<bool>& flag;
+    bool prev = false;
+    explicit ScopedFlagGuard(std::atomic<bool>& f) noexcept : flag(f) {
+        prev = flag.exchange(true, std::memory_order_acq_rel);
+    }
+    ~ScopedFlagGuard() noexcept {
+        flag.store(prev, std::memory_order_release);
+    }
+    ScopedFlagGuard(const ScopedFlagGuard&) = delete;
+    ScopedFlagGuard& operator=(const ScopedFlagGuard&) = delete;
+};
+
+HEXA_NOINLINE void callScanDeviceType(juce::AudioIODeviceType* type) {
+    if (!type) return;
+    try {
+        type->scanForDevices();
+    } catch (...) {}
+}
+
+HEXA_NOINLINE void callSetCurrentAudioDeviceType(juce::AudioDeviceManager* mgr,
+                                                const char* typeUtf8,
+                                                bool treatAsChosen) {
+    if (!mgr || !typeUtf8) return;
+    try {
+        mgr->setCurrentAudioDeviceType(juce::String::fromUTF8(typeUtf8), treatAsChosen);
+    } catch (...) {}
+}
+
+HEXA_NOINLINE void callSetAudioDeviceSetup(juce::AudioDeviceManager* mgr,
+                                           const juce::AudioDeviceManager::AudioDeviceSetup* setup,
+                                           bool treatAsChosen,
+                                           char* errBuf,
+                                           size_t errCap) {
+    if (errBuf && errCap > 0) errBuf[0] = '\0';
+    if (!mgr || !setup) return;
+    try {
+        const juce::String err = mgr->setAudioDeviceSetup(*setup, treatAsChosen);
+        if (err.isNotEmpty() && errBuf && errCap > 0) {
+            err.copyToUTF8(errBuf, static_cast<int>(errCap));
+        }
+    } catch (const std::exception& e) {
+        if (errBuf && errCap > 0) {
+            std::snprintf(errBuf, errCap, "%s", e.what());
+        }
+    } catch (...) {
+        if (errBuf && errCap > 0) {
+            std::snprintf(errBuf, errCap, "Unknown C++ driver exception");
+        }
+    }
+}
+
+HEXA_NOINLINE void callCloseAudioDevice(juce::AudioDeviceManager* mgr) {
+    if (!mgr) return;
+    try {
+        mgr->closeAudioDevice();
+    } catch (...) {}
+}
+
+HEXA_NOINLINE void callShowControlPanel(juce::AudioIODevice* dev, bool* openedOut) {
+    if (openedOut) *openedOut = false;
+    if (!dev) return;
+    try {
+        const bool ok = dev->showControlPanel();
+        if (openedOut) *openedOut = ok;
+    } catch (...) {
+        if (openedOut) *openedOut = false;
+    }
+}
+
+bool sehScanDeviceType(juce::AudioIODeviceType* type, unsigned long* codeOut = nullptr) noexcept {
+    if (codeOut) *codeOut = 0;
+    if (!type) return false;
+#if defined(_WIN32) && defined(_MSC_VER)
+    __try {
+        callScanDeviceType(type);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (codeOut) *codeOut = GetExceptionCode();
+        return false;
+    }
+#else
+    callScanDeviceType(type);
+    return true;
+#endif
+}
+
+bool sehSetCurrentAudioDeviceType(juce::AudioDeviceManager* mgr,
+                                  const char* typeUtf8,
+                                  bool treatAsChosen,
+                                  unsigned long* codeOut = nullptr) noexcept {
+    if (codeOut) *codeOut = 0;
+    if (!mgr || !typeUtf8) return false;
+#if defined(_WIN32) && defined(_MSC_VER)
+    __try {
+        callSetCurrentAudioDeviceType(mgr, typeUtf8, treatAsChosen);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (codeOut) *codeOut = GetExceptionCode();
+        return false;
+    }
+#else
+    callSetCurrentAudioDeviceType(mgr, typeUtf8, treatAsChosen);
+    return true;
+#endif
+}
+
+bool sehSetAudioDeviceSetup(juce::AudioDeviceManager* mgr,
+                            const juce::AudioDeviceManager::AudioDeviceSetup* setup,
+                            bool treatAsChosen,
+                            char* errBuf,
+                            size_t errCap,
+                            unsigned long* codeOut = nullptr) noexcept {
+    if (codeOut) *codeOut = 0;
+    if (errBuf && errCap > 0) errBuf[0] = '\0';
+    if (!mgr || !setup) return false;
+#if defined(_WIN32) && defined(_MSC_VER)
+    __try {
+        callSetAudioDeviceSetup(mgr, setup, treatAsChosen, errBuf, errCap);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (codeOut) *codeOut = GetExceptionCode();
+        return false;
+    }
+#else
+    callSetAudioDeviceSetup(mgr, setup, treatAsChosen, errBuf, errCap);
+    return true;
+#endif
+}
+
+bool sehCloseAudioDevice(juce::AudioDeviceManager* mgr, unsigned long* codeOut = nullptr) noexcept {
+    if (codeOut) *codeOut = 0;
+    if (!mgr) return false;
+#if defined(_WIN32) && defined(_MSC_VER)
+    __try {
+        callCloseAudioDevice(mgr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (codeOut) *codeOut = GetExceptionCode();
+        return false;
+    }
+#else
+    callCloseAudioDevice(mgr);
+    return true;
+#endif
+}
+
+bool sehShowControlPanel(juce::AudioIODevice* dev, bool* openedOut, unsigned long* codeOut = nullptr) noexcept {
+    if (codeOut) *codeOut = 0;
+    if (openedOut) *openedOut = false;
+    if (!dev) return false;
+#if defined(_WIN32) && defined(_MSC_VER)
+    __try {
+        callShowControlPanel(dev, openedOut);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (codeOut) *codeOut = GetExceptionCode();
+        return false;
+    }
+#else
+    callShowControlPanel(dev, openedOut);
+    return true;
+#endif
+}
+
+std::string formatSehCode(unsigned long code) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%08lX", code);
+    return std::string(buf);
+}
+
+int scoreAudioDeviceCandidate(const juce::String& candidate,
+                              const juce::String& hint,
+                              bool isDefault) {
+    int score = isDefault ? 5 : 0;
+    const juce::String candLower = candidate.toLowerCase();
+
+    if (hint.isNotEmpty()) {
+        juce::String cleaned = hint.toLowerCase();
+        cleaned = cleaned.replace("default - ", " ")
+                         .replace("speakers", " ")
+                         .replace("headphones", " ")
+                         .replace("headphone", " ")
+                         .replace("line out", " ")
+                         .replace("audio", " ")
+                         .replace("(", " ")
+                         .replace(")", " ")
+                         .replace("-", " ");
+        juce::StringArray tokens;
+        tokens.addTokens(cleaned, " \t,./", "");
+        tokens.removeEmptyStrings();
+        for (const auto& tok : tokens) {
+            if (tok.length() < 2) continue;
+            if (candLower.contains(tok)) {
+                score += (tok == "usb" || tok == "thunderbolt") ? 35 : 100;
+            } else if (tok == "usb" && candLower.contains("thunderbolt")) {
+                score -= 25;
+            }
+        }
+    }
+
+    if (candLower.contains("flexasio")) score += 45;
+    else if (candLower.contains("asio4all")) score += 40;
+    else if (candLower.contains("wasapi")) score += 30;
+    if (candLower.contains("usb")) score += 15;
+
+    return score;
 }
 
 } // namespace
@@ -377,6 +595,9 @@ bool AudioHostEngine::initializeAudio(std::string& errorOut) {
 }
 
 void AudioHostEngine::shutdown() {
+    if (aliveFlag_) {
+        aliveFlag_->store(false, std::memory_order_release);
+    }
     diskRecorder_.stopRecording();
 
     for (auto& slot : liveTrackSlots_) {
@@ -394,7 +615,7 @@ void AudioHostEngine::shutdown() {
             deviceManager_.removeAudioCallback(this);
         }
         if (audioInitialized_) {
-            deviceManager_.closeAudioDevice();
+            sehCloseAudioDevice(&deviceManager_, nullptr);
             audioInitialized_ = false;
         }
     }
@@ -424,7 +645,7 @@ void AudioHostEngine::ensurePreferredDriverType() {
         }
     }
     if (best != nullptr && deviceManager_.getCurrentAudioDeviceType() != best->getTypeName()) {
-        deviceManager_.setCurrentAudioDeviceType(best->getTypeName(), true);
+        sehSetCurrentAudioDeviceType(&deviceManager_, best->getTypeName().toRawUTF8(), false, nullptr);
     }
 }
 
@@ -552,7 +773,11 @@ void AudioHostEngine::reprepareAllPlugins(double newSr, int newBs, const char* r
 }
 
 void AudioHostEngine::changeListenerCallback(juce::ChangeBroadcaster* source) {
-    if (source != &deviceManager_) return;
+    if (source != &deviceManager_ ||
+        suppressChangeCallback_.load(std::memory_order_acquire) ||
+        !audioInitialized_) {
+        return;
+    }
 
     auto* activeDev = deviceManager_.getCurrentAudioDevice();
     if (!activeDev) {
@@ -630,7 +855,9 @@ void AudioHostEngine::audioDeviceAboutToStart(juce::AudioIODevice* device) {
         }
     }
     if (anyMismatch && !reprepareScheduled_.exchange(true, std::memory_order_acq_rel)) {
-        juce::MessageManager::callAsync([this, sr, bs]() {
+        auto alive = aliveFlag_;
+        juce::MessageManager::callAsync([this, alive, sr, bs]() {
+            if (!alive->load(std::memory_order_acquire)) return;
             reprepareAllPlugins(sr, bs, "audioDeviceAboutToStart");
         });
     }
@@ -733,7 +960,9 @@ void AudioHostEngine::audioDeviceIOCallbackWithContext(const float* const* input
             entry->needsReprepare.store(true, std::memory_order_release);
             if (!reprepareScheduled_.exchange(true, std::memory_order_acq_rel)) {
                 const int bsSnap = rtBlockSize_.load(std::memory_order_relaxed);
-                juce::MessageManager::callAsync([this, cbSr, bsSnap]() {
+                auto alive = aliveFlag_;
+                juce::MessageManager::callAsync([this, alive, cbSr, bsSnap]() {
+                    if (!alive->load(std::memory_order_acquire)) return;
                     reprepareAllPlugins(cbSr, bsSnap > 0 ? bsSnap : 128, "RT callback SR/BS lock guard");
                 });
             }
@@ -1596,7 +1825,12 @@ nlohmann::json AudioHostEngine::listAudioDevices() {
     });
     for (auto* type : sortedTypes) {
         if (!type) continue;
-        type->scanForDevices();
+        unsigned long sehCode = 0;
+        if (!sehScanDeviceType(type, &sehCode)) {
+            appendDiagnostic("RESET", "scanForDevices threw driver exception for \"" +
+                                          type->getTypeName().toStdString() + "\": " + formatSehCode(sehCode));
+            continue;
+        }
         nlohmann::json inputs = nlohmann::json::array();
         nlohmann::json outputs = nlohmann::json::array();
         for (const auto& name : type->getDeviceNames(true)) inputs.push_back(name.toStdString());
@@ -1735,13 +1969,23 @@ nlohmann::json AudioHostEngine::listMidiDevices() {
 }
 
 nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
+    ScopedFlagGuard suppressGuard(suppressChangeCallback_);
+
     juce::String requestedType;
     if (opts.contains("deviceType") && opts["deviceType"].is_string()) {
-        requestedType = juce::String::fromUTF8(opts["deviceType"].get<std::string>().c_str());
+        requestedType = juce::String::fromUTF8(opts["deviceType"].get<std::string>().c_str()).trim();
     }
 
-    if (requestedType.isNotEmpty() && requestedType != "auto") {
-        deviceManager_.setCurrentAudioDeviceType(requestedType, true);
+    const juce::String prevType = deviceManager_.getCurrentAudioDeviceType();
+    if (requestedType.isNotEmpty() && !requestedType.equalsIgnoreCase("auto")) {
+        unsigned long typeSeh = 0;
+        if (deviceManager_.getCurrentAudioDeviceType() != requestedType) {
+            sehCloseAudioDevice(&deviceManager_, nullptr);
+            if (!sehSetCurrentAudioDeviceType(&deviceManager_, requestedType.toRawUTF8(), false, &typeSeh)) {
+                appendDiagnostic("RESYNC", "setCurrentAudioDeviceType(" + requestedType.toStdString() +
+                                               ") SEH fault " + formatSehCode(typeSeh));
+            }
+        }
     } else {
         ensurePreferredDriverType();
     }
@@ -1760,29 +2004,21 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
     requestedSampleRate_ = reqSr;
     requestedBufferSize_ = reqBs;
 
+    juce::String explicitIn;
+    juce::String explicitOut;
+    juce::String preferredHint;
     if (opts.contains("inputDevice") && opts["inputDevice"].is_string()) {
-        setup.inputDeviceName = juce::String::fromUTF8(opts["inputDevice"].get<std::string>().c_str());
+        explicitIn = juce::String::fromUTF8(opts["inputDevice"].get<std::string>().c_str()).trim();
+        if (explicitIn.equalsIgnoreCase("auto") || explicitIn.equalsIgnoreCase("default")) explicitIn.clear();
     }
     if (opts.contains("outputDevice") && opts["outputDevice"].is_string()) {
-        setup.outputDeviceName = juce::String::fromUTF8(opts["outputDevice"].get<std::string>().c_str());
+        explicitOut = juce::String::fromUTF8(opts["outputDevice"].get<std::string>().c_str()).trim();
+        if (explicitOut.equalsIgnoreCase("auto") || explicitOut.equalsIgnoreCase("default")) explicitOut.clear();
     }
-    if ((isExclusiveWasapi || isAsio) && setup.outputDeviceName.isEmpty()) {
-        if (auto* t = deviceManager_.getCurrentDeviceTypeObject()) {
-            t->scanForDevices();
-            const auto outNames = t->getDeviceNames(false);
-            const int defIdx = t->getDefaultDeviceIndex(false);
-            if (!outNames.isEmpty()) {
-                setup.outputDeviceName = (defIdx >= 0 && defIdx < outNames.size()) ? outNames[defIdx] : outNames[0];
-            }
-        }
+    if (opts.contains("preferredDeviceHint") && opts["preferredDeviceHint"].is_string()) {
+        preferredHint = juce::String::fromUTF8(opts["preferredDeviceHint"].get<std::string>().c_str()).trim();
     }
-    if (isAsio) {
-        if (setup.outputDeviceName.isNotEmpty() && setup.inputDeviceName != setup.outputDeviceName) {
-            setup.inputDeviceName = setup.outputDeviceName;
-        } else if (setup.inputDeviceName.isNotEmpty() && setup.outputDeviceName.isEmpty()) {
-            setup.outputDeviceName = setup.inputDeviceName;
-        }
-    }
+
     if (opts.contains("sampleRate") && opts["sampleRate"].is_number()) {
         const double sr = opts["sampleRate"].get<double>();
         if (sr >= 8000.0 && sr <= 384000.0) {
@@ -1810,34 +2046,149 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
         setup.outputChannels.setRange(0, outCount, true);
     }
 
-    juce::String err = deviceManager_.setAudioDeviceSetup(setup, true);
-    if (err.isNotEmpty()) {
-        appendDiagnostic("RESYNC", "setAudioDevice failed: " + err.toStdString());
-        return { { "ok", false }, { "error", err.toStdString() } };
+    juce::StringArray candidateOutputs;
+    if (explicitOut.isNotEmpty()) {
+        candidateOutputs.add(explicitOut);
+    } else if (isAsio || isExclusiveWasapi) {
+        if (auto* t = deviceManager_.getCurrentDeviceTypeObject()) {
+            unsigned long scanCode = 0;
+            if (sehScanDeviceType(t, &scanCode)) {
+                const auto outNames = t->getDeviceNames(false);
+                const int defIdx = t->getDefaultDeviceIndex(false);
+                const juce::String defName = (defIdx >= 0 && defIdx < outNames.size()) ? outNames[defIdx] : juce::String();
+                struct RankedCandidate {
+                    juce::String name;
+                    int score;
+                    int index;
+                };
+                std::vector<RankedCandidate> ranked;
+                for (int i = 0; i < outNames.size(); ++i) {
+                    const auto& nm = outNames[i];
+                    ranked.push_back({ nm, scoreAudioDeviceCandidate(nm, preferredHint, nm == defName), i });
+                }
+                std::sort(ranked.begin(), ranked.end(), [](const RankedCandidate& a, const RankedCandidate& b) {
+                    if (a.score != b.score) return a.score > b.score;
+                    return a.index < b.index;
+                });
+                for (const auto& rc : ranked) {
+                    candidateOutputs.add(rc.name);
+                }
+            } else {
+                appendDiagnostic("RESYNC", "Device scan SEH fault on type \"" + activeType.toStdString() +
+                                               "\": " + formatSehCode(scanCode));
+            }
+        }
+    }
+    if (candidateOutputs.isEmpty()) {
+        candidateOutputs.add(explicitOut.isNotEmpty() ? explicitOut : juce::String());
     }
 
-    // Settling & re-open guard on sample-rate switches or channel drops (USB/ASIO clock lock)
-    auto* dev = deviceManager_.getCurrentAudioDevice();
-    const bool needsReopen =
-        dev == nullptr ||
-        (reqSr > 0.0 && std::abs(dev->getCurrentSampleRate() - reqSr) > 1.0) ||
-        dev->getActiveOutputChannels().countNumberOfSetBits() == 0;
+    juce::String lastErr;
+    std::vector<std::string> failedNotes;
+    bool openedWorkingDevice = false;
 
-    if (needsReopen) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(45));
-        deviceManager_.closeAudioDevice();
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
-        const juce::String retryErr = deviceManager_.setAudioDeviceSetup(setup, true);
-        if (retryErr.isNotEmpty() && err.isEmpty()) {
-            err = retryErr;
+    for (const auto& candOut : candidateOutputs) {
+        auto attemptSetup = setup;
+        if (candOut.isNotEmpty()) {
+            attemptSetup.outputDeviceName = candOut;
         }
-        dev = deviceManager_.getCurrentAudioDevice();
+        if (explicitIn.isNotEmpty()) {
+            attemptSetup.inputDeviceName = explicitIn;
+        } else if (isAsio) {
+            if (attemptSetup.outputDeviceName.isNotEmpty()) {
+                attemptSetup.inputDeviceName = attemptSetup.outputDeviceName;
+            }
+        } else if (isExclusiveWasapi && attemptSetup.inputDeviceName.isEmpty() && attemptSetup.outputDeviceName.isNotEmpty()) {
+            attemptSetup.inputDeviceName = juce::String();
+        }
+
+        char errBuf[512] = {};
+        unsigned long sehCode = 0;
+        const bool sehOk = sehSetAudioDeviceSetup(&deviceManager_, &attemptSetup, true, errBuf, sizeof(errBuf), &sehCode);
+        juce::String err = sehOk
+            ? juce::String::fromUTF8(errBuf)
+            : juce::String("Driver threw hardware exception ") + formatSehCode(sehCode);
+
+        auto* dev = deviceManager_.getCurrentAudioDevice();
+        const bool needsReopen =
+            sehOk && err.isEmpty() &&
+            (dev == nullptr ||
+             (reqSr > 0.0 && std::abs(dev->getCurrentSampleRate() - reqSr) > 1.0) ||
+             dev->getActiveOutputChannels().countNumberOfSetBits() == 0);
+
+        if (needsReopen) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(45));
+            sehCloseAudioDevice(&deviceManager_, nullptr);
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            char retryBuf[512] = {};
+            unsigned long retrySeh = 0;
+            const bool retryOk = sehSetAudioDeviceSetup(&deviceManager_, &attemptSetup, true, retryBuf, sizeof(retryBuf), &retrySeh);
+            if (!retryOk) {
+                err = juce::String("Driver threw hardware exception on re-open ") + formatSehCode(retrySeh);
+            } else {
+                const juce::String retryErr = juce::String::fromUTF8(retryBuf);
+                if (retryErr.isNotEmpty() && err.isEmpty()) err = retryErr;
+            }
+            dev = deviceManager_.getCurrentAudioDevice();
+        }
+
+        const bool healthy =
+            sehOk && err.isEmpty() &&
+            dev != nullptr &&
+            dev->getCurrentSampleRate() > 0.0 &&
+            dev->getActiveOutputChannels().countNumberOfSetBits() > 0;
+
+        if (healthy) {
+            setup = attemptSetup;
+            openedWorkingDevice = true;
+            if (candidateOutputs.size() > 1 && candOut.isNotEmpty()) {
+                appendDiagnostic("RESYNC", "Auto-selected working " + activeType.toStdString() +
+                                               " device: \"" + candOut.toStdString() + "\"");
+            }
+            break;
+        }
+
+        const std::string candLabel = candOut.isNotEmpty() ? candOut.toStdString() : "<default>";
+        const std::string reasonStr = err.isNotEmpty() ? err.toStdString() : "Device reported closed or 0 output channels";
+        failedNotes.push_back(candLabel + ": " + reasonStr);
+        lastErr = juce::String(reasonStr);
+        sehCloseAudioDevice(&deviceManager_, nullptr);
+    }
+
+    if (!openedWorkingDevice) {
+        std::string summary = "Could not open " + activeType.toStdString() + " audio device";
+        if (!failedNotes.empty()) {
+            summary += " (" + failedNotes.front();
+            if (failedNotes.size() > 1) {
+                summary += "; +" + std::to_string(failedNotes.size() - 1) + " more";
+            }
+            summary += ")";
+        } else if (lastErr.isNotEmpty()) {
+            summary += ": " + lastErr.toStdString();
+        }
+        appendDiagnostic("RESYNC", "setAudioDevice failed: " + summary);
+        for (const auto& note : failedNotes) {
+            appendDiagnostic("RESYNC", "  candidate failed -> " + note);
+        }
+        rtSampleRate_.store(0.0, std::memory_order_relaxed);
+        rtBlockSize_.store(0, std::memory_order_relaxed);
+        rtNumInChannels_.store(0, std::memory_order_relaxed);
+        rtNumOutChannels_.store(0, std::memory_order_relaxed);
+
+        nlohmann::json res = listAudioDevices();
+        res["ok"] = false;
+        res["error"] = summary;
+        if (prevType != activeType && (requestedType.isEmpty() || requestedType.equalsIgnoreCase("auto"))) {
+            sehSetCurrentAudioDeviceType(&deviceManager_, prevType.toRawUTF8(), false, nullptr);
+        }
+        return res;
     }
 
     if (!callbackAttached_.exchange(true, std::memory_order_acq_rel)) {
         deviceManager_.addAudioCallback(this);
     }
 
+    auto* dev = deviceManager_.getCurrentAudioDevice();
     double newSr = 0.0;
     int newBs = 0;
     int inLat = 0;
@@ -1892,7 +2243,13 @@ nlohmann::json AudioHostEngine::openAudioControlPanel() {
     if (!dev->hasControlPanel()) {
         return { { "ok", false }, { "error", "Active audio driver does not provide a control panel." } };
     }
-    const bool opened = dev->showControlPanel();
+    bool opened = false;
+    unsigned long sehCode = 0;
+    if (!sehShowControlPanel(dev, &opened, &sehCode)) {
+        const std::string msg = "Audio driver control panel crashed (" + formatSehCode(sehCode) + ").";
+        appendDiagnostic("RESET", msg);
+        return { { "ok", false }, { "error", msg } };
+    }
     if (!opened) {
         return { { "ok", false }, { "error", "Audio driver failed to open its control panel." } };
     }

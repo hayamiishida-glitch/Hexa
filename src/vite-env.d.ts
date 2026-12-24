@@ -340,6 +340,7 @@ interface HexaVstBridge {
     deviceType?: string;
     inputDevice?: string;
     outputDevice?: string;
+    preferredDeviceHint?: string;
     sampleRate?: number;
     bufferSize?: number;
     inputChannels?: number;

@@ -325,6 +325,7 @@ export const DEFAULT_PREFERENCES: WorkspacePreferences = {
   audioSampleRate: 48000,
   audioBufferSize: 256,
   audioDriverType: 'auto',
+  audioNativeDevice: 'auto',
   audioClockSource: 'usb-internal',
   audioSafeMode: false,
   audioInputChannels: 2,

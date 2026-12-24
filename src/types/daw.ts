@@ -377,6 +377,7 @@ export interface WorkspacePreferences {
   audioSampleRate: number;
   audioBufferSize: number;
   audioDriverType: string;
+  audioNativeDevice?: string;
   audioClockSource: string;
   audioSafeMode: boolean;
   audioInputChannels: number;

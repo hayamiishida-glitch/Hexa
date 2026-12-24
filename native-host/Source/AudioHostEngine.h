@@ -345,7 +345,9 @@ private:
     std::atomic<bool> nativeMonitorEnabled_{ false };
     std::atomic<bool> callbackAttached_{ false };
     std::atomic<bool> changeListenerAttached_{ false };
+    std::atomic<bool> suppressChangeCallback_{ false };
     std::atomic<bool> reprepareScheduled_{ false };
+    std::shared_ptr<std::atomic<bool>> aliveFlag_ = std::make_shared<std::atomic<bool>>(true);
     std::atomic<double> rtSampleRate_{ 48000.0 };
     std::atomic<int> rtBlockSize_{ 128 };
     std::atomic<int> rtInputLatency_{ 0 };

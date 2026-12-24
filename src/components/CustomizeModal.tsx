@@ -374,10 +374,22 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
       void refreshDiagnostics();
     });
     const md = navigator.mediaDevices;
-    const onDeviceChange = () => void refreshDevices(false);
+    let debounceTimer: number | null = null;
+    const onDeviceChange = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        void refreshDevices(false);
+      }, 350);
+    };
     md?.addEventListener?.('devicechange', onDeviceChange);
     return () => {
       unsubHw();
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
       md?.removeEventListener?.('devicechange', onDeviceChange);
     };
   }, [tab, refreshDevices, refreshDiagnostics]);
@@ -931,8 +943,10 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                     </button>
                   )}
                   <button
-                    onClick={() => void refreshDevices(true)}
-                    disabled={hwLoading}
+                    onClick={() => {
+                      void refreshDevices(true).then(() => refreshDiagnostics());
+                    }}
+                    disabled={hwLoading || streamSyncing}
                     className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50"
                     style={{
                       backgroundColor: 'var(--bg-elevated)',
@@ -1010,12 +1024,13 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                         value={selectedDriver}
                         onChange={async (e) => {
                           const nextDriver = e.target.value;
-                          onChange({ audioDriverType: nextDriver });
+                          onChange({ audioDriverType: nextDriver, audioNativeDevice: 'auto' });
                           setStreamSyncing(true);
                           setHwMessage(null);
                           try {
                             const res = await audioEngine.applyStreamingSettings({
                               driverType: nextDriver,
+                              nativeDevice: 'auto',
                               sampleRate: prefs.audioSampleRate || hwInfo?.sampleRate || 48000,
                               bufferSize: prefs.audioBufferSize || hwInfo?.bufferSize || 256,
                               safeMode: prefs.audioSafeMode ?? false,
@@ -1024,6 +1039,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                             if (res.message) setHwMessage(res.message);
                             const fresh = await audioEngine.listAudioDevices(false);
                             setHwInfo(fresh);
+                            void refreshDiagnostics();
                           } finally {
                             setStreamSyncing(false);
                           }
@@ -1058,6 +1074,73 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                         )}
                       </select>
                     </label>
+
+                    {(() => {
+                      const activeTypeKey = selectedDriver !== 'auto' ? selectedDriver : (hwInfo?.driverName || '');
+                      const matchedType = driverOptions.find(
+                        (d) => d.type.toLowerCase() === activeTypeKey.toLowerCase()
+                      );
+                      const candidateDevices =
+                        matchedType && matchedType.outputs.length > 0
+                          ? matchedType.outputs
+                          : activeTypeKey.toLowerCase() === 'asio'
+                            ? installedAsio
+                            : [];
+                      if (candidateDevices.length === 0) return null;
+                      const currentNativeChoice =
+                        prefs.audioNativeDevice && prefs.audioNativeDevice !== 'auto' && candidateDevices.includes(prefs.audioNativeDevice)
+                          ? prefs.audioNativeDevice
+                          : hwInfo?.nativeOutputDevice && candidateDevices.includes(hwInfo.nativeOutputDevice)
+                            ? hwInfo.nativeOutputDevice
+                            : 'auto';
+                      return (
+                        <label className="block space-y-1">
+                          <span className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                            {activeTypeKey.toLowerCase() === 'asio' ? 'ASIO Hardware Driver' : 'Native Hardware Device'}
+                          </span>
+                          <select
+                            aria-label="Hardware Driver Device"
+                            value={currentNativeChoice}
+                            disabled={streamSyncing}
+                            onChange={async (e) => {
+                              const nextNative = e.target.value;
+                              onChange({ audioNativeDevice: nextNative });
+                              setStreamSyncing(true);
+                              setHwMessage(null);
+                              try {
+                                const res = await audioEngine.applyStreamingSettings({
+                                  driverType: selectedDriver,
+                                  nativeDevice: nextNative,
+                                  sampleRate: prefs.audioSampleRate || hwInfo?.sampleRate || 48000,
+                                  bufferSize: prefs.audioBufferSize || hwInfo?.bufferSize || 256,
+                                  safeMode: prefs.audioSafeMode ?? false,
+                                });
+                                setStreamSynced(res.synced);
+                                if (res.message) setHwMessage(res.message);
+                                const fresh = await audioEngine.listAudioDevices(false);
+                                setHwInfo(fresh);
+                                void refreshDiagnostics();
+                              } finally {
+                                setStreamSyncing(false);
+                              }
+                            }}
+                            className="w-full rounded-md border px-2.5 py-1.5 text-[12px] outline-none cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-sunken)',
+                              borderColor: 'var(--border-strong)',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            <option value="auto">Auto-Select Working Device (Matched to Interface)</option>
+                            {candidateDevices.map((devName) => (
+                              <option key={devName} value={devName}>
+                                {devName}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      );
+                    })()}
 
                     {hwInfo && (
                       <div
@@ -1357,6 +1440,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                       sampleRate: patch.audioSampleRate ?? sampleRate,
                       bufferSize: patch.audioBufferSize ?? bufferSize,
                       driverType: patch.audioDriverType ?? driverType,
+                      nativeDevice: patch.audioNativeDevice ?? prefs.audioNativeDevice ?? 'auto',
                       safeMode: patch.audioSafeMode ?? safeMode,
                       clockSource: patch.audioClockSource ?? clockSource,
                       inputChannels: patch.audioInputChannels ?? inCh,

@@ -14,16 +14,16 @@ app.setName('Hexa');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch('enable-web-midi');
 app.commandLine.appendSwitch('use-winrt-midi-api');
-app.commandLine.appendSwitch('enable-exclusive-audio');
 
-// Prevent OS/Chromium throttling so audio DSP & 3rd-party VSTs keep rock-solid timing
+// Prevent OS/Chromium throttling so audio DSP keep rock-solid timing; keep AudioServiceSandbox
+// enabled so Chromium audio stream glitches never take down the renderer process.
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-ipc-flooding-protection');
 app.commandLine.appendSwitch(
   'disable-features',
-  'AudioServiceSandbox,WebRtcAllowInputVolumeAdjustment,CalculateNativeWinOcclusion'
+  'WebRtcAllowInputVolumeAdjustment,CalculateNativeWinOcclusion'
 );
 
 // Unlock full PC GPU hardware acceleration (discrete GPU on hybrid laptops, zero-copy raster)
@@ -219,8 +219,18 @@ function createWindow() {
     );
   });
 
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace && vstBridgeManager && vstBridgeManager.resetSession) {
+      vstBridgeManager.resetSession().catch(() => {});
+    }
+  });
+
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     if (details.reason === 'clean-exit') return;
+    console.error('[Hexa Main] Renderer gone:', details);
+    if (vstBridgeManager && vstBridgeManager.resetSession) {
+      vstBridgeManager.resetSession().catch(() => {});
+    }
     showLoadError(
       'Hexa renderer stopped',
       `The audio workstation interface stopped unexpectedly (${details.reason}). Please restart Hexa.`

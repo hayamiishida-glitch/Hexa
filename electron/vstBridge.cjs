@@ -696,13 +696,14 @@ function createVstBridgeManager() {
         juceClient.onDiagnostic = (cat, msg) => recordDiagnostic(cat, msg);
         juceClient.onEvent = (msg) => {
           if (msg.event === 'device_reset') {
+            const dev = msg.device && typeof msg.device === 'object' ? msg.device : msg;
             recordDiagnostic(
               'audio',
-              `Hardware/ASIO reset: ${msg.currentType || 'Audio'} | actual=${msg.actualSampleRate || msg.sampleRate || 0}Hz / ${msg.actualBufferSize || msg.bufferSize || 0} smp`
+              `Hardware/ASIO reset: ${dev.currentType || 'Audio'} | actual=${dev.actualSampleRate || dev.sampleRate || 0}Hz / ${dev.actualBufferSize || dev.bufferSize || 0} smp | open=${dev.deviceOpen !== false}`
             );
             if (eventListener) {
               try {
-                eventListener({ event: 'device_reset', payload: msg });
+                eventListener({ event: 'device_reset', payload: dev });
               } catch {
                 // ignore
               }
@@ -1272,6 +1273,25 @@ function createVstBridgeManager() {
         jucePath: juceClient ? juceClient.exePath : null,
         binaryPath: binaryClient ? binaryClient.exePath : null,
       };
+    },
+
+    async resetSession() {
+      const entries = Array.from(instanceMap.entries());
+      instanceMap.clear();
+      openEditorIds.clear();
+      inFlightEditorOpens.clear();
+      const tasks = [];
+      for (const [, ref] of entries) {
+        if (ref.backend === 'juce' && juceClient && juceClient.isRunning()) {
+          tasks.push(juceClient.send('unload', { instanceId: ref.nativeId }, 3000).catch(() => {}));
+        } else if (ref.backend === 'binary' && binaryClient && binaryClient.isRunning()) {
+          tasks.push(binaryClient.sendJson(MSG.UNLOAD_PLUGIN, ref.nativeId, {}, 3000).catch(() => {}));
+        }
+      }
+      if (juceClient && juceClient.isRunning()) {
+        tasks.push(juceClient.send('set_native_monitor', { enabled: false }, 2000).catch(() => {}));
+      }
+      await Promise.all(tasks);
     },
 
     shutdown() {
