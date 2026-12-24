@@ -299,8 +299,11 @@ class BinaryBridgeClient {
 
       this.pending.set(reqId, { resolve, reject, timer });
       try {
-        this.proc.stdin.write(hdr);
-        if (body.length > 0) this.proc.stdin.write(body);
+        if (body.length > 0) {
+          this.proc.stdin.write(Buffer.concat([hdr, body]));
+        } else {
+          this.proc.stdin.write(hdr);
+        }
       } catch (err) {
         this.pending.delete(reqId);
         clearTimeout(timer);
@@ -713,7 +716,7 @@ function createVstBridgeManager() {
 
       const format = detectFormat(filePath, opts.format);
       const sampleRate = Number(opts.sampleRate) || 48000;
-      const blockSize = Math.max(64, Math.min(2048, Number(opts.blockSize) || 256));
+      const blockSize = Math.max(256, Math.min(2048, Number(opts.blockSize) || 512));
 
       // Build ordered backend attempts:
       // - VST3 & AU prefer JUCE HexaNativeHost (full COM/Cocoa + native GUI + ASIO/WASAPI), fallback to hexa-vst-bridge

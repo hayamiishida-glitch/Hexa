@@ -17,22 +17,24 @@ export interface VstBridgeProfile {
 export function computeVstBridgeProfile(bufferSize: number, safeMode: boolean): VstBridgeProfile {
   const raw = Math.max(64, Math.min(2048, Math.round(bufferSize || VST_BRIDGE_BLOCK_FRAMES)));
   if (safeMode) {
-    const blockSize = Math.max(128, Math.min(1024, raw));
+    const blockSize = Math.max(512, Math.min(1024, raw));
     return {
       blockSize,
-      prefillFrames: Math.min(4096, blockSize * 2),
-      maxQueueFrames: Math.min(8192, blockSize * 4),
-      trimTargetFrames: Math.min(4096, blockSize * 2),
-      maxQueuedBlocks: 4,
+      prefillFrames: Math.min(8192, blockSize * 3),
+      maxQueueFrames: Math.min(24576, blockSize * 10),
+      trimTargetFrames: Math.min(8192, blockSize * 4),
+      maxQueuedBlocks: 8,
     };
   }
-  const blockSize = Math.max(64, Math.min(512, raw));
+  // Keep IPC block size >= 256 so Windows pipes & Electron IPC are never flooded at 375–750 req/s,
+  // while starting with a clean 2-block prefill (~10.6ms at 48kHz) that self-adapts if spikes occur.
+  const blockSize = Math.max(256, Math.min(1024, raw));
   return {
     blockSize,
-    prefillFrames: blockSize,
-    maxQueueFrames: Math.min(4096, blockSize * 3),
-    trimTargetFrames: blockSize,
-    maxQueuedBlocks: 2,
+    prefillFrames: Math.min(6144, blockSize * 2),
+    maxQueueFrames: Math.min(16384, blockSize * 8),
+    trimTargetFrames: Math.min(6144, blockSize * 3),
+    maxQueuedBlocks: 6,
   };
 }
 
@@ -47,10 +49,11 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
     this.inBufR = new Float32Array(this.blockSize);
     this.inCount = 0;
 
-    this.outCap = 16384;
-    this.prefillFrames = ${BLOCK_FRAMES};
-    this.maxQueueFrames = ${BLOCK_FRAMES * 4};
-    this.trimTargetFrames = ${BLOCK_FRAMES * 2};
+    this.outCap = 32768;
+    this.prefillFrames = ${BLOCK_FRAMES * 2};
+    this.effectivePrefill = ${BLOCK_FRAMES * 2};
+    this.maxQueueFrames = ${BLOCK_FRAMES * 8};
+    this.trimTargetFrames = ${BLOCK_FRAMES * 3};
     this.outRingL = new Float32Array(this.outCap);
     this.outRingR = new Float32Array(this.outCap);
     this.outRead = 0;
@@ -58,10 +61,12 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
     this.outAvail = 0;
 
     this.buffering = true;
+    this.hasPlayed = false;
+    this.underruns = 0;
     this.lastL = 0;
     this.lastR = 0;
     this.fadeInRemain = 0;
-    this.fadeInTotal = 32;
+    this.fadeInTotal = 128;
 
     this.port.onmessage = (event) => {
       const msg = event.data;
@@ -75,6 +80,9 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
           this.outWrite = 0;
           this.outAvail = 0;
           this.buffering = true;
+          this.hasPlayed = false;
+          this.underruns = 0;
+          this.effectivePrefill = this.prefillFrames;
           this.lastL = 0;
           this.lastR = 0;
           this.fadeInRemain = 0;
@@ -84,6 +92,9 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
           this.outWrite = 0;
           this.outAvail = 0;
           this.buffering = true;
+          this.hasPlayed = false;
+          this.underruns = 0;
+          this.effectivePrefill = this.prefillFrames;
           this.lastL = 0;
           this.lastR = 0;
           this.fadeInRemain = 0;
@@ -94,7 +105,7 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
       }
       if (msg.type === 'profile') {
         if (typeof msg.blockSize === 'number' && Number.isFinite(msg.blockSize)) {
-          const nextBlock = Math.max(64, Math.min(2048, Math.round(msg.blockSize)));
+          const nextBlock = Math.max(128, Math.min(2048, Math.round(msg.blockSize)));
           if (nextBlock !== this.blockSize) {
             this.blockSize = nextBlock;
             this.inBufL = new Float32Array(this.blockSize);
@@ -104,16 +115,20 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
             this.outWrite = 0;
             this.outAvail = 0;
             this.buffering = true;
+            this.hasPlayed = false;
+            this.underruns = 0;
           }
         }
         if (typeof msg.prefillFrames === 'number' && Number.isFinite(msg.prefillFrames)) {
-          this.prefillFrames = Math.max(64, Math.min(this.outCap - 256, Math.round(msg.prefillFrames)));
+          this.prefillFrames = Math.max(128, Math.min(this.outCap - 2048, Math.round(msg.prefillFrames)));
+          this.effectivePrefill = this.prefillFrames;
+          this.underruns = 0;
         }
         if (typeof msg.maxQueueFrames === 'number' && Number.isFinite(msg.maxQueueFrames)) {
-          this.maxQueueFrames = Math.max(this.prefillFrames + 128, Math.min(this.outCap, Math.round(msg.maxQueueFrames)));
+          this.maxQueueFrames = Math.max(this.effectivePrefill + this.blockSize * 2, Math.min(this.outCap, Math.round(msg.maxQueueFrames)));
         }
         if (typeof msg.trimTargetFrames === 'number' && Number.isFinite(msg.trimTargetFrames)) {
-          this.trimTargetFrames = Math.max(this.prefillFrames, Math.min(this.maxQueueFrames, Math.round(msg.trimTargetFrames)));
+          this.trimTargetFrames = Math.max(this.effectivePrefill, Math.min(this.maxQueueFrames - this.blockSize, Math.round(msg.trimTargetFrames)));
         }
         return;
       }
@@ -121,8 +136,10 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
         const l = msg.left;
         const r = msg.right;
         const len = Math.min(l.length, r.length);
-        if (this.outAvail + len > this.maxQueueFrames) {
-          const drop = Math.max(0, (this.outAvail + len) - this.trimTargetFrames);
+        const capTrigger = Math.max(this.maxQueueFrames, this.effectivePrefill + this.blockSize * 3);
+        if (this.outAvail + len > capTrigger) {
+          const target = Math.max(this.trimTargetFrames, this.effectivePrefill + this.blockSize);
+          const drop = Math.max(0, (this.outAvail + len) - target);
           const actualDrop = Math.min(drop, this.outAvail);
           this.outRead = (this.outRead + actualDrop) % this.outCap;
           this.outAvail -= actualDrop;
@@ -180,8 +197,9 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
       }
 
       if (this.buffering) {
-        if (this.outAvail >= Math.min(this.prefillFrames, this.blockSize)) {
+        if (this.outAvail >= this.effectivePrefill) {
           this.buffering = false;
+          this.hasPlayed = true;
           this.fadeInRemain = this.fadeInTotal;
         }
       }
@@ -206,10 +224,26 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
       } else {
         if (!this.buffering) {
           this.buffering = true;
+          // Auto-adapt cushion upward on real underrun so audio immediately locks in smooth
+          if (this.hasPlayed) {
+            this.underruns++;
+            const maxAdapt = Math.min(this.outCap - this.blockSize * 2, this.blockSize * 5);
+            if (this.effectivePrefill < maxAdapt) {
+              this.effectivePrefill = Math.min(maxAdapt, this.effectivePrefill + this.blockSize);
+              if (this.maxQueueFrames < this.effectivePrefill + this.blockSize * 3) {
+                this.maxQueueFrames = Math.min(this.outCap, this.effectivePrefill + this.blockSize * 4);
+              }
+            }
+            this.port.postMessage({
+              type: 'stats',
+              effectivePrefill: this.effectivePrefill,
+              underruns: this.underruns,
+            });
+          }
         }
-        // Smooth exponential decay instead of hard step cuts or raw dry bleed
-        this.lastL *= 0.985;
-        this.lastR *= 0.985;
+        // Smooth decay tail to prevent clicks/buzzes during brief recovery
+        this.lastL *= 0.996;
+        this.lastR *= 0.996;
         if (Math.abs(this.lastL) < 1e-6) this.lastL = 0;
         if (Math.abs(this.lastR) < 1e-6) this.lastR = 0;
         outL[i] = this.lastL;
@@ -311,6 +345,7 @@ export interface VstPluginNodeHandle {
   isActive: () => boolean;
   enqueueMidi: (events: HexaVstMidiEvent[]) => void;
   getMeasuredLatencyMs: () => number;
+  getEffectivePrefillFrames: () => number;
   setActive: (active: boolean, isInstrument: boolean, instanceId: number | null) => void;
   setTransportContext: (samplePos: number, bpm: number, isPlaying: boolean) => void;
   setStreamingProfile: (bufferSize: number, safeMode: boolean) => void;
@@ -342,12 +377,14 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
   let currentInstanceId: number | null = null;
   let processingChain = Promise.resolve();
   let queuedCount = 0;
-  let maxQueuedBlocks = 2;
+  let maxQueuedBlocks = 6;
   let samplePos = 0;
   let bpm = 120;
   let isPlaying = false;
   let pendingMidi: HexaVstMidiEvent[] = [];
   let measuredRoundTripMs = 0;
+  let effectivePrefillFrames = BLOCK_FRAMES * 2;
+  let configuredPrefillFrames = BLOCK_FRAMES * 2;
 
   input.connect(dryGain);
   dryGain.connect(output);
@@ -365,14 +402,21 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
 
       workletNode.port.onmessage = (event) => {
         const msg = event.data;
-        if (!msg || msg.type !== 'block' || !active || !currentInstanceId || !window.hexaVst) {
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'stats') {
+          if (typeof msg.effectivePrefill === 'number' && Number.isFinite(msg.effectivePrefill)) {
+            effectivePrefillFrames = msg.effectivePrefill;
+          }
+          return;
+        }
+        if (msg.type !== 'block' || !active || !currentInstanceId || !window.hexaVst) {
           return;
         }
         const instId = currentInstanceId;
         const left: Float32Array = msg.left;
         const right: Float32Array = msg.right;
 
-        // If the native bridge is briefly saturated, skip this audio frame to prevent spiraling
+        // If the native bridge is severely saturated, skip this audio frame to prevent spiraling
         // latency — while preserving any pending MIDI events so zero notes are dropped.
         if (queuedCount >= maxQueuedBlocks) {
           return;
@@ -383,9 +427,9 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
         const midiBatch = pendingMidi.length > 0 ? pendingMidi : undefined;
         if (midiBatch) pendingMidi = [];
 
-        const t0 = performance.now();
         processingChain = processingChain
           .then(async () => {
+            const t0 = performance.now();
             try {
               const res = await window.hexaVst!.processBlock({
                 instanceId: instId,
@@ -402,7 +446,7 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
                 measuredRoundTripMs =
                   measuredRoundTripMs <= 0
                     ? elapsed
-                    : measuredRoundTripMs * 0.8 + elapsed * 0.2;
+                    : measuredRoundTripMs * 0.85 + elapsed * 0.15;
               }
               if (res?.ok && res.left && res.right && workletNode && active && currentInstanceId === instId) {
                 const outL = toTransferableFloat32(res.left);
@@ -448,6 +492,9 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
     getMeasuredLatencyMs() {
       return measuredRoundTripMs;
     },
+    getEffectivePrefillFrames() {
+      return effectivePrefillFrames;
+    },
     setActive(nextActive, nextIsInstrument, instanceId) {
       const resolvedActive = Boolean(nextActive && instanceId && workletNode && window.hexaVst);
       if (
@@ -460,6 +507,7 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
       active = resolvedActive;
       isInstrumentState = nextIsInstrument;
       currentInstanceId = instanceId;
+      effectivePrefillFrames = configuredPrefillFrames;
       if (!active) {
         pendingMidi = [];
         measuredRoundTripMs = 0;
@@ -490,6 +538,8 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
     setStreamingProfile(bufferSize, safeMode) {
       const profile = computeVstBridgeProfile(bufferSize, safeMode);
       maxQueuedBlocks = profile.maxQueuedBlocks;
+      configuredPrefillFrames = profile.prefillFrames;
+      effectivePrefillFrames = profile.prefillFrames;
       if (!workletNode) return;
       workletNode.port.postMessage({
         type: 'profile',

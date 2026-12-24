@@ -662,7 +662,22 @@ nlohmann::json AudioHostEngine::setState(int instanceId, const std::string& stat
 
 nlohmann::json AudioHostEngine::listAudioDevices() {
     nlohmann::json types = nlohmann::json::array();
-    for (auto* type : deviceManager_.getAvailableDeviceTypes()) {
+    auto rawTypes = deviceManager_.getAvailableDeviceTypes();
+    std::vector<juce::AudioIODeviceType*> sortedTypes(rawTypes.begin(), rawTypes.end());
+    std::sort(sortedTypes.begin(), sortedTypes.end(), [](juce::AudioIODeviceType* a, juce::AudioIODeviceType* b) {
+        auto rank = [](juce::AudioIODeviceType* t) -> int {
+            if (!t) return 99;
+            const auto name = t->getTypeName();
+            if (name.equalsIgnoreCase("ASIO")) return 0;
+            if (name.containsIgnoreCase("Exclusive")) return 1;
+            if (name.equalsIgnoreCase("CoreAudio")) return 2;
+            if (name.equalsIgnoreCase("Windows Audio")) return 3;
+            if (name.equalsIgnoreCase("DirectSound")) return 4;
+            return 5;
+        };
+        return rank(a) < rank(b);
+    });
+    for (auto* type : sortedTypes) {
         if (!type) continue;
         type->scanForDevices();
         nlohmann::json inputs = nlohmann::json::array();
@@ -678,6 +693,14 @@ nlohmann::json AudioHostEngine::listAudioDevices() {
 
     auto setup = deviceManager_.getAudioDeviceSetup();
     auto* activeDev = deviceManager_.getCurrentAudioDevice();
+    const juce::String currentTypeName = deviceManager_.getCurrentAudioDeviceType();
+    const bool isExclusive =
+        currentTypeName.equalsIgnoreCase("ASIO") ||
+        currentTypeName.containsIgnoreCase("Exclusive") ||
+        currentTypeName.equalsIgnoreCase("CoreAudio");
+    const bool isSharedMode =
+        currentTypeName.equalsIgnoreCase("Windows Audio") ||
+        currentTypeName.equalsIgnoreCase("DirectSound");
 
     nlohmann::json sampleRates = nlohmann::json::array();
     nlohmann::json bufferSizes = nlohmann::json::array();
@@ -726,11 +749,17 @@ nlohmann::json AudioHostEngine::listAudioDevices() {
 
     return {
         { "ok", true },
-        { "currentType", deviceManager_.getCurrentAudioDeviceType().toStdString() },
+        { "currentType", currentTypeName.toStdString() },
         { "currentInput", setup.inputDeviceName.toStdString() },
         { "currentOutput", setup.outputDeviceName.toStdString() },
+        { "isExclusive", isExclusive },
+        { "isSharedMode", isSharedMode },
         { "sampleRate", activeSampleRate },
         { "bufferSize", activeBufferSize },
+        { "actualSampleRate", activeSampleRate },
+        { "actualBufferSize", activeBufferSize },
+        { "requestedSampleRate", sampleRate_ },
+        { "requestedBufferSize", blockSize_ },
         { "sampleRates", sampleRates },
         { "bufferSizes", bufferSizes },
         { "hasControlPanel", hasControlPanel },
@@ -779,13 +808,32 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
 
     const juce::String activeType = deviceManager_.getCurrentAudioDeviceType();
     const bool isAsio = activeType.equalsIgnoreCase("ASIO");
+    const bool isExclusiveWasapi = activeType.containsIgnoreCase("Exclusive");
 
     auto setup = deviceManager_.getAudioDeviceSetup();
+    const double reqSr = opts.contains("sampleRate") && opts["sampleRate"].is_number()
+        ? opts["sampleRate"].get<double>()
+        : sampleRate_;
+    const int reqBs = opts.contains("bufferSize") && opts["bufferSize"].is_number_integer()
+        ? opts["bufferSize"].get<int>()
+        : blockSize_;
+
     if (opts.contains("inputDevice") && opts["inputDevice"].is_string()) {
         setup.inputDeviceName = juce::String::fromUTF8(opts["inputDevice"].get<std::string>().c_str());
     }
     if (opts.contains("outputDevice") && opts["outputDevice"].is_string()) {
         setup.outputDeviceName = juce::String::fromUTF8(opts["outputDevice"].get<std::string>().c_str());
+    }
+    // Resolve default device name when switching to WASAPI Exclusive so JUCE binds an active endpoint
+    if (isExclusiveWasapi && setup.outputDeviceName.isEmpty()) {
+        if (auto* t = deviceManager_.getCurrentDeviceTypeObject()) {
+            t->scanForDevices();
+            const auto outNames = t->getDeviceNames(false);
+            const int defIdx = t->getDefaultDeviceIndex(false);
+            if (!outNames.isEmpty()) {
+                setup.outputDeviceName = (defIdx >= 0 && defIdx < outNames.size()) ? outNames[defIdx] : outNames[0];
+            }
+        }
     }
     // ASIO drivers require matching input and output device names when both are specified.
     if (isAsio) {
@@ -829,10 +877,22 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
 
     double newSr = sampleRate_;
     int newBs = blockSize_;
+    int inLat = 0;
+    int outLat = 0;
     if (auto* dev = deviceManager_.getCurrentAudioDevice()) {
         newSr = dev->getCurrentSampleRate();
         newBs = dev->getCurrentBufferSizeSamples();
+        inLat = dev->getInputLatencyInSamples();
+        outLat = dev->getOutputLatencyInSamples();
     }
+
+    std::fprintf(stderr,
+        "[HexaNativeHost] Device applied type=%s in=\"%s\" out=\"%s\" reqSR=%.0f actSR=%.0f reqBS=%d actBS=%d inLat=%d outLat=%d\n",
+        activeType.toRawUTF8(),
+        setup.inputDeviceName.toRawUTF8(),
+        setup.outputDeviceName.toRawUTF8(),
+        reqSr, newSr, reqBs, newBs, inLat, outLat);
+    std::fflush(stderr);
 
     const bool changed = std::abs(newSr - sampleRate_) > 0.5 || newBs != blockSize_;
     sampleRate_ = newSr;
@@ -858,7 +918,10 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
         }
     }
 
-    return listAudioDevices();
+    auto result = listAudioDevices();
+    result["requestedSampleRate"] = reqSr;
+    result["requestedBufferSize"] = reqBs;
+    return result;
 }
 
 nlohmann::json AudioHostEngine::openAudioControlPanel() {

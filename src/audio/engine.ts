@@ -130,6 +130,19 @@ export interface AudioHardwareInfo {
   hasControlPanel?: boolean;
   supportedSampleRates?: number[];
   supportedBufferSizes?: number[];
+  actualSampleRate?: number;
+  actualBufferSize?: number;
+  requestedSampleRate?: number;
+  requestedBufferSize?: number;
+  nativeInputDevice?: string;
+  nativeOutputDevice?: string;
+  boundOutputLabel?: string;
+  isExclusive?: boolean;
+  isSharedMode?: boolean;
+  sampleRateMismatch?: boolean;
+  outputQueueWarning?: string;
+  recordCompMs?: number;
+  recordCompSamples?: number;
 }
 
 export interface LiveMeterFrame {
@@ -251,6 +264,12 @@ class DawAudioEngine {
   private nativeInputLatencySamples = 0;
   private nativeOutputLatencySamples = 0;
   private nativeRoundTripLatencyMs = 0;
+  private nativeActualSampleRate = 0;
+  private nativeActualBufferSize = 0;
+  private nativeInputDeviceName = '';
+  private nativeOutputDeviceName = '';
+  private nativeIsExclusive = false;
+  private nativeIsSharedMode = false;
   private activeDriverName: string | undefined;
   private micMonitorGain: GainNode | null = null;
   private micMonitorConnected = false;
@@ -276,14 +295,16 @@ class DawAudioEngine {
         0.002,
         Math.min(0.15, (this.preferredBufferSize * (this.safeMode ? 2 : 1)) / Math.max(8000, this.preferredSampleRate))
       );
+      const preferredLatencyHint: AudioContextLatencyCategory | number =
+        !this.safeMode && this.preferredBufferSize <= 256 ? 'interactive' : targetLatencySec;
       try {
         this.ctx = new AudioCtx({
           sampleRate: this.preferredSampleRate,
-          latencyHint: targetLatencySec,
+          latencyHint: preferredLatencyHint,
         });
       } catch {
         try {
-          this.ctx = new AudioCtx({ latencyHint: targetLatencySec });
+          this.ctx = new AudioCtx({ latencyHint: preferredLatencyHint });
         } catch {
           try {
             this.ctx = new AudioCtx({ latencyHint: this.safeMode ? 'balanced' : 'interactive' });
@@ -676,7 +697,16 @@ class DawAudioEngine {
         ? Math.floor(Math.max(0, this.playheadBeat) * (60 / Math.max(20, bpm)) * sr)
         : 0;
       ch.vstInsert.setTransportContext(playSample, bpm, this.isPlaying);
-      ch.vstInsert.setActive(Boolean(vst.enabled && activeSession.instanceId), activeSession.isInstrument, activeSession.instanceId);
+      // Keep record-armed / live-monitored audio tracks off the IPC VST bridge during tracking
+      // so live monitoring stays zero-bridge-latency instead of paying ~14ms+ round-trip delay.
+      const bypassForLiveTracking = Boolean(
+        !activeSession.isInstrument && (track.armed || track.monitor)
+      );
+      ch.vstInsert.setActive(
+        Boolean(vst.enabled && activeSession.instanceId && !bypassForLiveTracking),
+        activeSession.isInstrument,
+        activeSession.instanceId
+      );
       return;
     }
 
@@ -1545,19 +1575,21 @@ class DawAudioEngine {
     const anySolo = this.project.tracks.some((tr) => tr.solo);
     const sr = Math.max(8000, this.ctx?.sampleRate || this.preferredSampleRate);
     const vstProfile = computeVstBridgeProfile(this.preferredBufferSize, this.safeMode);
-    const prefillSec = vstProfile.prefillFrames / sr;
     let maxDelaySec = 0;
     for (const track of this.project.tracks) {
       if (track.muted || (anySolo && !track.solo)) continue;
       const ch = this.channels.get(track.id);
       if (!ch || !ch.vstInsert.isActive()) continue;
+      const effPrefill = Math.max(vstProfile.prefillFrames, ch.vstInsert.getEffectivePrefillFrames());
+      const prefillSec = effPrefill / sr;
       const measuredSec = Math.max(0, ch.vstInsert.getMeasuredLatencyMs() / 1000);
-      const trackLatencySec = prefillSec + measuredSec;
+      // Round-trip IPC inside the prefill buffer is already absorbed — don't double-count it.
+      const trackLatencySec = Math.max(prefillSec, measuredSec);
       if (trackLatencySec > maxDelaySec) {
         maxDelaySec = trackLatencySec;
       }
     }
-    return Math.max(0, Math.min(0.12, maxDelaySec));
+    return Math.max(0, Math.min(0.15, maxDelaySec));
   }
 
   private scheduleWindow(ctx: AudioContext, startBeat: number, endBeat: number): void {
@@ -2181,6 +2213,20 @@ class DawAudioEngine {
           this.nativeRoundTripLatencyMs = Number.isFinite(nativeDevs.roundTripLatencyMs)
             ? Number(nativeDevs.roundTripLatencyMs)
             : 0;
+          this.nativeActualSampleRate = Number.isFinite(nativeDevs.actualSampleRate)
+            ? Number(nativeDevs.actualSampleRate)
+            : Number.isFinite(nativeDevs.sampleRate)
+              ? Number(nativeDevs.sampleRate)
+              : 0;
+          this.nativeActualBufferSize = Number.isFinite(nativeDevs.actualBufferSize)
+            ? Number(nativeDevs.actualBufferSize)
+            : Number.isFinite(nativeDevs.bufferSize)
+              ? Number(nativeDevs.bufferSize)
+              : 0;
+          this.nativeInputDeviceName = typeof nativeDevs.currentInput === 'string' ? nativeDevs.currentInput : '';
+          this.nativeOutputDeviceName = typeof nativeDevs.currentOutput === 'string' ? nativeDevs.currentOutput : '';
+          this.nativeIsExclusive = Boolean(nativeDevs.isExclusive);
+          this.nativeIsSharedMode = Boolean(nativeDevs.isSharedMode);
         }
       } catch {
         // ignore native device query errors
@@ -2189,6 +2235,35 @@ class DawAudioEngine {
 
     const activeRate = this.ctx?.sampleRate || this.preferredSampleRate || 48000;
     const latency = this.computeRoundTripLatency(activeRate, this.preferredBufferSize, this.safeMode);
+    const boundOutObj =
+      outputs.find((d) => d.deviceId === this.selectedOutputDeviceId) ||
+      outputs.find((d) => d.deviceId === 'default') ||
+      outputs[0];
+    const boundOutputLabel = this.nativeOutputDeviceName || boundOutObj?.label || 'System Default Output';
+
+    const ctxRateMismatch = Boolean(
+      this.ctx && Math.round(this.ctx.sampleRate) !== Math.round(this.preferredSampleRate)
+    );
+    const nativeRateMismatch = Boolean(
+      this.nativeActualSampleRate > 0 &&
+        Math.round(this.nativeActualSampleRate) !== Math.round(this.preferredSampleRate)
+    );
+    const sampleRateMismatch = ctxRateMismatch || nativeRateMismatch;
+    if (sampleRateMismatch) {
+      this.audioClockSynced = false;
+    }
+
+    const suspiciousEndpoint = /bluetooth|hands-free|a2dp|headset|hdmi|virtual|vb-cable|voicemeeter|cable input/i.test(
+      boundOutputLabel
+    );
+    let outputQueueWarning: string | undefined;
+    if (suspiciousEndpoint && latency.outputMs > 25) {
+      outputQueueWarning = `Output "${boundOutputLabel}" looks like a Bluetooth, HDMI, or virtual endpoint (${latency.outputMs.toFixed(0)} ms output queue). Switch to a wired interface / ASIO / Exclusive mode for low latency.`;
+    } else if (latency.outputMs > 30) {
+      outputQueueWarning = this.nativeIsSharedMode || !this.nativeIsExclusive
+        ? `High output queue (${latency.outputMs.toFixed(0)} ms) — likely Windows shared-mode mixer buffering. Switch Driver Protocol to ASIO or Windows Audio (Exclusive Mode) and match the device sample rate.`
+        : `High output queue (${latency.outputMs.toFixed(0)} ms) reported by "${boundOutputLabel}". Lower the buffer size in the driver control panel.`;
+    }
 
     return {
       inputs,
@@ -2212,6 +2287,8 @@ class DawAudioEngine {
       outputLatencyMs: latency.outputMs,
       hardwareLatencyMs: latency.hardwareMs,
       vstBufferLatencyMs: latency.vstMs,
+      recordCompMs: latency.recordCompMs,
+      recordCompSamples: latency.recordCompSamples,
       driverName: this.activeDriverName,
       driverType: this.preferredDriverType,
       driverTypes: this.nativeDriverTypes,
@@ -2220,6 +2297,17 @@ class DawAudioEngine {
       hasControlPanel: this.nativeHasControlPanel,
       supportedSampleRates: this.nativeSupportedSampleRates,
       supportedBufferSizes: this.nativeSupportedBufferSizes,
+      actualSampleRate: this.nativeActualSampleRate || activeRate,
+      actualBufferSize: this.nativeActualBufferSize || this.preferredBufferSize,
+      requestedSampleRate: this.preferredSampleRate,
+      requestedBufferSize: this.preferredBufferSize,
+      nativeInputDevice: this.nativeInputDeviceName || undefined,
+      nativeOutputDevice: this.nativeOutputDeviceName || undefined,
+      boundOutputLabel,
+      isExclusive: this.nativeIsExclusive,
+      isSharedMode: this.nativeIsSharedMode,
+      sampleRateMismatch,
+      outputQueueWarning,
     };
   }
 
@@ -2249,18 +2337,23 @@ class DawAudioEngine {
     outputMs: number;
     hardwareMs: number;
     vstMs: number;
+    recordCompMs: number;
+    recordCompSamples: number;
   } {
     const sr = Math.max(8000, sampleRate || 48000);
     const bs = Math.max(32, Math.min(4096, bufferSize || 256));
     const vstProfile = computeVstBridgeProfile(bs, safeMode);
-    const prefillMs = (vstProfile.prefillFrames / sr) * 1000;
+    let maxVstFrames = vstProfile.prefillFrames;
     let maxMeasuredVstMs = 0;
     this.channels.forEach((ch) => {
       if (ch.vstInsert.isActive()) {
+        const eff = ch.vstInsert.getEffectivePrefillFrames();
+        if (eff > maxVstFrames) maxVstFrames = eff;
         const measured = ch.vstInsert.getMeasuredLatencyMs();
         if (measured > maxMeasuredVstMs) maxMeasuredVstMs = measured;
       }
     });
+    const prefillMs = (maxVstFrames / sr) * 1000;
     const vstMs = Math.round(Math.max(prefillMs, maxMeasuredVstMs) * 10) / 10;
 
     let baseMs = 0;
@@ -2300,7 +2393,12 @@ class DawAudioEngine {
     }
 
     const samples = Math.max(32, Math.round((totalMs / 1000) * sr));
-    return { ms: totalMs, samples, baseMs, outputMs, hardwareMs, vstMs };
+    // Include active playback PDC (when 3rd-party VSTs are playing) in capture alignment offset
+    // so recorded audio lands dead-on the grid relative to the metronome and backing tracks.
+    const activePdcMs = this.getActiveVstCompensationSec() * 1000;
+    const recordCompMs = Math.round((totalMs + activePdcMs) * 10) / 10;
+    const recordCompSamples = Math.max(0, Math.round((recordCompMs / 1000) * sr));
+    return { ms: totalMs, samples, baseMs, outputMs, hardwareMs, vstMs, recordCompMs, recordCompSamples };
   }
 
   public setAudioPreferences(opts: {
@@ -2406,6 +2504,14 @@ class DawAudioEngine {
           if (Number.isFinite(res.inputLatencySamples)) this.nativeInputLatencySamples = Number(res.inputLatencySamples);
           if (Number.isFinite(res.outputLatencySamples)) this.nativeOutputLatencySamples = Number(res.outputLatencySamples);
           if (Number.isFinite(res.roundTripLatencyMs)) this.nativeRoundTripLatencyMs = Number(res.roundTripLatencyMs);
+          if (Number.isFinite(res.actualSampleRate)) this.nativeActualSampleRate = Number(res.actualSampleRate);
+          else if (Number.isFinite(res.sampleRate)) this.nativeActualSampleRate = Number(res.sampleRate);
+          if (Number.isFinite(res.actualBufferSize)) this.nativeActualBufferSize = Number(res.actualBufferSize);
+          else if (Number.isFinite(res.bufferSize)) this.nativeActualBufferSize = Number(res.bufferSize);
+          if (typeof res.currentInput === 'string') this.nativeInputDeviceName = res.currentInput;
+          if (typeof res.currentOutput === 'string') this.nativeOutputDeviceName = res.currentOutput;
+          this.nativeIsExclusive = Boolean(res.isExclusive);
+          this.nativeIsSharedMode = Boolean(res.isSharedMode);
         } else if (res?.error) {
           message = res.error;
         }
@@ -2589,7 +2695,7 @@ class DawAudioEngine {
         googHighpassFilter: false,
         googTypingNoiseDetection: false,
         googAudioMirroring: false,
-        latency: { ideal: targetLatencySec, min: 0.001, max: 0.02 },
+        latency: { ideal: targetLatencySec },
         sampleRate: { ideal: this.preferredSampleRate },
         channelCount: { ideal: Math.max(1, Math.min(8, this.preferredInputChannels)) },
       } as MediaTrackConstraints;
@@ -2754,9 +2860,12 @@ class DawAudioEngine {
   public async stopAudioRecording(): Promise<{
     trackId: string;
     startBeat: number;
+    audioOffsetSec: number;
     audioId: string;
     durationSec: number;
     peaks: number[];
+    latencyCompMs: number;
+    latencyCompSamples: number;
   } | null> {
     const recorder = this.mediaRecorder;
     const trackId = this.recordTrackId;
@@ -2805,7 +2914,7 @@ class DawAudioEngine {
       const ctx = this.ensureContext();
       const arr = await blob.arrayBuffer();
       const decoded = await ctx.decodeAudioData(arr.slice(0));
-      const durationSec =
+      const rawDurationSec =
         Number.isFinite(decoded.duration) && decoded.duration > 0.02
           ? decoded.duration
           : elapsedSec;
@@ -2813,12 +2922,38 @@ class DawAudioEngine {
       this.audioBuffers.set(audioId, decoded);
       await saveAudioBlob(audioId, blob);
       const peaks = computeWaveformPeaks(decoded, 420);
+
+      // Auto-compensate recorded take by live measured round-trip + active playback PDC samples
+      const sr = Math.max(8000, decoded.sampleRate || ctx.sampleRate || this.preferredSampleRate);
+      const lat = this.computeRoundTripLatency(sr, this.preferredBufferSize, this.safeMode);
+      const maxCompSec = Math.min(0.5, Math.max(0, rawDurationSec - 0.08));
+      const compSec = Math.min(maxCompSec, Math.max(0, lat.recordCompSamples / sr));
+      const bpm = this.project?.bpm || 120;
+      const compBeats = compSec * (bpm / 60);
+
+      let adjustedStartBeat = startBeat;
+      let audioOffsetSec = 0;
+      let durationSec = rawDurationSec;
+      if (compSec > 0.002) {
+        if (startBeat >= compBeats) {
+          adjustedStartBeat = startBeat - compBeats;
+        } else {
+          const remainingBeats = compBeats - startBeat;
+          adjustedStartBeat = 0;
+          audioOffsetSec = Math.min(maxCompSec, remainingBeats * (60 / bpm));
+          durationSec = Math.max(0.05, rawDurationSec - audioOffsetSec);
+        }
+      }
+
       return {
         trackId,
-        startBeat,
+        startBeat: adjustedStartBeat,
+        audioOffsetSec,
         audioId,
         durationSec,
         peaks: peaks.length > 0 ? peaks : livePeaksSnapshot,
+        latencyCompMs: Math.round(compSec * 10000) / 10,
+        latencyCompSamples: Math.round(compSec * sr),
       };
     } catch {
       return null;

@@ -964,7 +964,7 @@ export default function App() {
         startBeat: res.startBeat,
         durationBeats: durBeats,
         audioId: res.audioId,
-        audioOffsetSec: 0,
+        audioOffsetSec: res.audioOffsetSec || 0,
         audioDurationSec: res.durationSec,
         peaks: res.peaks,
         gain: 1,
@@ -977,7 +977,11 @@ export default function App() {
       }));
       setSelectedTrackId(res.trackId);
       setSelectedClipId(newClip.id);
-      showToast('Recorded audio take added to timeline');
+      const compLabel =
+        res.latencyCompMs > 1
+          ? ` (−${res.latencyCompMs.toFixed(0)} ms aligned)`
+          : '';
+      showToast(`Recorded audio take added to timeline${compLabel}`);
     });
   }, [finalizeMidiLiveTake, mutateProject, showToast]);
 

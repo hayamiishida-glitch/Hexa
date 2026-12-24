@@ -984,11 +984,21 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                         }}
                       >
                         <option value="auto">System Default (Low-Latency Auto)</option>
-                        {driverOptions.map((d) => (
-                          <option key={d.type} value={d.type}>
-                            {d.type}
-                          </option>
-                        ))}
+                        {driverOptions.map((d) => {
+                          const label =
+                            d.type.toLowerCase() === 'asio'
+                              ? 'ASIO (Lowest Latency — Direct Hardware)'
+                              : d.type.toLowerCase().includes('exclusive')
+                                ? `${d.type} (Low Latency)`
+                                : d.type.toLowerCase() === 'windows audio'
+                                  ? `${d.type} (Shared Mode)`
+                                  : d.type;
+                          return (
+                            <option key={d.type} value={d.type}>
+                              {label}
+                            </option>
+                          );
+                        })}
                         {!hasAsioType && installedAsio.length > 0 && (
                           <option value="ASIO" disabled>
                             ASIO (SDK required in native build)
@@ -996,6 +1006,74 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                         )}
                       </select>
                     </label>
+
+                    {hwInfo && (
+                      <div
+                        className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] font-mono pt-0.5"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <span>
+                          Bound Out: <span style={{ color: 'var(--text-secondary)' }}>{hwInfo.boundOutputLabel || 'System Default'}</span>
+                        </span>
+                        <span>
+                          Actual: <span style={{ color: 'var(--text-secondary)' }}>{Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate)} Hz / {hwInfo.actualBufferSize || hwInfo.bufferSize} smp</span>
+                        </span>
+                        {hwInfo.isExclusive && (
+                          <span style={{ color: '#34b37e' }}>Exclusive</span>
+                        )}
+                        {!hwInfo.isExclusive && hwInfo.isSharedMode && (
+                          <span style={{ color: '#e09f3e' }}>Shared Mode</span>
+                        )}
+                      </div>
+                    )}
+
+                    {hwInfo?.sampleRateMismatch && (
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-[10.5px]"
+                        style={{
+                          backgroundColor: 'rgba(224,159,62,0.1)',
+                          borderColor: 'rgba(224,159,62,0.35)',
+                          color: '#e09f3e',
+                        }}
+                      >
+                        <span>
+                          Sample rate mismatch: requested {hwInfo.requestedSampleRate} Hz, active {Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate)} Hz (causes heavy resampling queue).
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const targetRate = Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate || 48000);
+                            onChange({ audioSampleRate: targetRate });
+                            setStreamSyncing(true);
+                            try {
+                              const res = await audioEngine.applyStreamingSettings({ sampleRate: targetRate });
+                              setStreamSynced(res.synced);
+                              const fresh = await audioEngine.listAudioDevices(false);
+                              setHwInfo(fresh);
+                            } finally {
+                              setStreamSyncing(false);
+                            }
+                          }}
+                          className="px-2 py-0.5 rounded border text-[10.5px] font-semibold cursor-pointer hover:bg-[var(--bg-hover)] shrink-0"
+                          style={{ borderColor: 'rgba(224,159,62,0.55)', color: '#e09f3e', backgroundColor: 'var(--bg-surface)' }}
+                        >
+                          Match {Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate)} Hz
+                        </button>
+                      </div>
+                    )}
+
+                    {hwInfo?.outputQueueWarning && (
+                      <div
+                        className="px-2.5 py-1.5 rounded-md border text-[10.5px] leading-relaxed"
+                        style={{
+                          backgroundColor: 'rgba(224,159,62,0.08)',
+                          borderColor: 'rgba(224,159,62,0.3)',
+                          color: '#e09f3e',
+                        }}
+                      >
+                        {hwInfo.outputQueueWarning}
+                      </div>
+                    )}
 
                     {installedAsio.length > 0 && (
                       <div className="text-[10.5px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
@@ -1382,14 +1460,17 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                           <span>Driver I/O: {latency.hardwareMs.toFixed(1)}ms</span>
                         )}
                         {(latency.baseMs > 0 || latency.outputMs > 0) && (
-                          <span>
+                          <span style={{ color: latency.outputMs > 30 ? '#e09f3e' : 'var(--text-muted)' }}>
                             Engine: {latency.baseMs.toFixed(1)}ms base + {latency.outputMs.toFixed(1)}ms out
                           </span>
                         )}
                         <span>VST Bridge: {latency.vstMs.toFixed(1)}ms</span>
+                        <span>
+                          Record Align: −{latency.recordCompMs.toFixed(1)}ms (−{latency.recordCompSamples} smp)
+                        </span>
                       </div>
 
-                      <div className="flex items-center justify-between gap-3 pt-0.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                         <label className="flex items-center gap-2 text-[12px] cursor-pointer" style={{ color: 'var(--text-primary)' }}>
                           <input
                             type="checkbox"
@@ -1401,8 +1482,8 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                         </label>
                         <span className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
                           {safeMode
-                            ? 'Extra buffer guard active to prevent audio static & dropouts.'
-                            : 'Minimum buffer latency active for direct live monitoring.'}
+                            ? 'Balanced hint + 512/3-block VST staging active for glitch prevention.'
+                            : 'Interactive hint + 256/2-block VST staging active. Armed/monitored audio tracks bypass bridged VST FX.'}
                         </span>
                       </div>
                     </div>
