@@ -26,15 +26,15 @@ export function computeVstBridgeProfile(bufferSize: number, safeMode: boolean): 
       maxQueuedBlocks: 8,
     };
   }
-  // Keep IPC block size >= 256 so Windows pipes & Electron IPC are never flooded at 375–750 req/s,
-  // while starting with a clean 2-block prefill (~10.6ms at 48kHz) that self-adapts if spikes occur.
-  const blockSize = Math.max(256, Math.min(1024, raw));
+  // Safe Mode OFF: genuinely minimum latency (respects 128 samples, 1-block staging, no hidden extra guard).
+  // The worklet still widens effectivePrefill automatically ONLY if a real underrun occurs.
+  const blockSize = Math.max(128, Math.min(512, raw));
   return {
     blockSize,
-    prefillFrames: Math.min(6144, blockSize * 2),
-    maxQueueFrames: Math.min(16384, blockSize * 8),
-    trimTargetFrames: Math.min(6144, blockSize * 3),
-    maxQueuedBlocks: 6,
+    prefillFrames: blockSize,
+    maxQueueFrames: Math.min(16384, blockSize * 6),
+    trimTargetFrames: Math.min(4096, blockSize * 2),
+    maxQueuedBlocks: 4,
   };
 }
 

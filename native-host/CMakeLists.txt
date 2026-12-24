@@ -97,6 +97,7 @@ target_compile_definitions(HexaNativeHost PRIVATE
 target_link_libraries(HexaNativeHost PRIVATE
     juce::juce_audio_utils
     juce::juce_audio_processors
+    juce::juce_audio_formats
     juce::juce_audio_devices
     juce::juce_audio_basics
     juce::juce_gui_basics

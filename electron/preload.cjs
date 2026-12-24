@@ -71,6 +71,12 @@ contextBridge.exposeInMainWorld('hexaVst', {
   listMidiDevices: () => ipcRenderer.invoke('hexa-vst:list-midi-devices'),
   setAudioDevice: (opts) => ipcRenderer.invoke('hexa-vst:set-audio-device', opts),
   openAudioControlPanel: () => ipcRenderer.invoke('hexa-vst:open-audio-control-panel'),
+  setLiveTrack: (instanceId, enabled, monitor) =>
+    ipcRenderer.invoke('hexa-vst:set-live-track', instanceId, enabled, monitor),
+  setNativeMonitor: (enabled) => ipcRenderer.invoke('hexa-vst:set-native-monitor', enabled),
+  startNativeRecording: (filePath) => ipcRenderer.invoke('hexa-vst:start-native-recording', filePath),
+  stopNativeRecording: () => ipcRenderer.invoke('hexa-vst:stop-native-recording'),
+  getNativeMeters: () => ipcRenderer.invoke('hexa-vst:get-native-meters'),
 });
 
 contextBridge.exposeInMainWorld('hexaUpdater', {

@@ -1459,6 +1459,11 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                         {latency.hardwareMs > 0 && (
                           <span>Driver I/O: {latency.hardwareMs.toFixed(1)}ms</span>
                         )}
+                        {latency.pluginPdcSamples > 0 && (
+                          <span>
+                            Plugin PDC: {latency.pluginPdcMs.toFixed(1)}ms ({latency.pluginPdcSamples} smp)
+                          </span>
+                        )}
                         {(latency.baseMs > 0 || latency.outputMs > 0) && (
                           <span style={{ color: latency.outputMs > 30 ? '#e09f3e' : 'var(--text-muted)' }}>
                             Engine: {latency.baseMs.toFixed(1)}ms base + {latency.outputMs.toFixed(1)}ms out
@@ -1482,8 +1487,8 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                         </label>
                         <span className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
                           {safeMode
-                            ? 'Balanced hint + 512/3-block VST staging active for glitch prevention.'
-                            : 'Interactive hint + 256/2-block VST staging active. Armed/monitored audio tracks bypass bridged VST FX.'}
+                            ? 'Balanced hint + 512/3-block VST staging guard active to prevent dropouts.'
+                            : 'Minimum latency active (128/1-block, no extra staging). Live armed/monitored tracks run natively on ASIO/Exclusive.'}
                         </span>
                       </div>
                     </div>

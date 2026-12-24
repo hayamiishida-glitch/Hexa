@@ -1,8 +1,11 @@
 #include "AudioHostEngine.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <set>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -40,7 +43,162 @@ std::vector<std::string> enumerateInstalledAsioDrivers() {
     return drivers;
 }
 
+inline float sanitizeSample(float s) noexcept {
+    if (!std::isfinite(s)) return 0.0f;
+    return std::clamp(s, -4.0f, 4.0f);
+}
+
+int driverTypeRank(const juce::String& name) noexcept {
+    if (name.equalsIgnoreCase("ASIO")) return 0;
+    if (name.containsIgnoreCase("Exclusive")) return 1;
+    if (name.equalsIgnoreCase("CoreAudio")) return 2;
+    if (name.equalsIgnoreCase("Windows Audio")) return 3;
+    if (name.equalsIgnoreCase("DirectSound")) return 4;
+    return 5;
+}
+
 } // namespace
+
+// ============================================================================
+// DiskRecorderThread (Lock-Free Ring Buffer -> Background Low-Priority WAV Writer)
+// ============================================================================
+DiskRecorderThread::DiskRecorderThread()
+    : juce::Thread("HexaDiskRecorder"),
+      fifo_(kRingCapacity),
+      ringL_(kRingCapacity, 0.0f),
+      ringR_(kRingCapacity, 0.0f),
+      drainL_(8192, 0.0f),
+      drainR_(8192, 0.0f) {}
+
+DiskRecorderThread::~DiskRecorderThread() {
+    stopRecording();
+}
+
+bool DiskRecorderThread::startRecording(const juce::File& targetFile, double sampleRate, int numChannels) {
+    stopRecording();
+
+    const int ch = std::clamp(numChannels, 1, 2);
+    const double sr = sampleRate >= 8000.0 ? sampleRate : 48000.0;
+    targetFile.getParentDirectory().createDirectory();
+
+    juce::WavAudioFormat wavFormat;
+    auto stream = targetFile.createOutputStream();
+    if (!stream) return false;
+
+    std::unique_ptr<juce::AudioFormatWriter> writer(
+        wavFormat.createWriterFor(stream.release(), sr, static_cast<unsigned int>(ch), 24, {}, 0));
+    if (!writer) return false;
+
+    {
+        std::lock_guard<std::mutex> lock(writerMutex_);
+        currentFile_ = targetFile;
+        writer_ = std::move(writer);
+    }
+
+    fifo_.reset();
+    recordedSamples_.store(0, std::memory_order_relaxed);
+    activeChannels_.store(ch, std::memory_order_relaxed);
+    recording_.store(true, std::memory_order_release);
+
+    startThread(juce::Thread::Priority::low);
+    return true;
+}
+
+juce::File DiskRecorderThread::stopRecording() {
+    const bool wasRecording = recording_.exchange(false, std::memory_order_acq_rel);
+    if (isThreadRunning()) {
+        signalThreadShouldExit();
+        waitForThreadToExit(3000);
+    }
+
+    std::lock_guard<std::mutex> lock(writerMutex_);
+    if (writer_) {
+        // Flush any final samples remaining in the ring buffer
+        const int avail = fifo_.getNumReady();
+        if (avail > 0) {
+            int remaining = avail;
+            while (remaining > 0) {
+                const int chunk = std::min(remaining, static_cast<int>(drainL_.size()));
+                int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
+                fifo_.prepareToRead(chunk, s1, n1, s2, n2);
+                const int total = n1 + n2;
+                if (total <= 0) break;
+                if (n1 > 0) {
+                    std::copy_n(ringL_.data() + s1, n1, drainL_.data());
+                    std::copy_n(ringR_.data() + s1, n1, drainR_.data());
+                }
+                if (n2 > 0) {
+                    std::copy_n(ringL_.data() + s2, n2, drainL_.data() + n1);
+                    std::copy_n(ringR_.data() + s2, n2, drainR_.data() + n1);
+                }
+                fifo_.finishedRead(total);
+                const float* chans[2] = { drainL_.data(), drainR_.data() };
+                writer_->writeFromFloatArrays(chans, activeChannels_.load(std::memory_order_relaxed), total);
+                remaining -= total;
+            }
+        }
+        writer_.reset();
+    }
+    return wasRecording ? currentFile_ : juce::File();
+}
+
+void DiskRecorderThread::pushAudio(const float* left, const float* right, int numFrames) noexcept {
+    if (!recording_.load(std::memory_order_acquire) || numFrames <= 0) return;
+
+    int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
+    fifo_.prepareToWrite(numFrames, s1, n1, s2, n2);
+    if (n1 + n2 <= 0) return;
+
+    if (n1 > 0) {
+        if (left) std::copy_n(left, n1, ringL_.data() + s1);
+        else std::fill_n(ringL_.data() + s1, n1, 0.0f);
+        if (right) std::copy_n(right, n1, ringR_.data() + s1);
+        else if (left) std::copy_n(left, n1, ringR_.data() + s1);
+        else std::fill_n(ringR_.data() + s1, n1, 0.0f);
+    }
+    if (n2 > 0) {
+        if (left) std::copy_n(left + n1, n2, ringL_.data() + s2);
+        else std::fill_n(ringL_.data() + s2, n2, 0.0f);
+        if (right) std::copy_n(right + n1, n2, ringR_.data() + s2);
+        else if (left) std::copy_n(left + n1, n2, ringR_.data() + s2);
+        else std::fill_n(ringR_.data() + s2, n2, 0.0f);
+    }
+    fifo_.finishedWrite(n1 + n2);
+    recordedSamples_.fetch_add(n1 + n2, std::memory_order_relaxed);
+}
+
+void DiskRecorderThread::run() {
+    while (!threadShouldExit()) {
+        const int avail = fifo_.getNumReady();
+        if (avail <= 0) {
+            wait(8);
+            continue;
+        }
+        const int chunk = std::min(avail, static_cast<int>(drainL_.size()));
+        int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
+        fifo_.prepareToRead(chunk, s1, n1, s2, n2);
+        const int total = n1 + n2;
+        if (total <= 0) {
+            wait(4);
+            continue;
+        }
+        if (n1 > 0) {
+            std::copy_n(ringL_.data() + s1, n1, drainL_.data());
+            std::copy_n(ringR_.data() + s1, n1, drainR_.data());
+        }
+        if (n2 > 0) {
+            std::copy_n(ringL_.data() + s2, n2, drainL_.data() + n1);
+            std::copy_n(ringR_.data() + s2, n2, drainR_.data() + n1);
+        }
+        fifo_.finishedRead(total);
+
+        std::lock_guard<std::mutex> lock(writerMutex_);
+        if (writer_) {
+            const float* chans[2] = { drainL_.data(), drainR_.data() };
+            writer_->writeFromFloatArrays(chans, activeChannels_.load(std::memory_order_relaxed), total);
+        }
+    }
+}
 
 // ============================================================================
 // PluginEditorWindow (Native VST3 / VST2 / AU Window on JUCE Message Thread)
@@ -80,10 +238,16 @@ void PluginEditorWindow::closeButtonPressed() {
 }
 
 // ============================================================================
-// AudioHostEngine
+// AudioHostEngine (Real-Time AudioIODeviceCallback + Lock-Free Live Tracking)
 // ============================================================================
-AudioHostEngine::AudioHostEngine() {
+AudioHostEngine::AudioHostEngine()
+    : rtAudioBuffer_(kMaxRtChannels, kMaxRtBlockSize) {
     formatManager_.addDefaultFormats();
+    rtAudioBuffer_.clear();
+    rtMidiBuffer_.ensureSize(4096);
+    for (auto& slot : liveTrackSlots_) {
+        slot.store(nullptr, std::memory_order_relaxed);
+    }
 }
 
 AudioHostEngine::~AudioHostEngine() {
@@ -95,20 +259,28 @@ bool AudioHostEngine::initializeAudio(std::string& errorOut) {
     std::lock_guard<std::mutex> lock(engineMutex_);
     if (audioInitialized_) return true;
 
-    // Plugin DSP runs synchronously on the host IPC path synced to Hexa's Web Audio clock,
-    // never concurrently on a hardware audio thread. Avoid probing/closing WASAPI at startup so
-    // it never collides with Web Audio's output stream; device enumeration runs on demand.
+    // Defer grabbing the exclusive hardware device until setAudioDevice() is invoked so startup
+    // never collides with Web Audio, while keeping default buffer size low (128 frames).
     sampleRate_ = 48000.0;
-    blockSize_ = 256;
+    blockSize_ = 128;
     audioInitialized_ = true;
     return true;
 }
 
 void AudioHostEngine::shutdown() {
+    diskRecorder_.stopRecording();
+
+    for (auto& slot : liveTrackSlots_) {
+        slot.store(nullptr, std::memory_order_release);
+    }
+
     std::map<int, std::shared_ptr<HostedPluginEntry>> toDestroy;
     {
         std::lock_guard<std::mutex> lock(engineMutex_);
         toDestroy.swap(instances_);
+        if (callbackAttached_.exchange(false, std::memory_order_acq_rel)) {
+            deviceManager_.removeAudioCallback(this);
+        }
         if (audioInitialized_) {
             deviceManager_.closeAudioDevice();
             audioInitialized_ = false;
@@ -117,6 +289,7 @@ void AudioHostEngine::shutdown() {
 
     for (auto& kv : toDestroy) {
         if (!kv.second) continue;
+        kv.second->retiring.store(true, std::memory_order_release);
         kv.second->editorWindow.reset();
         std::lock_guard<std::mutex> procLock(kv.second->processMutex);
         if (kv.second->processor) {
@@ -124,6 +297,181 @@ void AudioHostEngine::shutdown() {
             kv.second->processor.reset();
         }
     }
+}
+
+void AudioHostEngine::ensurePreferredDriverType() {
+    auto rawTypes = deviceManager_.getAvailableDeviceTypes();
+    juce::AudioIODeviceType* best = nullptr;
+    int bestRank = 99;
+    for (auto* t : rawTypes) {
+        if (!t) continue;
+        const int r = driverTypeRank(t->getTypeName());
+        if (r < bestRank) {
+            bestRank = r;
+            best = t;
+        }
+    }
+    if (best != nullptr && deviceManager_.getCurrentAudioDeviceType() != best->getTypeName()) {
+        deviceManager_.setCurrentAudioDeviceType(best->getTypeName(), true);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Real-Time Hardware Audio Callback (ZERO allocations, ZERO locks, ZERO IPC)
+// ----------------------------------------------------------------------------
+void AudioHostEngine::audioDeviceAboutToStart(juce::AudioIODevice* device) {
+    if (!device) return;
+    const double sr = device->getCurrentSampleRate();
+    const int bs = device->getCurrentBufferSizeSamples();
+    const int inLat = device->getInputLatencyInSamples();
+    const int outLat = device->getOutputLatencyInSamples();
+
+    rtSampleRate_.store(sr > 0.0 ? sr : 48000.0, std::memory_order_relaxed);
+    rtBlockSize_.store(bs > 0 ? bs : 128, std::memory_order_relaxed);
+    rtInputLatency_.store(inLat, std::memory_order_relaxed);
+    rtOutputLatency_.store(outLat, std::memory_order_relaxed);
+
+    if (bs > rtAudioBuffer_.getNumSamples()) {
+        rtAudioBuffer_.setSize(kMaxRtChannels, std::min(kMaxRtBlockSize, bs), false, true, true);
+    }
+    rtAudioBuffer_.clear();
+
+    std::fprintf(stderr,
+        "[HexaNativeHost] Callback started type=%s dev=\"%s\" SR=%.0f BS=%d inLat=%d outLat=%d\n",
+        device->getTypeName().toRawUTF8(),
+        device->getName().toRawUTF8(),
+        sr, bs, inLat, outLat);
+    std::fflush(stderr);
+}
+
+void AudioHostEngine::audioDeviceStopped() {
+    rtPeakInL_.store(0.0f, std::memory_order_relaxed);
+    rtPeakInR_.store(0.0f, std::memory_order_relaxed);
+    rtPeakOutL_.store(0.0f, std::memory_order_relaxed);
+    rtPeakOutR_.store(0.0f, std::memory_order_relaxed);
+}
+
+void AudioHostEngine::audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
+                                                       int numInputChannels,
+                                                       float* const* outputChannelData,
+                                                       int numOutputChannels,
+                                                       int numSamples,
+                                                       const juce::AudioIODeviceCallbackContext&) {
+    if (numSamples <= 0) return;
+    const int n = std::min(numSamples, rtAudioBuffer_.getNumSamples());
+
+    // Clear hardware outputs first so disabled/idle paths stay dead silent
+    for (int ch = 0; ch < numOutputChannels; ++ch) {
+        if (outputChannelData[ch] != nullptr) {
+            std::fill_n(outputChannelData[ch], numSamples, 0.0f);
+        }
+    }
+
+    const float* rawInL = (numInputChannels > 0 && inputChannelData) ? inputChannelData[0] : nullptr;
+    const float* rawInR = (numInputChannels > 1 && inputChannelData) ? inputChannelData[1] : rawInL;
+
+    // Input peak metering (atomic, lock-free)
+    float peakInL = 0.0f;
+    float peakInR = 0.0f;
+    if (rawInL) {
+        for (int i = 0; i < n; ++i) {
+            const float a = std::fabs(rawInL[i]);
+            if (a > peakInL) peakInL = a;
+        }
+    }
+    if (rawInR) {
+        for (int i = 0; i < n; ++i) {
+            const float a = std::fabs(rawInR[i]);
+            if (a > peakInR) peakInR = a;
+        }
+    }
+    rtPeakInL_.store(peakInL, std::memory_order_relaxed);
+    rtPeakInR_.store(peakInR, std::memory_order_relaxed);
+
+    // Feed lock-free disk recording ring buffer immediately (pre-FX clean capture)
+    if (diskRecorder_.isRecording()) {
+        diskRecorder_.pushAudio(rawInL, rawInR, n);
+    }
+
+    // Populate pre-allocated working buffer directly from hardware input
+    const bool monitorOn = nativeMonitorEnabled_.load(std::memory_order_relaxed);
+    float* workL = rtAudioBuffer_.getWritePointer(0);
+    float* workR = rtAudioBuffer_.getWritePointer(1);
+    if (monitorOn && rawInL) {
+        std::copy_n(rawInL, n, workL);
+        if (rawInR) std::copy_n(rawInR, n, workR);
+        else std::copy_n(rawInL, n, workR);
+    } else {
+        std::fill_n(workL, n, 0.0f);
+        std::fill_n(workR, n, 0.0f);
+    }
+    for (int ch = 2; ch < rtAudioBuffer_.getNumChannels(); ++ch) {
+        std::fill_n(rtAudioBuffer_.getWritePointer(ch), n, 0.0f);
+    }
+
+    // Process live-monitored / record-armed VSTs directly inside the native audio callback
+    // (ZERO IPC hop, ZERO bridge staging buffer, ZERO mutex blocking)
+    bool anyLiveProcessed = false;
+    for (int s = 0; s < kMaxLivePlugins; ++s) {
+        HostedPluginEntry* entry = liveTrackSlots_[static_cast<size_t>(s)].load(std::memory_order_acquire);
+        if (!entry || entry->retiring.load(std::memory_order_acquire)) continue;
+        if (!entry->liveEnabled.load(std::memory_order_relaxed)) continue;
+        auto* proc = entry->processor.get();
+        if (!proc) continue;
+
+        rtMidiBuffer_.clear();
+        entry->rtMidiQueue.drainTo(rtMidiBuffer_, n - 1);
+
+        const int procCh = std::min(rtAudioBuffer_.getNumChannels(),
+                                    std::max(2, std::max(proc->getTotalNumInputChannels(), proc->getTotalNumOutputChannels())));
+        juce::AudioBuffer<float> view(rtAudioBuffer_.getArrayOfWritePointers(), procCh, n);
+        proc->processBlock(view, rtMidiBuffer_);
+        anyLiveProcessed = true;
+    }
+
+    if (!monitorOn && !anyLiveProcessed) {
+        rtPeakOutL_.store(0.0f, std::memory_order_relaxed);
+        rtPeakOutR_.store(0.0f, std::memory_order_relaxed);
+        return;
+    }
+
+    float peakOutL = 0.0f;
+    float peakOutR = 0.0f;
+    if (numOutputChannels > 0 && outputChannelData[0] != nullptr) {
+        float* outL = outputChannelData[0];
+        for (int i = 0; i < n; ++i) {
+            const float s = sanitizeSample(workL[i]);
+            outL[i] = s;
+            const float a = std::fabs(s);
+            if (a > peakOutL) peakOutL = a;
+        }
+    }
+    if (numOutputChannels > 1 && outputChannelData[1] != nullptr) {
+        float* outR = outputChannelData[1];
+        for (int i = 0; i < n; ++i) {
+            const float s = sanitizeSample(workR[i]);
+            outR[i] = s;
+            const float a = std::fabs(s);
+            if (a > peakOutR) peakOutR = a;
+        }
+    } else {
+        peakOutR = peakOutL;
+    }
+
+    rtPeakOutL_.store(peakOutL, std::memory_order_relaxed);
+    rtPeakOutR_.store(peakOutR, std::memory_order_relaxed);
+}
+
+int AudioHostEngine::getTotalLivePdcSamples() const noexcept {
+    int maxPdc = 0;
+    for (const auto& slot : liveTrackSlots_) {
+        const HostedPluginEntry* entry = slot.load(std::memory_order_acquire);
+        if (!entry || entry->retiring.load(std::memory_order_acquire)) continue;
+        if (!entry->liveEnabled.load(std::memory_order_relaxed)) continue;
+        const int lat = entry->latencySamples.load(std::memory_order_relaxed);
+        if (lat > maxPdc) maxPdc = lat;
+    }
+    return maxPdc;
 }
 
 std::shared_ptr<HostedPluginEntry> AudioHostEngine::findEntry(int instanceId) const {
@@ -170,10 +518,12 @@ nlohmann::json AudioHostEngine::getStatus() const {
         },
         { "capabilities", formats },
         { "audioInitialized", audioInitialized_ },
+        { "callbackAttached", callbackAttached_.load(std::memory_order_relaxed) },
         { "audioDevice", deviceName },
         { "audioDeviceType", deviceType },
         { "sampleRate", sampleRate_ },
         { "blockSize", blockSize_ },
+        { "pluginPdcSamples", getTotalLivePdcSamples() },
         { "loadedCount", static_cast<int>(loadedCount) }
     };
 }
@@ -288,7 +638,8 @@ nlohmann::json AudioHostEngine::loadPlugin(const std::string& filePath,
     }
 
     const double sr = sampleRate > 1000.0 ? sampleRate : sampleRate_;
-    const int bs = std::max(1024, blockSize > 0 ? std::clamp(blockSize, 64, 4096) : blockSize_);
+    // Prepare at the actual requested buffer size (removed old forced 1024-sample floor!)
+    const int bs = std::clamp(blockSize > 0 ? blockSize : blockSize_, 32, 4096);
     const juce::String pathJuce = juce::String::fromUTF8(filePath.c_str());
     const juce::String hintLower = juce::String::fromUTF8(formatHint.c_str()).toLowerCase();
 
@@ -340,13 +691,19 @@ nlohmann::json AudioHostEngine::loadPlugin(const std::string& filePath,
     plugin->setRateAndBufferSizeDetails(sr, bs);
     plugin->prepareToPlay(sr, bs);
 
+    const int pluginLatency = std::max(0, plugin->getLatencySamples());
+    const int scratchCh = std::max(2, std::max(plugin->getTotalNumInputChannels(), plugin->getTotalNumOutputChannels()));
+    entry->scratchBuf.setSize(scratchCh, std::max(bs, 512), false, true, false);
+    entry->scratchMidi.ensureSize(2048);
+    entry->outScratchL.assign(static_cast<size_t>(std::max(bs, 512)), 0.0f);
+    entry->outScratchR.assign(static_cast<size_t>(std::max(bs, 512)), 0.0f);
+
     // Pump one silent warmup block on load so plugins that monitor host processBlock activity wake cleanly
     {
-        const int warmCh = std::max(2, std::max(plugin->getTotalNumInputChannels(), plugin->getTotalNumOutputChannels()));
-        juce::AudioBuffer<float> warmBuf(warmCh, bs);
-        warmBuf.clear();
-        juce::MidiBuffer emptyMidi;
-        plugin->processBlock(warmBuf, emptyMidi);
+        entry->scratchBuf.clear();
+        entry->scratchMidi.clear();
+        juce::AudioBuffer<float> warmView(entry->scratchBuf.getArrayOfWritePointers(), scratchCh, bs);
+        plugin->processBlock(warmView, entry->scratchMidi);
     }
 
     const bool isInstrument = desc->isInstrument || plugin->acceptsMidi();
@@ -367,6 +724,7 @@ nlohmann::json AudioHostEngine::loadPlugin(const std::string& filePath,
     entry->hasEditor = hasEditor;
     entry->preparedSampleRate = sr;
     entry->preparedBlockSize = bs;
+    entry->latencySamples.store(pluginLatency, std::memory_order_relaxed);
     entry->processor = std::move(plugin);
 
     int assignedId = 0;
@@ -387,6 +745,9 @@ nlohmann::json AudioHostEngine::loadPlugin(const std::string& filePath,
         { "hasEditor", hasEditor },
         { "numInputs", numInputs },
         { "numOutputs", numOutputs },
+        { "latencySamples", pluginLatency },
+        { "preparedSampleRate", sr },
+        { "preparedBlockSize", bs },
         { "params", paramsJson }
     };
 }
@@ -404,6 +765,15 @@ nlohmann::json AudioHostEngine::unloadPlugin(int instanceId) {
     }
 
     if (entry) {
+        entry->liveEnabled.store(false, std::memory_order_release);
+        entry->retiring.store(true, std::memory_order_release);
+        for (auto& slot : liveTrackSlots_) {
+            HostedPluginEntry* expected = entry.get();
+            slot.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+        }
+        // Allow any in-flight real-time callback iteration to finish before freeing processor
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
         entry->editorWindow.reset();
         std::lock_guard<std::mutex> procLock(entry->processMutex);
         if (entry->processor) {
@@ -454,13 +824,18 @@ nlohmann::json AudioHostEngine::sendMidi(int instanceId, const nlohmann::json& e
         return { { "ok", false }, { "error", "Plugin instance not found." } };
     }
     if (eventsJson.is_array()) {
-        std::lock_guard<std::mutex> midiLock(entry->midiMutex);
+        const bool isLive = entry->liveEnabled.load(std::memory_order_acquire);
         for (const auto& ev : eventsJson) {
             const int delta = std::max(0, ev.value("deltaFrames", 0));
             const uint8_t status = static_cast<uint8_t>(std::clamp(ev.value("status", 0), 0, 255));
             const uint8_t data1 = static_cast<uint8_t>(std::clamp(ev.value("data1", 0), 0, 127));
             const uint8_t data2 = static_cast<uint8_t>(std::clamp(ev.value("data2", 0), 0, 127));
-            entry->pendingMidi.addEvent(juce::MidiMessage(status, data1, data2), delta);
+            if (isLive) {
+                entry->rtMidiQueue.push(LockFreeMidiEvent{ delta, status, data1, data2 });
+            } else {
+                std::lock_guard<std::mutex> midiLock(entry->midiMutex);
+                entry->pendingMidi.addEvent(juce::MidiMessage(status, data1, data2), delta);
+            }
         }
     }
     return { { "ok", true } };
@@ -480,6 +855,12 @@ nlohmann::json AudioHostEngine::processBlock(int instanceId,
         return { { "ok", false }, { "error", "Plugin instance not found." } };
     }
 
+    // If this plugin is currently running directly in the native real-time audio callback,
+    // never double-process it from IPC.
+    if (entry->liveEnabled.load(std::memory_order_acquire)) {
+        return { { "ok", true }, { "bypassedToNative", true }, { "frames", 0 } };
+    }
+
     std::lock_guard<std::mutex> procLock(entry->processMutex);
     auto* proc = entry->processor.get();
     if (!proc) {
@@ -490,29 +871,36 @@ nlohmann::json AudioHostEngine::processBlock(int instanceId,
     if (n > entry->preparedBlockSize) {
         proc->prepareToPlay(entry->preparedSampleRate, n);
         entry->preparedBlockSize = n;
+        entry->latencySamples.store(std::max(0, proc->getLatencySamples()), std::memory_order_relaxed);
     }
 
     entry->playHead.update(samplePos, entry->preparedSampleRate, bpm, isPlaying);
 
     const int numCh = std::max(2, std::max(proc->getTotalNumInputChannels(), proc->getTotalNumOutputChannels()));
-    juce::AudioBuffer<float> buf(numCh, n);
+    if (entry->scratchBuf.getNumChannels() < numCh || entry->scratchBuf.getNumSamples() < n) {
+        entry->scratchBuf.setSize(numCh, n, false, true, false);
+    }
+    if (static_cast<int>(entry->outScratchL.size()) < n) {
+        entry->outScratchL.resize(static_cast<size_t>(n));
+        entry->outScratchR.resize(static_cast<size_t>(n));
+    }
+
+    juce::AudioBuffer<float> buf(entry->scratchBuf.getArrayOfWritePointers(), numCh, n);
     buf.clear();
 
     for (int i = 0; i < n && i < static_cast<int>(inL.size()); ++i) {
-        const float s = inL[static_cast<size_t>(i)];
-        buf.setSample(0, i, std::isfinite(s) ? s : 0.0f);
+        buf.setSample(0, i, sanitizeSample(inL[static_cast<size_t>(i)]));
     }
     if (numCh > 1) {
         for (int i = 0; i < n && i < static_cast<int>(inR.size()); ++i) {
-            const float s = inR[static_cast<size_t>(i)];
-            buf.setSample(1, i, std::isfinite(s) ? s : 0.0f);
+            buf.setSample(1, i, sanitizeSample(inR[static_cast<size_t>(i)]));
         }
     }
 
-    juce::MidiBuffer midi;
+    entry->scratchMidi.clear();
     {
         std::lock_guard<std::mutex> midiLock(entry->midiMutex);
-        midi.swapWith(entry->pendingMidi);
+        entry->scratchMidi.swapWith(entry->pendingMidi);
     }
     if (midiJson.is_array()) {
         for (const auto& ev : midiJson) {
@@ -520,41 +908,145 @@ nlohmann::json AudioHostEngine::processBlock(int instanceId,
             const uint8_t status = static_cast<uint8_t>(std::clamp(ev.value("status", 0), 0, 255));
             const uint8_t data1 = static_cast<uint8_t>(std::clamp(ev.value("data1", 0), 0, 127));
             const uint8_t data2 = static_cast<uint8_t>(std::clamp(ev.value("data2", 0), 0, 127));
-            midi.addEvent(juce::MidiMessage(status, data1, data2), delta);
+            entry->scratchMidi.addEvent(juce::MidiMessage(status, data1, data2), delta);
         }
     }
 
-    proc->processBlock(buf, midi);
+    proc->processBlock(buf, entry->scratchMidi);
+    entry->latencySamples.store(std::max(0, proc->getLatencySamples()), std::memory_order_relaxed);
 
-    auto sanitize = [](float s) -> float {
-        if (!std::isfinite(s)) return 0.0f;
-        return std::clamp(s, -4.0f, 4.0f);
-    };
-
-    std::vector<float> outL(static_cast<size_t>(n));
-    std::vector<float> outR(static_cast<size_t>(n));
+    const float* srcL = buf.getReadPointer(0);
+    const float* srcR = numCh > 1 ? buf.getReadPointer(1) : srcL;
     for (int i = 0; i < n; ++i) {
-        const float l = sanitize(buf.getSample(0, i));
-        const float r = numCh > 1 ? sanitize(buf.getSample(1, i)) : l;
-        outL[static_cast<size_t>(i)] = l;
-        outR[static_cast<size_t>(i)] = r;
+        entry->outScratchL[static_cast<size_t>(i)] = sanitizeSample(srcL[i]);
+        entry->outScratchR[static_cast<size_t>(i)] = sanitizeSample(srcR[i]);
     }
 
     if (binaryAudio) {
-        const size_t byteLen = outL.size() * sizeof(float);
+        const size_t byteLen = static_cast<size_t>(n) * sizeof(float);
         return {
             { "ok", true },
             { "frames", n },
-            { "leftB64", juce::Base64::toBase64(outL.data(), byteLen).toStdString() },
-            { "rightB64", juce::Base64::toBase64(outR.data(), byteLen).toStdString() }
+            { "latencySamples", entry->latencySamples.load(std::memory_order_relaxed) },
+            { "leftB64", juce::Base64::toBase64(entry->outScratchL.data(), byteLen).toStdString() },
+            { "rightB64", juce::Base64::toBase64(entry->outScratchR.data(), byteLen).toStdString() }
         };
+    }
+
+    std::vector<float> copyL(entry->outScratchL.begin(), entry->outScratchL.begin() + n);
+    std::vector<float> copyR(entry->outScratchR.begin(), entry->outScratchR.begin() + n);
+    return {
+        { "ok", true },
+        { "frames", n },
+        { "latencySamples", entry->latencySamples.load(std::memory_order_relaxed) },
+        { "left", copyL },
+        { "right", copyR }
+    };
+}
+
+nlohmann::json AudioHostEngine::setLiveTrack(int instanceId, bool enabled, bool monitor) {
+    auto entry = findEntry(instanceId);
+    if (!entry || !entry->processor) {
+        return { { "ok", false }, { "error", "Plugin instance not found." } };
+    }
+
+    if (enabled) {
+        entry->liveMonitor.store(monitor, std::memory_order_relaxed);
+        entry->liveEnabled.store(true, std::memory_order_release);
+        bool placed = false;
+        for (auto& slot : liveTrackSlots_) {
+            if (slot.load(std::memory_order_relaxed) == entry.get()) {
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            for (auto& slot : liveTrackSlots_) {
+                HostedPluginEntry* empty = nullptr;
+                if (slot.compare_exchange_strong(empty, entry.get(), std::memory_order_acq_rel)) {
+                    placed = true;
+                    break;
+                }
+            }
+        }
+        if (!placed) {
+            entry->liveEnabled.store(false, std::memory_order_release);
+            return { { "ok", false }, { "error", "Maximum live native VST slots reached." } };
+        }
+    } else {
+        entry->liveEnabled.store(false, std::memory_order_release);
+        entry->liveMonitor.store(false, std::memory_order_relaxed);
+        for (auto& slot : liveTrackSlots_) {
+            HostedPluginEntry* expected = entry.get();
+            slot.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+        }
     }
 
     return {
         { "ok", true },
-        { "frames", n },
-        { "left", outL },
-        { "right", outR }
+        { "instanceId", instanceId },
+        { "liveEnabled", entry->liveEnabled.load(std::memory_order_relaxed) },
+        { "pluginPdcSamples", getTotalLivePdcSamples() }
+    };
+}
+
+nlohmann::json AudioHostEngine::setNativeMonitor(bool enabled) {
+    nativeMonitorEnabled_.store(enabled, std::memory_order_release);
+    return { { "ok", true }, { "monitorEnabled", enabled } };
+}
+
+nlohmann::json AudioHostEngine::startNativeRecording(const std::string& filePath) {
+    if (filePath.empty()) {
+        return { { "ok", false }, { "error", "Recording file path is required." } };
+    }
+    const double sr = rtSampleRate_.load(std::memory_order_relaxed);
+    const int inCh = std::max(1, std::min(2, deviceManager_.getCurrentAudioDevice()
+        ? deviceManager_.getCurrentAudioDevice()->getActiveInputChannels().countNumberOfSetBits()
+        : 2));
+    const bool ok = diskRecorder_.startRecording(juce::File(juce::String::fromUTF8(filePath.c_str())), sr, inCh);
+    if (!ok) {
+        return { { "ok", false }, { "error", "Could not open native recording WAV file." } };
+    }
+    return {
+        { "ok", true },
+        { "filePath", filePath },
+        { "sampleRate", sr },
+        { "channels", inCh },
+        { "inputLatencySamples", rtInputLatency_.load(std::memory_order_relaxed) },
+        { "outputLatencySamples", rtOutputLatency_.load(std::memory_order_relaxed) },
+        { "pluginPdcSamples", getTotalLivePdcSamples() }
+    };
+}
+
+nlohmann::json AudioHostEngine::stopNativeRecording() {
+    const int64_t frames = diskRecorder_.getRecordedSamples();
+    const double sr = rtSampleRate_.load(std::memory_order_relaxed);
+    const juce::File outFile = diskRecorder_.stopRecording();
+    const int compSamples = rtInputLatency_.load(std::memory_order_relaxed)
+                          + rtOutputLatency_.load(std::memory_order_relaxed)
+                          + getTotalLivePdcSamples();
+    return {
+        { "ok", true },
+        { "filePath", outFile.getFullPathName().toStdString() },
+        { "recordedFrames", frames },
+        { "sampleRate", sr },
+        { "durationSec", sr > 0.0 ? static_cast<double>(frames) / sr : 0.0 },
+        { "latencyCompSamples", compSamples },
+        { "latencyCompMs", sr > 0.0 ? (static_cast<double>(compSamples) / sr) * 1000.0 : 0.0 }
+    };
+}
+
+nlohmann::json AudioHostEngine::getNativeMeters() const {
+    return {
+        { "ok", true },
+        { "inL", rtPeakInL_.load(std::memory_order_relaxed) },
+        { "inR", rtPeakInR_.load(std::memory_order_relaxed) },
+        { "outL", rtPeakOutL_.load(std::memory_order_relaxed) },
+        { "outR", rtPeakOutR_.load(std::memory_order_relaxed) },
+        { "monitorEnabled", nativeMonitorEnabled_.load(std::memory_order_relaxed) },
+        { "recording", diskRecorder_.isRecording() },
+        { "recordedSamples", diskRecorder_.getRecordedSamples() },
+        { "pluginPdcSamples", getTotalLivePdcSamples() }
     };
 }
 
@@ -564,17 +1056,9 @@ nlohmann::json AudioHostEngine::openEditor(int instanceId) {
         return { { "ok", false }, { "error", "Plugin instance not found." } };
     }
 
-    if (entry->editorWindow) {
+    if (entry->editorWindow != nullptr) {
         entry->editorWindow->setVisible(true);
-        entry->editorWindow->setAlwaysOnTop(true);
         entry->editorWindow->toFront(true);
-        juce::Component::SafePointer<PluginEditorWindow> safeWin(entry->editorWindow.get());
-        juce::Timer::callAfterDelay(150, [safeWin]() {
-            if (safeWin != nullptr) {
-                safeWin->setAlwaysOnTop(false);
-                safeWin->toFront(true);
-            }
-        });
         return {
             { "ok", true },
             { "width", entry->editorWindow->getWidth() },
@@ -582,31 +1066,25 @@ nlohmann::json AudioHostEngine::openEditor(int instanceId) {
         };
     }
 
-    juce::AudioProcessorEditor* editor = nullptr;
-    {
-        std::lock_guard<std::mutex> procLock(entry->processMutex);
-        auto* proc = entry->processor.get();
-        if (!proc || !proc->hasEditor()) {
-            return { { "ok", false }, { "error", "This plugin does not expose a native editor GUI." } };
-        }
-        editor = proc->createEditorIfNeeded();
+    if (!entry->processor->hasEditor()) {
+        return { { "ok", false }, { "error", "Plugin does not provide a native GUI editor." } };
     }
+
+    auto* editor = entry->processor->createEditor();
     if (!editor) {
         return { { "ok", false }, { "error", "Plugin failed to create its editor window." } };
     }
 
-    const juce::String title = juce::String::fromUTF8(entry->name.c_str()) + " (" +
-                               juce::String::fromUTF8(entry->format.c_str()) + ")";
-    const int closedId = entry->instanceId;
+    std::weak_ptr<HostedPluginEntry> weakEntry = entry;
     entry->editorWindow = std::make_unique<PluginEditorWindow>(
-        title,
+        juce::String(entry->name),
         editor,
-        [this, closedId]() {
-            juce::MessageManager::callAsync([this, closedId]() {
-                if (auto found = findEntry(closedId)) {
-                    found->editorWindow.reset();
-                }
-            });
+        [weakEntry]() {
+            if (auto locked = weakEntry.lock()) {
+                juce::MessageManager::callAsync([locked]() {
+                    locked->editorWindow.reset();
+                });
+            }
         });
 
     return {
@@ -619,7 +1097,7 @@ nlohmann::json AudioHostEngine::openEditor(int instanceId) {
 nlohmann::json AudioHostEngine::closeEditor(int instanceId) {
     auto entry = findEntry(instanceId);
     if (!entry) {
-        return { { "ok", false }, { "error", "Plugin instance not found." } };
+        return { { "ok", true } };
     }
     entry->editorWindow.reset();
     return { { "ok", true } };
@@ -628,19 +1106,16 @@ nlohmann::json AudioHostEngine::closeEditor(int instanceId) {
 nlohmann::json AudioHostEngine::getState(int instanceId) {
     auto entry = findEntry(instanceId);
     if (!entry) {
-        return { { "ok", false }, { "stateBase64", "" } };
+        return { { "ok", false }, { "stateBase64", "" }, { "error", "Plugin instance not found." } };
     }
     std::lock_guard<std::mutex> procLock(entry->processMutex);
     if (!entry->processor) {
-        return { { "ok", false }, { "stateBase64", "" } };
+        return { { "ok", false }, { "stateBase64", "" }, { "error", "Plugin instance not found." } };
     }
-    juce::MemoryBlock block;
-    entry->processor->getStateInformation(block);
-    const juce::String b64 = juce::Base64::toBase64(block.getData(), block.getSize());
-    return {
-        { "ok", true },
-        { "stateBase64", b64.toStdString() }
-    };
+    juce::MemoryBlock mb;
+    entry->processor->getStateInformation(mb);
+    const std::string b64 = juce::Base64::toBase64(mb.getData(), mb.getSize()).toStdString();
+    return { { "ok", true }, { "stateBase64", b64 } };
 }
 
 nlohmann::json AudioHostEngine::setState(int instanceId, const std::string& stateBase64) {
@@ -654,9 +1129,11 @@ nlohmann::json AudioHostEngine::setState(int instanceId, const std::string& stat
     }
     juce::MemoryOutputStream mos;
     if (!juce::Base64::convertFromBase64(mos, juce::String::fromUTF8(stateBase64.c_str()))) {
-        return { { "ok", false }, { "error", "Invalid base64 plugin state." } };
+        return { { "ok", false }, { "error", "Invalid Base64 plugin state." } };
     }
-    entry->processor->setStateInformation(mos.getData(), static_cast<int>(mos.getDataSize()));
+    if (mos.getDataSize() > 0) {
+        entry->processor->setStateInformation(mos.getData(), static_cast<int>(mos.getDataSize()));
+    }
     return { { "ok", true } };
 }
 
@@ -665,17 +1142,9 @@ nlohmann::json AudioHostEngine::listAudioDevices() {
     auto rawTypes = deviceManager_.getAvailableDeviceTypes();
     std::vector<juce::AudioIODeviceType*> sortedTypes(rawTypes.begin(), rawTypes.end());
     std::sort(sortedTypes.begin(), sortedTypes.end(), [](juce::AudioIODeviceType* a, juce::AudioIODeviceType* b) {
-        auto rank = [](juce::AudioIODeviceType* t) -> int {
-            if (!t) return 99;
-            const auto name = t->getTypeName();
-            if (name.equalsIgnoreCase("ASIO")) return 0;
-            if (name.containsIgnoreCase("Exclusive")) return 1;
-            if (name.equalsIgnoreCase("CoreAudio")) return 2;
-            if (name.equalsIgnoreCase("Windows Audio")) return 3;
-            if (name.equalsIgnoreCase("DirectSound")) return 4;
-            return 5;
-        };
-        return rank(a) < rank(b);
+        const int ra = a ? driverTypeRank(a->getTypeName()) : 99;
+        const int rb = b ? driverTypeRank(b->getTypeName()) : 99;
+        return ra < rb;
     });
     for (auto* type : sortedTypes) {
         if (!type) continue;
@@ -724,8 +1193,10 @@ nlohmann::json AudioHostEngine::listAudioDevices() {
         }
     }
 
+    const int pluginPdcSamples = getTotalLivePdcSamples();
+    const int totalRtSamples = inputLatencySamples + outputLatencySamples + pluginPdcSamples;
     const double roundTripLatencyMs = activeSampleRate > 0.0
-        ? (static_cast<double>(inputLatencySamples + outputLatencySamples) / activeSampleRate) * 1000.0
+        ? (static_cast<double>(totalRtSamples) / activeSampleRate) * 1000.0
         : 0.0;
 
     nlohmann::json installedAsio = nlohmann::json::array();
@@ -754,6 +1225,7 @@ nlohmann::json AudioHostEngine::listAudioDevices() {
         { "currentOutput", setup.outputDeviceName.toStdString() },
         { "isExclusive", isExclusive },
         { "isSharedMode", isSharedMode },
+        { "callbackAttached", callbackAttached_.load(std::memory_order_relaxed) },
         { "sampleRate", activeSampleRate },
         { "bufferSize", activeBufferSize },
         { "actualSampleRate", activeSampleRate },
@@ -765,6 +1237,8 @@ nlohmann::json AudioHostEngine::listAudioDevices() {
         { "hasControlPanel", hasControlPanel },
         { "inputLatencySamples", inputLatencySamples },
         { "outputLatencySamples", outputLatencySamples },
+        { "pluginPdcSamples", pluginPdcSamples },
+        { "roundTripLatencySamples", totalRtSamples },
         { "roundTripLatencyMs", roundTripLatencyMs },
         { "asioCompiled", asioCompiled },
         { "installedAsioDrivers", installedAsio },
@@ -801,9 +1275,12 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
     juce::String requestedType;
     if (opts.contains("deviceType") && opts["deviceType"].is_string()) {
         requestedType = juce::String::fromUTF8(opts["deviceType"].get<std::string>().c_str());
-        if (requestedType.isNotEmpty() && requestedType != "auto") {
-            deviceManager_.setCurrentAudioDeviceType(requestedType, true);
-        }
+    }
+
+    if (requestedType.isNotEmpty() && requestedType != "auto") {
+        deviceManager_.setCurrentAudioDeviceType(requestedType, true);
+    } else {
+        ensurePreferredDriverType();
     }
 
     const juce::String activeType = deviceManager_.getCurrentAudioDeviceType();
@@ -824,8 +1301,7 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
     if (opts.contains("outputDevice") && opts["outputDevice"].is_string()) {
         setup.outputDeviceName = juce::String::fromUTF8(opts["outputDevice"].get<std::string>().c_str());
     }
-    // Resolve default device name when switching to WASAPI Exclusive so JUCE binds an active endpoint
-    if (isExclusiveWasapi && setup.outputDeviceName.isEmpty()) {
+    if ((isExclusiveWasapi || isAsio) && setup.outputDeviceName.isEmpty()) {
         if (auto* t = deviceManager_.getCurrentDeviceTypeObject()) {
             t->scanForDevices();
             const auto outNames = t->getDeviceNames(false);
@@ -835,7 +1311,6 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
             }
         }
     }
-    // ASIO drivers require matching input and output device names when both are specified.
     if (isAsio) {
         if (setup.outputDeviceName.isNotEmpty() && setup.inputDeviceName != setup.outputDeviceName) {
             setup.inputDeviceName = setup.outputDeviceName;
@@ -875,6 +1350,11 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
         return { { "ok", false }, { "error", err.toStdString() } };
     }
 
+    // Attach our real-time AudioIODeviceCallback once a hardware device is open
+    if (!callbackAttached_.exchange(true, std::memory_order_acq_rel)) {
+        deviceManager_.addAudioCallback(this);
+    }
+
     double newSr = sampleRate_;
     int newBs = blockSize_;
     int inLat = 0;
@@ -886,12 +1366,17 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
         outLat = dev->getOutputLatencyInSamples();
     }
 
+    rtSampleRate_.store(newSr, std::memory_order_relaxed);
+    rtBlockSize_.store(newBs, std::memory_order_relaxed);
+    rtInputLatency_.store(inLat, std::memory_order_relaxed);
+    rtOutputLatency_.store(outLat, std::memory_order_relaxed);
+
     std::fprintf(stderr,
-        "[HexaNativeHost] Device applied type=%s in=\"%s\" out=\"%s\" reqSR=%.0f actSR=%.0f reqBS=%d actBS=%d inLat=%d outLat=%d\n",
+        "[HexaNativeHost] Device applied type=%s in=\"%s\" out=\"%s\" reqSR=%.0f actSR=%.0f reqBS=%d actBS=%d inLat=%d outLat=%d pdc=%d\n",
         activeType.toRawUTF8(),
         setup.inputDeviceName.toRawUTF8(),
         setup.outputDeviceName.toRawUTF8(),
-        reqSr, newSr, reqBs, newBs, inLat, outLat);
+        reqSr, newSr, reqBs, newBs, inLat, outLat, getTotalLivePdcSamples());
     std::fflush(stderr);
 
     const bool changed = std::abs(newSr - sampleRate_) > 0.5 || newBs != blockSize_;
@@ -908,12 +1393,23 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
             }
         }
         for (const auto& entry : entries) {
+            const bool wasLive = entry->liveEnabled.exchange(false, std::memory_order_acq_rel);
+            if (wasLive) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
             std::lock_guard<std::mutex> procLock(entry->processMutex);
             if (entry->processor) {
                 entry->processor->releaseResources();
                 entry->processor->prepareToPlay(sampleRate_, blockSize_);
                 entry->preparedSampleRate = sampleRate_;
                 entry->preparedBlockSize = blockSize_;
+                entry->latencySamples.store(std::max(0, entry->processor->getLatencySamples()), std::memory_order_relaxed);
+                if (entry->scratchBuf.getNumSamples() < blockSize_) {
+                    entry->scratchBuf.setSize(entry->scratchBuf.getNumChannels(), blockSize_, false, true, false);
+                }
+            }
+            if (wasLive) {
+                entry->liveEnabled.store(true, std::memory_order_release);
             }
         }
     }

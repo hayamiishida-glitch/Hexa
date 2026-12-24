@@ -307,7 +307,10 @@ interface HexaVstBridge {
     hasControlPanel?: boolean;
     inputLatencySamples?: number;
     outputLatencySamples?: number;
+    pluginPdcSamples?: number;
+    roundTripLatencySamples?: number;
     roundTripLatencyMs?: number;
+    callbackAttached?: boolean;
     asioCompiled?: boolean;
     installedAsioDrivers?: string[];
     deviceTypes?: Array<{ type: string; inputs: string[]; outputs: string[] }>;
@@ -341,13 +344,53 @@ interface HexaVstBridge {
     hasControlPanel?: boolean;
     inputLatencySamples?: number;
     outputLatencySamples?: number;
+    pluginPdcSamples?: number;
+    roundTripLatencySamples?: number;
     roundTripLatencyMs?: number;
+    callbackAttached?: boolean;
     asioCompiled?: boolean;
     installedAsioDrivers?: string[];
     deviceTypes?: Array<{ type: string; inputs: string[]; outputs: string[] }>;
     error?: string;
   }>;
   openAudioControlPanel?: () => Promise<{ ok: boolean; error?: string }>;
+  setLiveTrack?: (
+    instanceId: number,
+    enabled: boolean,
+    monitor?: boolean
+  ) => Promise<{ ok: boolean; instanceId?: number; liveEnabled?: boolean; pluginPdcSamples?: number; error?: string }>;
+  setNativeMonitor?: (enabled: boolean) => Promise<{ ok: boolean; monitorEnabled?: boolean; error?: string }>;
+  startNativeRecording?: (filePath: string) => Promise<{
+    ok: boolean;
+    filePath?: string;
+    sampleRate?: number;
+    channels?: number;
+    inputLatencySamples?: number;
+    outputLatencySamples?: number;
+    pluginPdcSamples?: number;
+    error?: string;
+  }>;
+  stopNativeRecording?: () => Promise<{
+    ok: boolean;
+    filePath?: string;
+    recordedFrames?: number;
+    sampleRate?: number;
+    durationSec?: number;
+    latencyCompSamples?: number;
+    latencyCompMs?: number;
+    error?: string;
+  }>;
+  getNativeMeters?: () => Promise<{
+    ok: boolean;
+    inL?: number;
+    inR?: number;
+    outL?: number;
+    outR?: number;
+    monitorEnabled?: boolean;
+    recording?: boolean;
+    recordedSamples?: number;
+    pluginPdcSamples?: number;
+  }>;
 }
 
 interface HexaInstalledPack {

@@ -407,6 +407,15 @@ if (hasSingleInstanceLock) {
     ipcMain.handle('hexa-vst:list-midi-devices', () => vstBridgeManager.listMidiDevices());
     ipcMain.handle('hexa-vst:set-audio-device', (_e, opts) => vstBridgeManager.setAudioDevice(opts));
     ipcMain.handle('hexa-vst:open-audio-control-panel', () => vstBridgeManager.openAudioControlPanel());
+    ipcMain.handle('hexa-vst:set-live-track', (_e, instanceId, enabled, monitor) =>
+      vstBridgeManager.setLiveTrack(instanceId, enabled, monitor)
+    );
+    ipcMain.handle('hexa-vst:set-native-monitor', (_e, enabled) => vstBridgeManager.setNativeMonitor(enabled));
+    ipcMain.handle('hexa-vst:start-native-recording', (_e, filePath) =>
+      vstBridgeManager.startNativeRecording(filePath)
+    );
+    ipcMain.handle('hexa-vst:stop-native-recording', () => vstBridgeManager.stopNativeRecording());
+    ipcMain.handle('hexa-vst:get-native-meters', () => vstBridgeManager.getNativeMeters());
 
     updater = createUpdater({
       getMainWindow: () => mainWindow,

@@ -191,7 +191,8 @@ private:
                 const bool needsMessageThread =
                     (cmd == "load" || cmd == "unload" || cmd == "open_editor" || cmd == "close_editor" ||
                      cmd == "scan" || cmd == "list_audio_devices" || cmd == "set_audio_device" ||
-                     cmd == "open_audio_control_panel" || cmd == "get_state" || cmd == "set_state");
+                     cmd == "open_audio_control_panel" || cmd == "get_state" || cmd == "set_state" ||
+                     cmd == "set_live_track" || cmd == "start_native_recording" || cmd == "stop_native_recording");
 
                 if (needsMessageThread) {
                     juce::MessageManager::callAsync([this, reqId, cmd, req]() {
@@ -234,7 +235,7 @@ private:
                     req.value("path", ""),
                     req.value("format", "AUTO"),
                     req.value("sampleRate", 48000.0),
-                    req.value("blockSize", 512));
+                    req.value("blockSize", 128));
             }
             if (cmd == "unload") {
                 return engine_->unloadPlugin(req.value("instanceId", 0));
@@ -312,6 +313,24 @@ private:
             }
             if (cmd == "open_audio_control_panel") {
                 return engine_->openAudioControlPanel();
+            }
+            if (cmd == "set_live_track") {
+                return engine_->setLiveTrack(
+                    req.value("instanceId", 0),
+                    req.value("enabled", false),
+                    req.value("monitor", false));
+            }
+            if (cmd == "set_native_monitor") {
+                return engine_->setNativeMonitor(req.value("enabled", false));
+            }
+            if (cmd == "start_native_recording") {
+                return engine_->startNativeRecording(req.value("filePath", ""));
+            }
+            if (cmd == "stop_native_recording") {
+                return engine_->stopNativeRecording();
+            }
+            if (cmd == "get_native_meters") {
+                return engine_->getNativeMeters();
             }
             return { { "ok", false }, { "error", "Unknown command: " + cmd } };
         } catch (const std::exception& e) {

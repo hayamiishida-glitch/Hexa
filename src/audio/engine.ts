@@ -143,6 +143,9 @@ export interface AudioHardwareInfo {
   outputQueueWarning?: string;
   recordCompMs?: number;
   recordCompSamples?: number;
+  pluginPdcSamples?: number;
+  pluginPdcMs?: number;
+  callbackAttached?: boolean;
 }
 
 export interface LiveMeterFrame {
@@ -263,6 +266,7 @@ class DawAudioEngine {
   private nativeSupportedBufferSizes: number[] = [];
   private nativeInputLatencySamples = 0;
   private nativeOutputLatencySamples = 0;
+  private nativePluginPdcSamples = 0;
   private nativeRoundTripLatencyMs = 0;
   private nativeActualSampleRate = 0;
   private nativeActualBufferSize = 0;
@@ -270,6 +274,8 @@ class DawAudioEngine {
   private nativeOutputDeviceName = '';
   private nativeIsExclusive = false;
   private nativeIsSharedMode = false;
+  private nativeCallbackAttached = false;
+  private liveNativeVstIds = new Set<number>();
   private activeDriverName: string | undefined;
   private micMonitorGain: GainNode | null = null;
   private micMonitorConnected = false;
@@ -697,10 +703,47 @@ class DawAudioEngine {
         ? Math.floor(Math.max(0, this.playheadBeat) * (60 / Math.max(20, bpm)) * sr)
         : 0;
       ch.vstInsert.setTransportContext(playSample, bpm, this.isPlaying);
-      // Keep record-armed / live-monitored audio tracks off the IPC VST bridge during tracking
-      // so live monitoring stays zero-bridge-latency instead of paying ~14ms+ round-trip delay.
+      const wantsLiveTracking = Boolean(track.armed || track.monitor);
+      const canRunNativeRt = Boolean(
+        this.nativeIsExclusive &&
+          this.nativeCallbackAttached &&
+          activeSession.instanceId &&
+          window.hexaVst?.setLiveTrack
+      );
+      if (wantsLiveTracking && vst.enabled && canRunNativeRt) {
+        // Route record-armed / live-monitored VST directly into the JUCE real-time audio callback
+        // (zero IPC hop, zero bridge staging buffer) and keep the IPC insert bypassed.
+        if (!this.liveNativeVstIds.has(activeSession.instanceId)) {
+          this.liveNativeVstIds.add(activeSession.instanceId);
+          window.hexaVst
+            ?.setLiveTrack?.(activeSession.instanceId, true, Boolean(track.monitor))
+            .then((res) => {
+              if (res?.ok && Number.isFinite(res.pluginPdcSamples)) {
+                this.nativePluginPdcSamples = Number(res.pluginPdcSamples);
+              }
+            })
+            .catch(() => {});
+        }
+        ch.vstInsert.setActive(false, activeSession.isInstrument, activeSession.instanceId);
+        return;
+      }
+
+      if (activeSession.instanceId && this.liveNativeVstIds.has(activeSession.instanceId)) {
+        this.liveNativeVstIds.delete(activeSession.instanceId);
+        window.hexaVst
+          ?.setLiveTrack?.(activeSession.instanceId, false, false)
+          .then((res) => {
+            if (res?.ok && Number.isFinite(res.pluginPdcSamples)) {
+              this.nativePluginPdcSamples = Number(res.pluginPdcSamples);
+            }
+          })
+          .catch(() => {});
+      }
+
+      // When not in native exclusive mode, still bypass bridged VST FX inserts on armed/monitored
+      // audio tracks so live monitoring never pays the IPC bridge round-trip delay.
       const bypassForLiveTracking = Boolean(
-        !activeSession.isInstrument && (track.armed || track.monitor)
+        !activeSession.isInstrument && wantsLiveTracking
       );
       ch.vstInsert.setActive(
         Boolean(vst.enabled && activeSession.instanceId && !bypassForLiveTracking),
@@ -2210,6 +2253,9 @@ class DawAudioEngine {
           this.nativeOutputLatencySamples = Number.isFinite(nativeDevs.outputLatencySamples)
             ? Number(nativeDevs.outputLatencySamples)
             : 0;
+          this.nativePluginPdcSamples = Number.isFinite(nativeDevs.pluginPdcSamples)
+            ? Number(nativeDevs.pluginPdcSamples)
+            : 0;
           this.nativeRoundTripLatencyMs = Number.isFinite(nativeDevs.roundTripLatencyMs)
             ? Number(nativeDevs.roundTripLatencyMs)
             : 0;
@@ -2227,6 +2273,7 @@ class DawAudioEngine {
           this.nativeOutputDeviceName = typeof nativeDevs.currentOutput === 'string' ? nativeDevs.currentOutput : '';
           this.nativeIsExclusive = Boolean(nativeDevs.isExclusive);
           this.nativeIsSharedMode = Boolean(nativeDevs.isSharedMode);
+          this.nativeCallbackAttached = Boolean(nativeDevs.callbackAttached);
         }
       } catch {
         // ignore native device query errors
@@ -2306,6 +2353,9 @@ class DawAudioEngine {
       boundOutputLabel,
       isExclusive: this.nativeIsExclusive,
       isSharedMode: this.nativeIsSharedMode,
+      callbackAttached: this.nativeCallbackAttached,
+      pluginPdcSamples: latency.pluginPdcSamples,
+      pluginPdcMs: latency.pluginPdcMs,
       sampleRateMismatch,
       outputQueueWarning,
     };
@@ -2337,6 +2387,8 @@ class DawAudioEngine {
     outputMs: number;
     hardwareMs: number;
     vstMs: number;
+    pluginPdcSamples: number;
+    pluginPdcMs: number;
     recordCompMs: number;
     recordCompSamples: number;
   } {
@@ -2369,36 +2421,60 @@ class DawAudioEngine {
       }
     }
 
-    const hardwareSamples = this.nativeInputLatencySamples + this.nativeOutputLatencySamples;
+    const driverIoSamples = this.nativeInputLatencySamples + this.nativeOutputLatencySamples;
+    const pluginPdcSamples = Math.max(0, this.nativePluginPdcSamples);
+    const pluginPdcMs = Math.round(((pluginPdcSamples / sr) * 1000) * 10) / 10;
     const hardwareMs =
-      this.nativeRoundTripLatencyMs > 0
-        ? Math.round(this.nativeRoundTripLatencyMs * 10) / 10
-        : hardwareSamples > 0
-          ? Math.round(((hardwareSamples / sr) * 1000) * 10) / 10
+      driverIoSamples > 0
+        ? Math.round(((driverIoSamples / sr) * 1000) * 10) / 10
+        : this.nativeRoundTripLatencyMs > 0
+          ? Math.round(this.nativeRoundTripLatencyMs * 10) / 10
           : 0;
 
+    const usesNativeExclusive =
+      this.nativeIsExclusive && (driverIoSamples > 0 || hardwareMs > 0);
     const usesAsio =
       this.preferredDriverType.toLowerCase() === 'asio' ||
       (this.activeDriverName?.toLowerCase() === 'asio' && hardwareMs > 0);
 
     let totalMs: number;
-    if (usesAsio && hardwareMs > 0) {
-      totalMs = Math.round(hardwareMs * 10) / 10;
+    let samples: number;
+    if ((usesAsio || usesNativeExclusive) && (driverIoSamples > 0 || hardwareMs > 0)) {
+      totalMs = Math.round((hardwareMs + pluginPdcMs) * 10) / 10;
+      samples = Math.max(
+        32,
+        driverIoSamples > 0
+          ? driverIoSamples + pluginPdcSamples
+          : Math.round((totalMs / 1000) * sr)
+      );
     } else if (baseMs > 0 || outputMs > 0) {
       totalMs = Math.round((baseMs + outputMs) * 10) / 10;
+      samples = Math.max(32, Math.round((totalMs / 1000) * sr));
     } else {
       const safeGuard = safeMode ? Math.round(bs * 0.75) : 0;
       const estSamples = bs * 2 + 24 + safeGuard;
       totalMs = Math.round(((estSamples / sr) * 1000) * 10) / 10;
+      samples = estSamples;
     }
 
-    const samples = Math.max(32, Math.round((totalMs / 1000) * sr));
-    // Include active playback PDC (when 3rd-party VSTs are playing) in capture alignment offset
-    // so recorded audio lands dead-on the grid relative to the metronome and backing tracks.
-    const activePdcMs = this.getActiveVstCompensationSec() * 1000;
-    const recordCompMs = Math.round((totalMs + activePdcMs) * 10) / 10;
+    // Record alignment subtracts full measured round-trip + input/output + active playback PDC
+    const activePdcMs = Math.max(pluginPdcMs, this.getActiveVstCompensationSec() * 1000);
+    const recordCompMs = Math.round(
+      (usesAsio || usesNativeExclusive ? totalMs : totalMs + activePdcMs) * 10
+    ) / 10;
     const recordCompSamples = Math.max(0, Math.round((recordCompMs / 1000) * sr));
-    return { ms: totalMs, samples, baseMs, outputMs, hardwareMs, vstMs, recordCompMs, recordCompSamples };
+    return {
+      ms: totalMs,
+      samples,
+      baseMs,
+      outputMs,
+      hardwareMs,
+      vstMs,
+      pluginPdcSamples,
+      pluginPdcMs,
+      recordCompMs,
+      recordCompSamples,
+    };
   }
 
   public setAudioPreferences(opts: {
@@ -2503,6 +2579,7 @@ class DawAudioEngine {
           if (typeof res.hasControlPanel === 'boolean') this.nativeHasControlPanel = res.hasControlPanel;
           if (Number.isFinite(res.inputLatencySamples)) this.nativeInputLatencySamples = Number(res.inputLatencySamples);
           if (Number.isFinite(res.outputLatencySamples)) this.nativeOutputLatencySamples = Number(res.outputLatencySamples);
+          if (Number.isFinite(res.pluginPdcSamples)) this.nativePluginPdcSamples = Number(res.pluginPdcSamples);
           if (Number.isFinite(res.roundTripLatencyMs)) this.nativeRoundTripLatencyMs = Number(res.roundTripLatencyMs);
           if (Number.isFinite(res.actualSampleRate)) this.nativeActualSampleRate = Number(res.actualSampleRate);
           else if (Number.isFinite(res.sampleRate)) this.nativeActualSampleRate = Number(res.sampleRate);
@@ -2512,6 +2589,7 @@ class DawAudioEngine {
           if (typeof res.currentOutput === 'string') this.nativeOutputDeviceName = res.currentOutput;
           this.nativeIsExclusive = Boolean(res.isExclusive);
           this.nativeIsSharedMode = Boolean(res.isSharedMode);
+          this.nativeCallbackAttached = Boolean(res.callbackAttached);
         } else if (res?.error) {
           message = res.error;
         }
@@ -2748,6 +2826,22 @@ class DawAudioEngine {
       window.clearTimeout(this.micMonitorDisconnectTimer);
       this.micMonitorDisconnectTimer = null;
     }
+
+    // When a native ASIO / Exclusive JUCE callback is active, route direct monitoring purely
+    // inside the C++ real-time hardware callback and keep Web Audio monitoring disconnected.
+    if (this.nativeIsExclusive && this.nativeCallbackAttached && window.hexaVst?.setNativeMonitor) {
+      void window.hexaVst.setNativeMonitor(enabled).catch(() => {});
+      if (this.micMonitorConnected) {
+        try {
+          this.micMonitorGain?.disconnect();
+        } catch {
+          // ignore
+        }
+        this.micMonitorConnected = false;
+      }
+      return;
+    }
+
     if (!this.micMonitorGain || !this.ctx) return;
 
     if (enabled) {

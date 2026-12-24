@@ -716,7 +716,7 @@ function createVstBridgeManager() {
 
       const format = detectFormat(filePath, opts.format);
       const sampleRate = Number(opts.sampleRate) || 48000;
-      const blockSize = Math.max(256, Math.min(2048, Number(opts.blockSize) || 512));
+      const blockSize = Math.max(64, Math.min(2048, Number(opts.blockSize) || 128));
 
       // Build ordered backend attempts:
       // - VST3 & AU prefer JUCE HexaNativeHost (full COM/Cocoa + native GUI + ASIO/WASAPI), fallback to hexa-vst-bridge
@@ -1066,6 +1066,61 @@ function createVstBridgeManager() {
         return await juceClient.send('list_midi_devices', {}, 5000);
       } catch (err) {
         return { ok: false, inputs: [], outputs: [], error: err?.message || String(err) };
+      }
+    },
+
+    async setLiveTrack(instanceId, enabled, monitor = false) {
+      const ref = instanceMap.get(Number(instanceId));
+      if (!ref || ref.backend !== 'juce' || !juceClient) {
+        return { ok: false, error: 'Live native track routing requires the JUCE native host.' };
+      }
+      try {
+        return await juceClient.send(
+          'set_live_track',
+          { instanceId: ref.nativeId, enabled: Boolean(enabled), monitor: Boolean(monitor) },
+          5000
+        );
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+      }
+    },
+
+    async setNativeMonitor(enabled) {
+      refreshClients();
+      if (!juceClient) return { ok: false, error: 'Native audio engine is not installed.' };
+      try {
+        return await juceClient.send('set_native_monitor', { enabled: Boolean(enabled) }, 3000);
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+      }
+    },
+
+    async startNativeRecording(filePath) {
+      refreshClients();
+      if (!juceClient) return { ok: false, error: 'Native audio engine is not installed.' };
+      try {
+        return await juceClient.send('start_native_recording', { filePath: String(filePath || '') }, 5000);
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+      }
+    },
+
+    async stopNativeRecording() {
+      refreshClients();
+      if (!juceClient) return { ok: false, error: 'Native audio engine is not installed.' };
+      try {
+        return await juceClient.send('stop_native_recording', {}, 8000);
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+      }
+    },
+
+    async getNativeMeters() {
+      if (!juceClient || !juceClient.isRunning()) return { ok: false };
+      try {
+        return await juceClient.send('get_native_meters', {}, 1500);
+      } catch {
+        return { ok: false };
       }
     },
 
