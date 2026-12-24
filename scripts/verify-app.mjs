@@ -60,6 +60,10 @@ const requiredFiles = [
   'electron/vstBridge.cjs',
   'electron/icons/icon.ico',
   'electron/icons/icon.png',
+  'electron/installer.nsh',
+  'electron/installer/installerSidebar.bmp',
+  'electron/installer/uninstallerSidebar.bmp',
+  'electron/installer/installerHeader.bmp',
   'native/hexa-vst-bridge/CMakeLists.txt',
   'native/hexa-vst-bridge/vst_abi.hpp',
   'native/hexa-vst-bridge/hexa_vst_bridge.cpp',
@@ -67,11 +71,13 @@ const requiredFiles = [
   'native-host/Source/Main.cpp',
   'native-host/Source/AudioHostEngine.h',
   'native-host/Source/AudioHostEngine.cpp',
+  'native/asio-driver/README.md',
   'public/logo.png',
   'public/favicon.ico',
   'electron-builder.yml',
   'LICENSE',
   'scripts/resolve-release-version.mjs',
+  'scripts/fetch-flexasio.mjs',
   'dist/index.html',
 ];
 for (const file of requiredFiles) {
@@ -140,6 +146,25 @@ if (exists('electron/icons/icon.png')) {
     }
   } else {
     fail('electron/icons/icon.png is not a valid PNG file');
+  }
+}
+
+const bmpTargets = [
+  { file: 'electron/installer/installerSidebar.bmp', w: 164, h: 314 },
+  { file: 'electron/installer/uninstallerSidebar.bmp', w: 164, h: 314 },
+  { file: 'electron/installer/installerHeader.bmp', w: 150, h: 57 },
+];
+for (const target of bmpTargets) {
+  if (!exists(target.file)) continue;
+  const bmp = fs.readFileSync(path.join(rootDir, target.file));
+  const dibSize = bmp.length >= 54 ? bmp.readUInt32LE(14) : 0;
+  const w = bmp.length >= 54 ? bmp.readInt32LE(18) : 0;
+  const h = bmp.length >= 54 ? bmp.readInt32LE(22) : 0;
+  const bpp = bmp.length >= 54 ? bmp.readUInt16LE(28) : 0;
+  if (bmp.subarray(0, 2).toString('ascii') === 'BM' && dibSize === 40 && bpp === 24 && w === target.w && h === target.h) {
+    pass(`Valid NSIS 24-bit BMP (${target.file}, ${w}x${h})`);
+  } else {
+    fail(`${target.file} must be a 24-bit BITMAPINFOHEADER BMP of ${target.w}x${target.h} (got ${w}x${h}, bpp=${bpp}, dib=${dibSize})`);
   }
 }
 
@@ -327,6 +352,11 @@ if (exists('electron-builder.yml')) {
     pass('electron-builder.yml uses ASAR archive');
   } else {
     warn('electron-builder.yml does not specify asar: true');
+  }
+  if (yml.includes('include: electron/installer.nsh') && yml.includes('installerSidebar: electron/installer/installerSidebar.bmp')) {
+    pass('electron-builder.yml configures custom NSIS wizard script & branded bitmaps');
+  } else {
+    fail('electron-builder.yml missing custom NSIS include or installerSidebar');
   }
 }
 

@@ -1,0 +1,12 @@
+{
+  "driver": "FlexASIO",
+  "license": "MIT",
+  "repository": "https://github.com/dechamps/FlexASIO",
+  "tag": "flexasio-1.10b",
+  "version": "1.10b",
+  "name": "FlexASIO-1.10b.exe",
+  "url": "https://github.com/dechamps/FlexASIO/releases/download/flexasio-1.10b/FlexASIO-1.10b.exe",
+  "bytes": 13749698,
+  "sha256": "fe496bcc08d6c421c6244c8a60ac7b538560bda138000fd1a54ab8ebce031209",
+  "fetchedAt": "2026-12-24T10:18:36.855Z"
+}

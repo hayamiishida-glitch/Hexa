@@ -104,6 +104,17 @@ jobs:
         shell: pwsh
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
+      - name: Fetch open-source FlexASIO driver for installer bundle
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node scripts/fetch-flexasio.mjs
+          if (-not (Test-Path "native/asio-driver/FlexASIO-Setup.exe")) {
+            Write-Error "Missing native/asio-driver/FlexASIO-Setup.exe after fetch"
+            exit 1
+          }
+
       - name: Build Windows standalone installer
         shell: pwsh
         run: npx electron-builder --win nsis --x64 --publish never
