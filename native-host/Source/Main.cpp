@@ -93,8 +93,20 @@ public:
     void initialise(const juce::String& commandLine) override {
 #if defined(_WIN32)
         SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+        if (auto* user32 = GetModuleHandleW(L"user32.dll")) {
+            using SetDpiCtxFn = BOOL(WINAPI*)(HANDLE);
+            if (auto fn = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"))) {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == ((HANDLE)-4)
+                fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)));
+            } else {
+                SetProcessDPIAware();
+            }
+        }
 #endif
         engine_ = std::make_unique<hexa::AudioHostEngine>();
+        engine_->setEventEmitter([this](const nlohmann::json& payload) {
+            sendJson(payload);
+        });
 
         if (commandLine.contains("--self-test")) {
             std::string summary;
@@ -230,12 +242,16 @@ private:
                 }
                 return engine_->scanPlugins(dirs);
             }
+            if (cmd == "get_diagnostics") {
+                return engine_->getDiagnostics();
+            }
             if (cmd == "load") {
                 return engine_->loadPlugin(
                     req.value("path", ""),
                     req.value("format", "AUTO"),
                     req.value("sampleRate", 48000.0),
-                    req.value("blockSize", 128));
+                    req.value("blockSize", 128),
+                    req.value("initialStateBase64", ""));
             }
             if (cmd == "unload") {
                 return engine_->unloadPlugin(req.value("instanceId", 0));
@@ -289,7 +305,9 @@ private:
                     req.value("binaryAudio", false));
             }
             if (cmd == "open_editor") {
-                return engine_->openEditor(req.value("instanceId", 0));
+                return engine_->openEditor(
+                    req.value("instanceId", 0),
+                    req.value("parentHwnd", ""));
             }
             if (cmd == "close_editor") {
                 return engine_->closeEditor(req.value("instanceId", 0));

@@ -351,6 +351,7 @@ export default function App() {
   }, []);
 
   const handleSaveCurrentProjectToLibrary = useCallback(async () => {
+    await audioEngine.snapshotAllVstStates(projectRef.current).catch(() => 0);
     const snap = projectRef.current;
     saveProjectToStorage(snap);
     const res = await saveProjectToLibrary(snap);
@@ -577,9 +578,12 @@ export default function App() {
       return;
     }
     const timer = window.setInterval(() => {
-      const snap = projectRef.current;
-      saveProjectToStorage(snap);
-      void saveProjectToLibrary(snap);
+      void (async () => {
+        const snap = projectRef.current;
+        await audioEngine.snapshotAllVstStates(snap).catch(() => 0);
+        saveProjectToStorage(snap);
+        await saveProjectToLibrary(snap);
+      })();
     }, intervalMin * 60 * 1000);
     return () => window.clearInterval(timer);
   }, [prefs.autoSaveIntervalMinutes, hasOpenedWorkspace, showSplash]);
@@ -2270,6 +2274,7 @@ export default function App() {
   }, [handleUpdateClip, mutateProject, prefs.snapBeats, selectedClipIds, showToast]);
 
   const handleQuickSave = useCallback(async () => {
+    await audioEngine.snapshotAllVstStates(projectRef.current).catch(() => 0);
     saveProjectToStorage(projectRef.current);
     const libRes = await saveProjectToLibrary(projectRef.current);
     await refreshLibraryProjects();
@@ -4756,6 +4761,7 @@ export default function App() {
                 type="button"
                 onClick={async () => {
                   handleStop();
+                  await audioEngine.snapshotAllVstStates(projectRef.current).catch(() => 0);
                   saveProjectToStorage(projectRef.current);
                   await saveProjectToLibrary(projectRef.current);
                   setShowCloseConfirm(false);
@@ -4909,6 +4915,7 @@ export default function App() {
                   setIsInstallingUpdate(true);
                   try {
                     handleStop();
+                    await audioEngine.snapshotAllVstStates(projectRef.current).catch(() => 0);
                     saveProjectToStorage(projectRef.current);
                     await saveProjectToLibrary(projectRef.current);
                     const res = await window.hexaUpdater?.installUpdate();

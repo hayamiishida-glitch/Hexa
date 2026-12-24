@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -24,7 +26,8 @@ class PluginEditorWindow final : public juce::DocumentWindow {
 public:
     PluginEditorWindow(const juce::String& title,
                        juce::AudioProcessorEditor* editor,
-                       std::function<void()> onClosed);
+                       std::function<void()> onClosed,
+                       uintptr_t parentHwnd = 0);
     ~PluginEditorWindow() override;
 
     void closeButtonPressed() override;
@@ -118,6 +121,61 @@ private:
     std::array<LockFreeMidiEvent, kCapacity> ring_{};
 };
 
+// Lock-free parameter automation / UI change queue applied safely right before processBlock()
+struct LockFreeParamEvent {
+    int paramId = 0;
+    float value = 0.0f;
+};
+
+class LockFreeParamQueue {
+public:
+    static constexpr int kCapacity = 1024;
+
+    LockFreeParamQueue() : fifo_(kCapacity) {}
+
+    bool push(int paramId, float value) noexcept {
+        int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
+        fifo_.prepareToWrite(1, start1, size1, start2, size2);
+        if (size1 > 0) {
+            ring_[static_cast<size_t>(start1)] = { paramId, value };
+            fifo_.finishedWrite(1);
+            return true;
+        }
+        return false;
+    }
+
+    void applyPending(juce::AudioProcessor* processor) noexcept {
+        if (!processor) return;
+        const int avail = fifo_.getNumReady();
+        if (avail <= 0) return;
+        int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
+        fifo_.prepareToRead(avail, start1, size1, start2, size2);
+        const auto& params = processor->getParameters();
+        const int numParams = params.size();
+        for (int i = 0; i < size1; ++i) {
+            const auto& ev = ring_[static_cast<size_t>(start1 + i)];
+            if (ev.paramId >= 0 && ev.paramId < numParams) {
+                if (auto* p = params.getUnchecked(ev.paramId)) {
+                    p->setValue(ev.value);
+                }
+            }
+        }
+        for (int i = 0; i < size2; ++i) {
+            const auto& ev = ring_[static_cast<size_t>(start2 + i)];
+            if (ev.paramId >= 0 && ev.paramId < numParams) {
+                if (auto* p = params.getUnchecked(ev.paramId)) {
+                    p->setValue(ev.value);
+                }
+            }
+        }
+        fifo_.finishedRead(size1 + size2);
+    }
+
+private:
+    juce::AbstractFifo fifo_;
+    std::array<LockFreeParamEvent, kCapacity> ring_{};
+};
+
 // Dedicated low-priority background WAV writer drained from a lock-free ring buffer.
 // Zero allocations, zero locks, and zero file I/O occur on the real-time audio callback.
 class DiskRecorderThread final : public juce::Thread {
@@ -153,6 +211,12 @@ private:
     std::unique_ptr<juce::AudioFormatWriter> writer_;
 };
 
+struct DiagnosticLogEntry {
+    int64_t timestampMs = 0;
+    std::string category;
+    std::string message;
+};
+
 struct HostedPluginEntry {
     int instanceId = 0;
     std::string filePath;
@@ -163,6 +227,11 @@ struct HostedPluginEntry {
     bool hasEditor = false;
     double preparedSampleRate = 48000.0;
     int preparedBlockSize = 128;
+    std::atomic<double> preparedSampleRateAtomic{ 48000.0 };
+    std::atomic<int> preparedBlockSizeAtomic{ 128 };
+    std::atomic<int> negotiatedInChannels{ 2 };
+    std::atomic<int> negotiatedOutChannels{ 2 };
+    std::atomic<bool> needsReprepare{ false };
     std::atomic<int> latencySamples{ 0 };
     std::atomic<bool> liveEnabled{ false };
     std::atomic<bool> liveMonitor{ false };
@@ -171,8 +240,10 @@ struct HostedPluginEntry {
     std::unique_ptr<juce::AudioPluginInstance> processor;
     std::unique_ptr<PluginEditorWindow> editorWindow;
 
-    // Lock-free MIDI queue used by the real-time audio callback
+    // Lock-free MIDI & Parameter queues consumed before processBlock()
     LockFreeMidiQueue rtMidiQueue;
+    LockFreeParamQueue rtParamQueue;
+
     // Legacy MIDI queue for non-live IPC processBlock calls
     juce::MidiBuffer pendingMidi;
     std::mutex midiMutex;
@@ -185,17 +256,23 @@ struct HostedPluginEntry {
     std::vector<float> outScratchR;
 };
 
-class AudioHostEngine final : public juce::AudioIODeviceCallback {
+class AudioHostEngine final : public juce::AudioIODeviceCallback,
+                              public juce::ChangeListener {
 public:
     static constexpr int kMaxLivePlugins = 8;
     static constexpr int kMaxRtChannels = 8;
-    static constexpr int kMaxRtBlockSize = 4096;
+    static constexpr int kMaxRtBlockSize = 16384;
 
     AudioHostEngine();
     ~AudioHostEngine() override;
 
+    void setEventEmitter(std::function<void(const nlohmann::json&)> emitter);
+
     bool initializeAudio(std::string& errorOut);
     void shutdown();
+
+    // Hardware & ASIO Reset listener (kAsioResetRequest / device changes)
+    void changeListenerCallback(juce::ChangeBroadcaster* source) override;
 
     // Real-time JUCE audio callback (no locks, no allocations, no IPC, no disk I/O)
     void audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
@@ -208,11 +285,13 @@ public:
     void audioDeviceStopped() override;
 
     nlohmann::json getStatus() const;
+    nlohmann::json getDiagnostics() const;
     nlohmann::json scanPlugins(const std::vector<std::string>& customFolders);
     nlohmann::json loadPlugin(const std::string& filePath,
                               const std::string& formatHint,
                               double sampleRate,
-                              int blockSize);
+                              int blockSize,
+                              const std::string& initialStateBase64 = "");
     nlohmann::json unloadPlugin(int instanceId);
     nlohmann::json getParams(int instanceId);
     nlohmann::json setParam(int instanceId, int paramId, double normalizedValue);
@@ -226,7 +305,7 @@ public:
                                 double bpm,
                                 bool isPlaying,
                                 bool binaryAudio = false);
-    nlohmann::json openEditor(int instanceId);
+    nlohmann::json openEditor(int instanceId, const std::string& parentHwndHex = "");
     nlohmann::json closeEditor(int instanceId);
     nlohmann::json getState(int instanceId);
     nlohmann::json setState(int instanceId, const std::string& stateBase64);
@@ -250,6 +329,10 @@ private:
     std::vector<juce::File> collectPluginFiles(const std::vector<std::string>& extraDirs) const;
     int getTotalLivePdcSamples() const noexcept;
     void ensurePreferredDriverType();
+    bool negotiatePluginBusLayout(juce::AudioPluginInstance* proc, int& outInCh, int& outOutCh);
+    void reprepareAllPlugins(double newSr, int newBs, const char* reason);
+    void appendDiagnostic(const std::string& category, const std::string& message);
+    void emitEvent(const nlohmann::json& payload);
 
     juce::AudioPluginFormatManager formatManager_;
     juce::AudioDeviceManager deviceManager_;
@@ -261,10 +344,14 @@ private:
     juce::MidiBuffer rtMidiBuffer_;
     std::atomic<bool> nativeMonitorEnabled_{ false };
     std::atomic<bool> callbackAttached_{ false };
+    std::atomic<bool> changeListenerAttached_{ false };
+    std::atomic<bool> reprepareScheduled_{ false };
     std::atomic<double> rtSampleRate_{ 48000.0 };
     std::atomic<int> rtBlockSize_{ 128 };
     std::atomic<int> rtInputLatency_{ 0 };
     std::atomic<int> rtOutputLatency_{ 0 };
+    std::atomic<int> rtNumInChannels_{ 2 };
+    std::atomic<int> rtNumOutChannels_{ 2 };
     std::atomic<float> rtPeakInL_{ 0.0f };
     std::atomic<float> rtPeakInR_{ 0.0f };
     std::atomic<float> rtPeakOutL_{ 0.0f };
@@ -275,8 +362,13 @@ private:
     bool audioInitialized_ = false;
     double sampleRate_ = 48000.0;
     int blockSize_ = 128;
+    double requestedSampleRate_ = 48000.0;
+    int requestedBufferSize_ = 128;
 
     mutable std::mutex engineMutex_;
+    mutable std::mutex diagMutex_;
+    std::deque<DiagnosticLogEntry> diagnostics_;
+    std::function<void(const nlohmann::json&)> eventEmitter_;
 };
 
 } // namespace hexa

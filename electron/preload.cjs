@@ -77,6 +77,17 @@ contextBridge.exposeInMainWorld('hexaVst', {
   startNativeRecording: (filePath) => ipcRenderer.invoke('hexa-vst:start-native-recording', filePath),
   stopNativeRecording: () => ipcRenderer.invoke('hexa-vst:stop-native-recording'),
   getNativeMeters: () => ipcRenderer.invoke('hexa-vst:get-native-meters'),
+  getDiagnostics: () => ipcRenderer.invoke('hexa-vst:get-diagnostics'),
+  onDeviceReset: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('hexa-vst:device-reset', listener);
+    return () => ipcRenderer.removeListener('hexa-vst:device-reset', listener);
+  },
+  onDiagnostic: (callback) => {
+    const listener = (_event, entry) => callback(entry);
+    ipcRenderer.on('hexa-vst:diagnostic', listener);
+    return () => ipcRenderer.removeListener('hexa-vst:diagnostic', listener);
+  },
 });
 
 contextBridge.exposeInMainWorld('hexaUpdater', {

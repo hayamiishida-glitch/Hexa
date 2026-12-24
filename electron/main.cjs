@@ -386,7 +386,29 @@ if (hasSingleInstanceLock) {
 
     ipcMain.handle('hexa-system:get-stats', () => getSystemStats());
 
+    const getMainHwndHex = () => {
+      try {
+        if (!mainWindow || mainWindow.isDestroyed()) return '';
+        const buf = mainWindow.getNativeWindowHandle();
+        if (!buf || buf.length < 4) return '';
+        if (buf.length >= 8) {
+          return buf.readBigUInt64LE(0).toString(16);
+        }
+        return buf.readUInt32LE(0).toString(16);
+      } catch {
+        return '';
+      }
+    };
+
     vstBridgeManager = createVstBridgeManager();
+    vstBridgeManager.setEventListener((evt) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (evt?.event === 'device_reset') {
+        mainWindow.webContents.send('hexa-vst:device-reset', evt.payload || {});
+      } else if (evt?.event === 'diagnostic') {
+        mainWindow.webContents.send('hexa-vst:diagnostic', evt.entry || {});
+      }
+    });
     ipcMain.handle('hexa-vst:status', () => vstBridgeManager.getStatus());
     ipcMain.handle('hexa-vst:load', (_e, opts) => vstBridgeManager.loadPlugin(opts));
     ipcMain.handle('hexa-vst:unload', (_e, instanceId) => vstBridgeManager.unloadPlugin(instanceId));
@@ -396,7 +418,9 @@ if (hasSingleInstanceLock) {
       vstBridgeManager.setParam(instanceId, paramId, value)
     );
     ipcMain.handle('hexa-vst:get-params', (_e, instanceId) => vstBridgeManager.getParams(instanceId));
-    ipcMain.handle('hexa-vst:open-editor', (_e, instanceId) => vstBridgeManager.openEditor(instanceId));
+    ipcMain.handle('hexa-vst:open-editor', (_e, instanceId) =>
+      vstBridgeManager.openEditor(instanceId, getMainHwndHex())
+    );
     ipcMain.handle('hexa-vst:close-editor', (_e, instanceId) => vstBridgeManager.closeEditor(instanceId));
     ipcMain.handle('hexa-vst:get-state', (_e, instanceId) => vstBridgeManager.getState(instanceId));
     ipcMain.handle('hexa-vst:set-state', (_e, instanceId, stateBase64) =>
@@ -416,6 +440,7 @@ if (hasSingleInstanceLock) {
     );
     ipcMain.handle('hexa-vst:stop-native-recording', () => vstBridgeManager.stopNativeRecording());
     ipcMain.handle('hexa-vst:get-native-meters', () => vstBridgeManager.getNativeMeters());
+    ipcMain.handle('hexa-vst:get-diagnostics', () => vstBridgeManager.getDiagnostics());
 
     updater = createUpdater({
       getMainWindow: () => mainWindow,

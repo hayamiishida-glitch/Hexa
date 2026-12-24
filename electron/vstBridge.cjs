@@ -137,6 +137,7 @@ class BinaryBridgeClient {
     this.lastError = null;
     this.lastStderr = '';
     this.lastExitCode = null;
+    this.onDiagnostic = null;
   }
 
   isRunning() {
@@ -197,12 +198,20 @@ class BinaryBridgeClient {
           if (msg) {
             this.lastStderr = this.lastStderr ? `${this.lastStderr} ${msg}` : msg;
             console.error(`[hexa-vst-bridge] ${msg}`);
+            if (typeof this.onDiagnostic === 'function') {
+              for (const line of msg.split(/\r?\n/)) {
+                if (line.trim()) this.onDiagnostic('bridge', line.trim());
+              }
+            }
           }
         });
         proc.on('error', (err) => {
           const detail = err?.message || String(err);
           this.lastError = detail;
           console.error('[hexa-vst-bridge] spawn error:', detail);
+          if (typeof this.onDiagnostic === 'function') {
+            this.onDiagnostic('fault', `hexa-vst-bridge spawn error: ${detail}`);
+          }
           this._rejectAll(new Error(`Plugin host failed to start: ${detail}`));
           this.proc = null;
           finish(false);
@@ -211,6 +220,9 @@ class BinaryBridgeClient {
           this.lastExitCode = code;
           const why = signal ? `signal ${signal}` : `code ${code}`;
           console.error(`[hexa-vst-bridge] exited (${why})`);
+          if (typeof this.onDiagnostic === 'function') {
+            this.onDiagnostic('fault', `hexa-vst-bridge exited (${why})`);
+          }
           this._rejectAll(new Error(`Plugin host exited (${why})`));
           this.proc = null;
           finish(false);
@@ -352,7 +364,7 @@ class BinaryBridgeClient {
     off += byteCount;
     Buffer.from(inR.buffer, inR.byteOffset, byteCount).copy(buf, off);
 
-    const resp = await this.send(MSG.PROCESS_AUDIO, instanceId, buf, 5000);
+    const resp = await this.send(MSG.PROCESS_AUDIO, instanceId, buf, 450);
     if (resp.flags !== 0 || resp.payload.length < 4) {
       return { ok: false, error: 'Bridge audio processing failed' };
     }
@@ -412,6 +424,8 @@ class JuceHostClient {
     this.lastError = null;
     this.lastStderr = '';
     this.lastExitCode = null;
+    this.onEvent = null;
+    this.onDiagnostic = null;
   }
 
   isRunning() {
@@ -479,6 +493,16 @@ class JuceHostClient {
             settle(true);
             return;
           }
+          if (msg && (msg.event === 'device_reset' || msg.event === 'diagnostic')) {
+            if (typeof this.onEvent === 'function') {
+              try {
+                this.onEvent(msg);
+              } catch {
+                // ignore listener error
+              }
+            }
+            return;
+          }
           const reqId = msg && typeof msg.id === 'number' ? msg.id : null;
           if (reqId !== null && this.pending.has(reqId)) {
             const entry = this.pending.get(reqId);
@@ -493,12 +517,20 @@ class JuceHostClient {
           if (msg) {
             this.lastStderr = this.lastStderr ? `${this.lastStderr} ${msg}` : msg;
             console.error(`[HexaNativeHost] ${msg}`);
+            if (typeof this.onDiagnostic === 'function') {
+              for (const line of msg.split(/\r?\n/)) {
+                if (line.trim()) this.onDiagnostic('native', line.trim());
+              }
+            }
           }
         });
         proc.on('error', (err) => {
           const detail = err?.message || String(err);
           this.lastError = detail;
           console.error('[HexaNativeHost] spawn error:', detail);
+          if (typeof this.onDiagnostic === 'function') {
+            this.onDiagnostic('fault', `HexaNativeHost spawn error: ${detail}`);
+          }
           this._rejectAll(new Error(`Plugin host failed to start: ${detail}`));
           this.proc = null;
           settle(false);
@@ -507,6 +539,9 @@ class JuceHostClient {
           this.lastExitCode = code;
           const why = signal ? `signal ${signal}` : `code ${code}`;
           const extra = this.lastStderr ? ` (${this.lastStderr.slice(0, 160)})` : '';
+          if (typeof this.onDiagnostic === 'function') {
+            this.onDiagnostic('fault', `HexaNativeHost exited (${why})${extra}`);
+          }
           this._rejectAll(new Error(`Plugin host exited (${why})${extra}`));
           if (this.rl) {
             try {
@@ -617,6 +652,30 @@ function createVstBridgeManager() {
   // Deduplicate in-flight editor launches so spam clicks never open duplicate plugin windows
   const inFlightEditorOpens = new Map();
   const openEditorIds = new Set();
+  const diagnostics = [];
+  let eventListener = null;
+
+  function recordDiagnostic(category, message) {
+    const text = String(message || '').trim();
+    if (!text) return;
+    const entry = {
+      timestamp: Date.now(),
+      time: new Date().toLocaleTimeString([], { hour12: false }),
+      category: String(category || 'bridge'),
+      message: text,
+    };
+    diagnostics.push(entry);
+    if (diagnostics.length > 250) {
+      diagnostics.splice(0, diagnostics.length - 250);
+    }
+    if (eventListener) {
+      try {
+        eventListener({ event: 'diagnostic', entry });
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   function clearBackendInstances(backendName) {
     for (const [pubId, ref] of instanceMap.entries()) {
@@ -634,11 +693,32 @@ function createVstBridgeManager() {
       if (jucePath) {
         juceClient = new JuceHostClient(jucePath);
         juceClient.onExit = () => clearBackendInstances('juce');
+        juceClient.onDiagnostic = (cat, msg) => recordDiagnostic(cat, msg);
+        juceClient.onEvent = (msg) => {
+          if (msg.event === 'device_reset') {
+            recordDiagnostic(
+              'audio',
+              `Hardware/ASIO reset: ${msg.currentType || 'Audio'} | actual=${msg.actualSampleRate || msg.sampleRate || 0}Hz / ${msg.actualBufferSize || msg.bufferSize || 0} smp`
+            );
+            if (eventListener) {
+              try {
+                eventListener({ event: 'device_reset', payload: msg });
+              } catch {
+                // ignore
+              }
+            }
+          } else if (msg.event === 'diagnostic') {
+            recordDiagnostic(msg.category || 'native', msg.message || '');
+          }
+        };
       }
     }
     if (!binaryClient) {
       const binPath = getStandaloneBridgeExecutablePath();
-      if (binPath) binaryClient = new BinaryBridgeClient(binPath);
+      if (binPath) {
+        binaryClient = new BinaryBridgeClient(binPath);
+        binaryClient.onDiagnostic = (cat, msg) => recordDiagnostic(cat, msg);
+      }
     }
   }
 
@@ -717,6 +797,7 @@ function createVstBridgeManager() {
       const format = detectFormat(filePath, opts.format);
       const sampleRate = Number(opts.sampleRate) || 48000;
       const blockSize = Math.max(64, Math.min(2048, Number(opts.blockSize) || 128));
+      const initialStateBase64 = String(opts.initialStateBase64 || opts.stateBase64 || '');
 
       // Build ordered backend attempts:
       // - VST3 & AU prefer JUCE HexaNativeHost (full COM/Cocoa + native GUI + ASIO/WASAPI), fallback to hexa-vst-bridge
@@ -744,12 +825,16 @@ function createVstBridgeManager() {
         try {
           let res;
           if (backend === 'juce') {
-            res = await juceClient.send('load', { path: filePath, format, sampleRate, blockSize }, 30000);
+            res = await juceClient.send(
+              'load',
+              { path: filePath, format, sampleRate, blockSize, initialStateBase64 },
+              30000
+            );
           } else {
             res = await binaryClient.sendJson(
               MSG.LOAD_PLUGIN,
               0,
-              { path: filePath, format, sampleRate, blockSize },
+              { path: filePath, format, sampleRate, blockSize, stateBase64: initialStateBase64 },
               30000
             );
           }
@@ -757,6 +842,10 @@ function createVstBridgeManager() {
           if (res?.ok && res.instanceId) {
             const publicId = nextPublicId++;
             instanceMap.set(publicId, { backend, nativeId: res.instanceId, format: res.format || format });
+            recordDiagnostic(
+              'vst',
+              `Loaded ${res.format || format} "${res.name || path.basename(filePath)}" (${backend}) sr=${sampleRate}Hz bs=${blockSize} pdc=${res.latencySamples ?? 0} restored=${Boolean(res.stateRestored)}`
+            );
             return {
               ...res,
               instanceId: publicId,
@@ -775,6 +864,7 @@ function createVstBridgeManager() {
       }
 
       console.error('[Hexa VST] Plugin load failed:', rawErrors.join(' | '));
+      recordDiagnostic('fault', `Load failed for ${path.basename(filePath)}: ${rawErrors.join(' | ')}`);
       const baseName = path.basename(filePath);
       const fallbackMsg =
         format === 'VST2'
@@ -834,7 +924,7 @@ function createVstBridgeManager() {
               leftB64: float32ToBase64(opts.left, frames),
               rightB64: float32ToBase64(opts.right, frames),
             },
-            5000
+            450
           );
           if (res?.ok && typeof res.leftB64 === 'string' && typeof res.rightB64 === 'string') {
             const outFrames = Math.max(1, Number(res.frames) || frames);
@@ -918,7 +1008,7 @@ function createVstBridgeManager() {
       return { ok: false, params: [], error: 'Bridge unavailable' };
     },
 
-    async openEditor(instanceId) {
+    async openEditor(instanceId, parentHwnd = '') {
       const numericId = Number(instanceId);
       const ref = instanceMap.get(numericId);
       if (!ref) return { ok: false, error: 'Plugin instance not loaded' };
@@ -929,9 +1019,18 @@ function createVstBridgeManager() {
         try {
           let res;
           if (ref.backend === 'juce' && juceClient) {
-            res = await juceClient.send('open_editor', { instanceId: ref.nativeId }, 15000);
+            res = await juceClient.send(
+              'open_editor',
+              { instanceId: ref.nativeId, parentHwnd: String(parentHwnd || '') },
+              15000
+            );
           } else if (ref.backend === 'binary' && binaryClient) {
-            res = await binaryClient.sendJson(MSG.OPEN_EDITOR, ref.nativeId, {}, 15000);
+            res = await binaryClient.sendJson(
+              MSG.OPEN_EDITOR,
+              ref.nativeId,
+              { parentHwnd: String(parentHwnd || '') },
+              15000
+            );
           } else {
             return { ok: false, error: 'Plugin host unavailable' };
           }
@@ -972,41 +1071,55 @@ function createVstBridgeManager() {
       const ref = instanceMap.get(Number(instanceId));
       if (!ref) return { ok: false, stateBase64: '', error: 'Plugin instance not loaded' };
       try {
+        let res;
         if (ref.backend === 'juce' && juceClient) {
-          return await juceClient.send('get_state', { instanceId: ref.nativeId }, 8000);
+          res = await juceClient.send('get_state', { instanceId: ref.nativeId }, 8000);
+        } else if (ref.backend === 'binary' && binaryClient) {
+          res = await binaryClient.sendJson(MSG.GET_STATE, ref.nativeId, {}, 8000);
+        } else {
+          return { ok: false, stateBase64: '', error: 'Bridge unavailable' };
         }
-        if (ref.backend === 'binary' && binaryClient) {
-          return await binaryClient.sendJson(MSG.GET_STATE, ref.nativeId, {}, 8000);
-        }
+        const b64 = String(res?.stateBase64 || '');
+        const bytes = Number(res?.byteLength ?? Math.floor((b64.length * 3) / 4));
+        recordDiagnostic('state', `Saved VST state (${ref.backend}/${ref.format}) bytes=${bytes} ok=${Boolean(res?.ok)}`);
+        return res;
       } catch (err) {
+        recordDiagnostic('fault', `getState error (${ref.backend}): ${err?.message || err}`);
         return { ok: false, stateBase64: '', error: err?.message || String(err) };
       }
-      return { ok: false, stateBase64: '', error: 'Bridge unavailable' };
     },
 
     async setState(instanceId, stateBase64) {
       const ref = instanceMap.get(Number(instanceId));
       if (!ref) return { ok: false, error: 'Plugin instance not loaded' };
+      const encoded = String(stateBase64 || '');
       try {
+        let res;
         if (ref.backend === 'juce' && juceClient) {
-          return await juceClient.send(
+          res = await juceClient.send(
             'set_state',
-            { instanceId: ref.nativeId, stateBase64: String(stateBase64 || '') },
+            { instanceId: ref.nativeId, stateBase64: encoded },
             8000
           );
-        }
-        if (ref.backend === 'binary' && binaryClient) {
-          return await binaryClient.sendJson(
+        } else if (ref.backend === 'binary' && binaryClient) {
+          res = await binaryClient.sendJson(
             MSG.SET_STATE,
             ref.nativeId,
-            { stateBase64: String(stateBase64 || '') },
+            { stateBase64: encoded },
             8000
           );
+        } else {
+          return { ok: false, error: 'Bridge unavailable' };
         }
+        recordDiagnostic(
+          'state',
+          `Restored VST state (${ref.backend}/${ref.format}) payloadLen=${encoded.length} ok=${Boolean(res?.ok)}`
+        );
+        return res;
       } catch (err) {
+        recordDiagnostic('fault', `setState error (${ref.backend}): ${err?.message || err}`);
         return { ok: false, error: err?.message || String(err) };
       }
-      return { ok: false, error: 'Bridge unavailable' };
     },
 
     async scanNativePlugins(folders = []) {
@@ -1122,6 +1235,29 @@ function createVstBridgeManager() {
       } catch {
         return { ok: false };
       }
+    },
+
+    async getDiagnostics() {
+      let nativeEntries = [];
+      if (juceClient && juceClient.isRunning()) {
+        try {
+          const res = await juceClient.send('get_diagnostics', {}, 3000);
+          if (res?.ok && Array.isArray(res.entries)) {
+            nativeEntries = res.entries;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        ok: true,
+        entries: diagnostics.slice(-150),
+        nativeEntries,
+      };
+    },
+
+    setEventListener(cb) {
+      eventListener = typeof cb === 'function' ? cb : null;
     },
 
     async prestart() {

@@ -62,6 +62,7 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
 
     this.buffering = true;
     this.hasPlayed = false;
+    this.faulted = false;
     this.underruns = 0;
     this.lastL = 0;
     this.lastR = 0;
@@ -71,6 +72,19 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (event) => {
       const msg = event.data;
       if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'fault') {
+        this.faulted = Boolean(msg.faulted);
+        this.inCount = 0;
+        this.outRead = 0;
+        this.outWrite = 0;
+        this.outAvail = 0;
+        this.buffering = true;
+        this.hasPlayed = false;
+        this.lastL = 0;
+        this.lastR = 0;
+        this.fadeInRemain = 0;
+        return;
+      }
       if (msg.type === 'config') {
         const nextActive = Boolean(msg.active);
         const nextInstr = Boolean(msg.isInstrument);
@@ -81,6 +95,7 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
           this.outAvail = 0;
           this.buffering = true;
           this.hasPlayed = false;
+          this.faulted = false;
           this.underruns = 0;
           this.effectivePrefill = this.prefillFrames;
           this.lastL = 0;
@@ -93,6 +108,7 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
           this.outAvail = 0;
           this.buffering = true;
           this.hasPlayed = false;
+          this.faulted = false;
           this.underruns = 0;
           this.effectivePrefill = this.prefillFrames;
           this.lastL = 0;
@@ -168,7 +184,7 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
     const inR = input && input[1] ? input[1] : inL;
     const frames = outL.length;
 
-    if (!this.active) {
+    if (!this.active || this.faulted) {
       if (this.isInstrument) {
         outL.fill(0);
         if (output[1]) outR.fill(0);
@@ -347,6 +363,7 @@ export interface VstPluginNodeHandle {
   getMeasuredLatencyMs: () => number;
   getEffectivePrefillFrames: () => number;
   setActive: (active: boolean, isInstrument: boolean, instanceId: number | null) => void;
+  setFaultHandler: (cb: ((errMsg: string) => void) | null) => void;
   setTransportContext: (samplePos: number, bpm: number, isPlaying: boolean) => void;
   setStreamingProfile: (bufferSize: number, safeMode: boolean) => void;
   disconnect: () => void;
@@ -385,6 +402,30 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
   let measuredRoundTripMs = 0;
   let effectivePrefillFrames = BLOCK_FRAMES * 2;
   let configuredPrefillFrames = BLOCK_FRAMES * 2;
+  let consecutiveErrors = 0;
+  let faulted = false;
+  let onFault: ((errMsg: string) => void) | null = null;
+
+  const tripFault = (reason: string) => {
+    consecutiveErrors++;
+    if (consecutiveErrors >= 3 && !faulted) {
+      faulted = true;
+      active = false;
+      const t = ctx.currentTime;
+      dryGain.gain.setTargetAtTime(isInstrumentState ? 0 : 1, t, 0.01);
+      wetGain.gain.setTargetAtTime(0, t, 0.01);
+      if (workletNode) {
+        workletNode.port.postMessage({ type: 'fault', faulted: true });
+      }
+      if (onFault) {
+        try {
+          onFault(reason);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
 
   input.connect(dryGain);
   dryGain.connect(output);
@@ -409,7 +450,7 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
           }
           return;
         }
-        if (msg.type !== 'block' || !active || !currentInstanceId || !window.hexaVst) {
+        if (msg.type !== 'block' || !active || faulted || !currentInstanceId || !window.hexaVst) {
           return;
         }
         const instId = currentInstanceId;
@@ -448,16 +489,21 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
                     ? elapsed
                     : measuredRoundTripMs * 0.85 + elapsed * 0.15;
               }
-              if (res?.ok && res.left && res.right && workletNode && active && currentInstanceId === instId) {
+              if (res?.ok && res.left && res.right && workletNode && active && !faulted && currentInstanceId === instId) {
+                consecutiveErrors = 0;
                 const outL = toTransferableFloat32(res.left);
                 const outR = toTransferableFloat32(res.right);
                 workletNode.port.postMessage(
                   { type: 'processed', left: outL, right: outR },
                   [outL.buffer, outR.buffer]
                 );
+              } else if (!res?.ok && active && currentInstanceId === instId) {
+                tripFault(res?.error || 'VST bridge returned an error');
               }
-            } catch {
-              // ignore transient IPC frame error
+            } catch (err) {
+              if (active && currentInstanceId === instId) {
+                tripFault(err instanceof Error ? err.message : 'VST bridge timeout/fault');
+              }
             } finally {
               queuedCount = Math.max(0, queuedCount - 1);
             }
@@ -500,10 +546,13 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
       if (
         resolvedActive === active &&
         nextIsInstrument === isInstrumentState &&
-        instanceId === currentInstanceId
+        instanceId === currentInstanceId &&
+        !faulted
       ) {
         return;
       }
+      consecutiveErrors = 0;
+      faulted = false;
       active = resolvedActive;
       isInstrumentState = nextIsInstrument;
       currentInstanceId = instanceId;
@@ -527,6 +576,9 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
           isInstrument: nextIsInstrument,
         });
       }
+    },
+    setFaultHandler(cb) {
+      onFault = cb;
     },
     setTransportContext(nextSamplePos, nextBpm, nextPlaying) {
       if (nextSamplePos > 0 || !nextPlaying) {

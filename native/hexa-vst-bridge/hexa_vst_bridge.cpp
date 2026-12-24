@@ -36,9 +36,44 @@
   #endif
 #endif
 
+#if defined(__SSE__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+  #include <xmmintrin.h>
+  #define HEXA_HAS_SSE_MXCSR 1
+#endif
+
 namespace fs = std::filesystem;
 
 namespace hexa_vst {
+
+struct ScopedDenormalGuard {
+#if defined(HEXA_HAS_SSE_MXCSR)
+  unsigned int prevMxcsr = 0;
+  ScopedDenormalGuard() noexcept {
+    prevMxcsr = _mm_getcsr();
+    // Flush-to-Zero (bit 15 = 0x8000) + Denormals-Are-Zero (bit 6 = 0x0040)
+    _mm_setcsr(prevMxcsr | 0x8040u);
+  }
+  ~ScopedDenormalGuard() noexcept {
+    _mm_setcsr(prevMxcsr);
+  }
+#else
+  ScopedDenormalGuard() noexcept = default;
+#endif
+};
+
+static inline float sanitizeSample(float s) noexcept {
+  if (!std::isfinite(s) || std::fabs(s) < 1e-18f) return 0.0f;
+  return std::clamp(s, -4.0f, 4.0f);
+}
+
+static inline int32_t countSpeakerBits(uint64_t arr) noexcept {
+  int32_t count = 0;
+  while (arr != 0ULL) {
+    count += static_cast<int32_t>(arr & 1ULL);
+    arr >>= 1ULL;
+  }
+  return count;
+}
 
 // ============================================================================
 // Binary Wire Protocol
@@ -595,6 +630,7 @@ public:
   bool hasEditor = false;
   int32_t numInputs = 2;
   int32_t numOutputs = 2;
+  int32_t latencySamples = 0;
   double sampleRate = 48000.0;
   int32_t maxBlockSize = 512;
 
@@ -618,7 +654,7 @@ public:
   }
   virtual bool setParameter(uint32_t paramId, double normalized) = 0;
   virtual std::vector<ParamDescriptor> getParameters() = 0;
-  virtual bool openEditor(int32_t& outW, int32_t& outH, std::string& errOut) = 0;
+  virtual bool openEditor(int32_t& outW, int32_t& outH, std::string& errOut, uintptr_t parentHwnd = 0) = 0;
   virtual void closeEditor() = 0;
   virtual std::string getStateBase64() = 0;
   virtual bool setStateBase64(const std::string& b64) = 0;
@@ -718,7 +754,7 @@ public:
     };
   }
 
-  bool openEditor(int32_t& outW, int32_t& outH, std::string& errOut) override {
+  bool openEditor(int32_t& outW, int32_t& outH, std::string& errOut, uintptr_t = 0) override {
     outW = 0;
     outH = 0;
     errOut = "SelfTest plugin uses inline Hexa parameter controls.";
@@ -753,6 +789,14 @@ private:
 };
 
 #if defined(_WIN32)
+static void attachOwnerHwnd(HWND child, uintptr_t parentHwnd) {
+  if (!child || !IsWindow(child) || parentHwnd == 0) return;
+  HWND owner = reinterpret_cast<HWND>(parentHwnd);
+  if (owner && IsWindow(owner)) {
+    SetWindowLongPtrW(child, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner));
+  }
+}
+
 static void bringWindowToFront(HWND hwnd) {
   if (!hwnd || !IsWindow(hwnd)) return;
   if (IsIconic(hwnd)) {
@@ -896,6 +940,7 @@ public:
     hasEditor = (effect_->flags & kEffFlagsHasEditor) != 0;
     numInputs = std::max<int32_t>(0, effect_->numInputs);
     numOutputs = std::max<int32_t>(2, effect_->numOutputs);
+    latencySamples = std::max<int32_t>(0, effect_->initialDelay);
 
     inBufs_.assign(static_cast<size_t>(std::max<int32_t>(2, numInputs)), std::vector<float>(static_cast<size_t>(maxBlockSize), 0.0f));
     outBufs_.assign(static_cast<size_t>(std::max<int32_t>(2, numOutputs)), std::vector<float>(static_cast<size_t>(maxBlockSize), 0.0f));
@@ -904,6 +949,8 @@ public:
     for (size_t c = 0; c < inBufs_.size(); ++c) inPtrs_[c] = inBufs_[c].data();
     for (size_t c = 0; c < outBufs_.size(); ++c) outPtrs_[c] = outBufs_[c].data();
 
+    std::fprintf(stderr, "[hexa-vst-bridge] LOAD VST2 name=%s sr=%.0f bs=%d in=%d out=%d pdc=%d\n",
+                 name.c_str(), sampleRate, maxBlockSize, numInputs, numOutputs, latencySamples);
     return true;
   }
 
@@ -935,6 +982,7 @@ public:
       return;
     }
 
+    ScopedDenormalGuard denormGuard;
     std::lock_guard<std::mutex> lock(dspMutex_);
     auto queued = takePendingMidi();
     std::vector<MidiEventItem> allMidi;
@@ -943,10 +991,6 @@ public:
     allMidi.insert(allMidi.end(), midi.begin(), midi.end());
 
     const uint32_t chunkCap = static_cast<uint32_t>(std::max<int32_t>(64, maxBlockSize));
-    auto sanitize = [](float s) -> float {
-      if (!std::isfinite(s)) return 0.0f;
-      return std::clamp(s, -4.0f, 4.0f);
-    };
 
     for (uint32_t offset = 0; offset < numFrames; offset += chunkCap) {
       const uint32_t n = std::min<uint32_t>(chunkCap, numFrames - offset);
@@ -986,10 +1030,12 @@ public:
       }
 
       for (size_t c = 0; c < inBufs_.size(); ++c) {
-        if (!isInstrument && c == 0) {
-          for (uint32_t i = 0; i < n; ++i) inBufs_[c][i] = std::isfinite(inL[offset + i]) ? inL[offset + i] : 0.0f;
-        } else if (!isInstrument && c == 1) {
-          for (uint32_t i = 0; i < n; ++i) inBufs_[c][i] = std::isfinite(inR[offset + i]) ? inR[offset + i] : 0.0f;
+        if (!isInstrument && c == 0 && numInputs >= 1) {
+          for (uint32_t i = 0; i < n; ++i) inBufs_[c][i] = sanitizeSample(inL[offset + i]);
+        } else if (!isInstrument && c == 1 && numInputs >= 2) {
+          for (uint32_t i = 0; i < n; ++i) inBufs_[c][i] = sanitizeSample(inR[offset + i]);
+        } else if (!isInstrument && c == 1 && numInputs == 1) {
+          for (uint32_t i = 0; i < n; ++i) inBufs_[c][i] = sanitizeSample(inL[offset + i]);
         } else {
           std::fill_n(inBufs_[c].data(), n, 0.0f);
         }
@@ -1004,8 +1050,8 @@ public:
 
       const float* srcR = outBufs_.size() > 1 ? outBufs_[1].data() : outBufs_[0].data();
       for (uint32_t i = 0; i < n; ++i) {
-        outL[offset + i] = sanitize(outBufs_[0][i]);
-        outR[offset + i] = sanitize(srcR[i]);
+        outL[offset + i] = sanitizeSample(outBufs_[0][i]);
+        outR[offset + i] = sanitizeSample(srcR[i]);
       }
     }
   }
@@ -1040,7 +1086,7 @@ public:
     return out;
   }
 
-  bool openEditor(int32_t& outW, int32_t& outH, std::string& errOut) override {
+  bool openEditor(int32_t& outW, int32_t& outH, std::string& errOut, uintptr_t parentHwnd = 0) override {
     if (!effect_ || !hasEditor) {
       errOut = "Plugin does not expose a native VST2 editor window.";
       return false;
@@ -1048,6 +1094,7 @@ public:
 #if defined(_WIN32)
     if (editorThread_.joinable()) {
       if (editorHwnd_ && IsWindow(editorHwnd_)) {
+        attachOwnerHwnd(editorHwnd_, parentHwnd);
         outW = editorW_;
         outH = editorH_;
         bringWindowToFront(editorHwnd_);
@@ -1059,7 +1106,7 @@ public:
     editorReady_.store(false);
     editorStop_.store(false);
     editorOk_ = false;
-    editorThread_ = std::thread([this]() {
+    editorThread_ = std::thread([this, parentHwnd]() {
       OleInitialize(nullptr);
       WNDCLASSEXW wc{};
       wc.cbSize = sizeof(wc);
@@ -1088,6 +1135,7 @@ public:
       );
 
       if (editorHwnd_) {
+        attachOwnerHwnd(editorHwnd_, parentHwnd);
         dispatch(kEffEditOpen, 0, 0, editorHwnd_, 0.0f);
         dispatch(kEffEditGetRect, 0, 0, &rect, 0.0f);
         if (rect) {
@@ -1139,6 +1187,7 @@ public:
     }
     return true;
 #else
+    (void)parentHwnd;
     outW = 0;
     outH = 0;
     errOut = "Native VST2 HWND editor hosting is available on Windows desktop builds.";
@@ -1156,28 +1205,58 @@ public:
 
   std::string getStateBase64() override {
     if (!effect_) return "";
+    std::lock_guard<std::mutex> lock(dspMutex_);
     if ((effect_->flags & kEffFlagsProgramChunks) != 0) {
       void* chunkPtr = nullptr;
       intptr_t size = dispatch(kEffGetChunk, 0, 0, &chunkPtr, 0.0f);
       if (chunkPtr && size > 0) {
+        std::fprintf(stderr, "[hexa-vst-bridge] SAVE VST2 bank chunk name=%s bytes=%lld\n",
+                     name.c_str(), static_cast<long long>(size));
         return "CHUNK:" + base64Encode(static_cast<const uint8_t*>(chunkPtr), static_cast<size_t>(size));
+      }
+      // Fallback to single program chunk (index=1) if plugin refuses bank chunk
+      chunkPtr = nullptr;
+      size = dispatch(kEffGetChunk, 1, 1, &chunkPtr, 0.0f);
+      if (chunkPtr && size > 0) {
+        std::fprintf(stderr, "[hexa-vst-bridge] SAVE VST2 prog chunk name=%s bytes=%lld\n",
+                     name.c_str(), static_cast<long long>(size));
+        return "PROGCHUNK:" + base64Encode(static_cast<const uint8_t*>(chunkPtr), static_cast<size_t>(size));
       }
     }
     std::vector<float> vals;
-    int32_t count = std::min<int32_t>(effect_->numParams, 128);
+    int32_t count = std::min<int32_t>(effect_->numParams, 256);
     vals.reserve(static_cast<size_t>(count));
     for (int32_t i = 0; i < count; ++i) {
       vals.push_back(effect_->getParameter ? effect_->getParameter(effect_, i) : 0.0f);
     }
+    std::fprintf(stderr, "[hexa-vst-bridge] SAVE VST2 params name=%s count=%d\n",
+                 name.c_str(), count);
     return "PARAMS:" + base64Encode(reinterpret_cast<const uint8_t*>(vals.data()), vals.size() * sizeof(float));
   }
 
   bool setStateBase64(const std::string& state) override {
     if (!effect_ || state.empty()) return false;
+    std::lock_guard<std::mutex> lock(dspMutex_);
     if (state.rfind("CHUNK:", 0) == 0) {
       auto bytes = base64Decode(state.substr(6));
       if (!bytes.empty()) {
+        dispatch(kEffMainsChanged, 0, 0, nullptr, 0.0f);
         dispatch(kEffSetChunk, 0, static_cast<intptr_t>(bytes.size()), bytes.data(), 0.0f);
+        dispatch(kEffMainsChanged, 0, 1, nullptr, 0.0f);
+        latencySamples = std::max<int32_t>(0, effect_->initialDelay);
+        std::fprintf(stderr, "[hexa-vst-bridge] RESTORE VST2 bank chunk name=%s bytes=%zu\n",
+                     name.c_str(), bytes.size());
+        return true;
+      }
+    } else if (state.rfind("PROGCHUNK:", 0) == 0) {
+      auto bytes = base64Decode(state.substr(10));
+      if (!bytes.empty()) {
+        dispatch(kEffMainsChanged, 0, 0, nullptr, 0.0f);
+        dispatch(kEffSetChunk, 1, static_cast<intptr_t>(bytes.size()), bytes.data(), 0.0f);
+        dispatch(kEffMainsChanged, 0, 1, nullptr, 0.0f);
+        latencySamples = std::max<int32_t>(0, effect_->initialDelay);
+        std::fprintf(stderr, "[hexa-vst-bridge] RESTORE VST2 prog chunk name=%s bytes=%zu\n",
+                     name.c_str(), bytes.size());
         return true;
       }
     } else if (state.rfind("PARAMS:", 0) == 0) {
@@ -1187,8 +1266,12 @@ public:
       for (size_t i = 0; i < count && i < static_cast<size_t>(effect_->numParams); ++i) {
         if (effect_->setParameter) effect_->setParameter(effect_, static_cast<int32_t>(i), vals[i]);
       }
+      latencySamples = std::max<int32_t>(0, effect_->initialDelay);
+      std::fprintf(stderr, "[hexa-vst-bridge] RESTORE VST2 params name=%s count=%zu\n",
+                   name.c_str(), count);
       return true;
     }
+    std::fprintf(stderr, "[hexa-vst-bridge] WARN VST2 state restore failed name=%s\n", name.c_str());
     return false;
   }
 
@@ -1359,32 +1442,57 @@ public:
       }
     }
 
-    // Activate stereo main buses + event input bus
+    // Activate main stereo/mono buses, deactivate auxiliary/sidechain buses cleanly
+    constexpr SpeakerArrangement kSpeakerMono = 0x80000ULL; // kSpeakerM
     int32 audioIns = component_->getBusCount(0, 0);
     int32 audioOuts = component_->getBusCount(0, 1);
     int32 eventIns = component_->getBusCount(1, 0);
     if (eventIns > 0) isInstrument = true;
-    numInputs = audioIns > 0 ? 2 : 0;
-    numOutputs = audioOuts > 0 ? 2 : 0;
 
-    if (audioIns > 0) component_->activateBus(0, 0, 0, 1);
-    if (audioOuts > 0) component_->activateBus(0, 1, 0, 1);
-    if (eventIns > 0) component_->activateBus(1, 0, 0, 1);
+    for (int32 i = 0; i < audioIns; ++i) component_->activateBus(0, 0, i, i == 0 ? 1 : 0);
+    for (int32 i = 0; i < audioOuts; ++i) component_->activateBus(0, 1, i, i == 0 ? 1 : 0);
+    for (int32 i = 0; i < eventIns; ++i) component_->activateBus(1, 0, i, i == 0 ? 1 : 0);
 
-    SpeakerArrangement inArr = kSpeakerStereo;
-    SpeakerArrangement outArr = kSpeakerStereo;
-    processor_->setBusArrangements(audioIns > 0 ? &inArr : nullptr, audioIns > 0 ? 1 : 0,
-                                   audioOuts > 0 ? &outArr : nullptr, audioOuts > 0 ? 1 : 0);
+    auto tryBus = [&](SpeakerArrangement inArr, SpeakerArrangement outArr) -> bool {
+      return processor_->setBusArrangements(
+               audioIns > 0 ? &inArr : nullptr, audioIns > 0 ? 1 : 0,
+               audioOuts > 0 ? &outArr : nullptr, audioOuts > 0 ? 1 : 0) == kResultOk;
+    };
+    if (!tryBus(kSpeakerStereo, kSpeakerStereo)) {
+      if (!tryBus(kSpeakerMono, kSpeakerStereo)) {
+        if (!tryBus(kSpeakerStereo, kSpeakerMono)) {
+          tryBus(kSpeakerMono, kSpeakerMono);
+        }
+      }
+    }
+
+    SpeakerArrangement actualIn = audioIns > 0 ? kSpeakerStereo : 0ULL;
+    SpeakerArrangement actualOut = audioOuts > 0 ? kSpeakerStereo : 0ULL;
+    if (audioIns > 0 && processor_->getBusArrangement(0, 0, actualIn) != kResultOk) {
+      actualIn = kSpeakerStereo;
+    }
+    if (audioOuts > 0 && processor_->getBusArrangement(1, 0, actualOut) != kResultOk) {
+      actualOut = kSpeakerStereo;
+    }
+    negotiatedInCh_ = audioIns > 0 ? std::clamp(countSpeakerBits(actualIn), 1, 8) : 0;
+    negotiatedOutCh_ = audioOuts > 0 ? std::clamp(countSpeakerBits(actualOut), 1, 8) : 0;
+    numInputs = negotiatedInCh_;
+    numOutputs = negotiatedOutCh_;
 
     ProcessSetup setup{};
     setup.processMode = 0; // kRealtime
     setup.symbolicSampleSize = 0; // kSample32
     setup.maxSamplesPerBlock = maxBlockSize;
     setup.sampleRate = sampleRate;
-    processor_->setupProcessing(setup);
+    if (processor_->setupProcessing(setup) != kResultOk) {
+      errOut = "VST3 IAudioProcessor::setupProcessing failed";
+      unload();
+      return false;
+    }
 
     component_->setActive(1);
     processor_->setProcessing(1);
+    latencySamples = static_cast<int32_t>(processor_->getLatencySamples());
 
     if (controller_) {
       MemoryBStream* syncStream = new MemoryBStream();
@@ -1401,12 +1509,15 @@ public:
       }
     }
 
-    inBufs_.assign(2, std::vector<float>(static_cast<size_t>(maxBlockSize), 0.0f));
-    outBufs_.assign(2, std::vector<float>(static_cast<size_t>(maxBlockSize), 0.0f));
-    inPtrs_[0] = inBufs_[0].data();
-    inPtrs_[1] = inBufs_[1].data();
-    outPtrs_[0] = outBufs_[0].data();
-    outPtrs_[1] = outBufs_[1].data();
+    inBufs_.assign(static_cast<size_t>(std::max<int32_t>(2, negotiatedInCh_)), std::vector<float>(static_cast<size_t>(maxBlockSize), 0.0f));
+    outBufs_.assign(static_cast<size_t>(std::max<int32_t>(2, negotiatedOutCh_)), std::vector<float>(static_cast<size_t>(maxBlockSize), 0.0f));
+    inPtrs_.resize(inBufs_.size());
+    outPtrs_.resize(outBufs_.size());
+    for (size_t c = 0; c < inBufs_.size(); ++c) inPtrs_[c] = inBufs_[c].data();
+    for (size_t c = 0; c < outBufs_.size(); ++c) outPtrs_[c] = outBufs_[c].data();
+
+    std::fprintf(stderr, "[hexa-vst-bridge] LOAD VST3 name=%s sr=%.0f bs=%d in=%d out=%d pdc=%d\n",
+                 name.c_str(), sampleRate, maxBlockSize, numInputs, numOutputs, latencySamples);
     return true;
   }
 
@@ -1456,29 +1567,25 @@ public:
       return;
     }
 
+    ScopedDenormalGuard denormGuard;
     std::lock_guard<std::mutex> lock(dspMutex_);
     auto queued = takePendingMidi();
     const uint32_t chunkCap = static_cast<uint32_t>(std::max<int32_t>(64, maxBlockSize));
-    auto sanitize = [](float s) -> float {
-      if (!std::isfinite(s)) return 0.0f;
-      return std::clamp(s, -4.0f, 4.0f);
-    };
 
     for (uint32_t offset = 0; offset < numFrames; offset += chunkCap) {
       const uint32_t n = std::min<uint32_t>(chunkCap, numFrames - offset);
       const double curSamplePos = samplePosSamples + static_cast<double>(offset);
 
-      if (!isInstrument) {
-        for (uint32_t i = 0; i < n; ++i) {
-          inBufs_[0][i] = std::isfinite(inL[offset + i]) ? inL[offset + i] : 0.0f;
-          inBufs_[1][i] = std::isfinite(inR[offset + i]) ? inR[offset + i] : 0.0f;
+      for (size_t c = 0; c < inBufs_.size(); ++c) {
+        if (!isInstrument && c == 0 && negotiatedInCh_ >= 1) {
+          for (uint32_t i = 0; i < n; ++i) inBufs_[c][i] = sanitizeSample(inL[offset + i]);
+        } else if (!isInstrument && c == 1 && negotiatedInCh_ >= 2) {
+          for (uint32_t i = 0; i < n; ++i) inBufs_[c][i] = sanitizeSample(inR[offset + i]);
+        } else {
+          std::fill_n(inBufs_[c].data(), n, 0.0f);
         }
-      } else {
-        std::fill_n(inBufs_[0].data(), n, 0.0f);
-        std::fill_n(inBufs_[1].data(), n, 0.0f);
       }
-      std::fill_n(outBufs_[0].data(), n, 0.0f);
-      std::fill_n(outBufs_[1].data(), n, 0.0f);
+      for (auto& buf : outBufs_) std::fill_n(buf.data(), n, 0.0f);
 
       eventList_.clear();
       auto pushMidi = [&](const MidiEventItem& ev) {
@@ -1514,12 +1621,12 @@ public:
       for (const auto& ev : midi) pushMidi(ev);
 
       AudioBusBuffers inBus{};
-      inBus.numChannels = 2;
-      inBus.channelBuffers32 = inPtrs_;
+      inBus.numChannels = negotiatedInCh_;
+      inBus.channelBuffers32 = inPtrs_.data();
 
       AudioBusBuffers outBus{};
-      outBus.numChannels = 2;
-      outBus.channelBuffers32 = outPtrs_;
+      outBus.numChannels = negotiatedOutCh_;
+      outBus.channelBuffers32 = outPtrs_.data();
 
       ProcessContext ctx{};
       ctx.state = (isPlaying ? 1u : 0u) | (1u << 10) | (1u << 9);
@@ -1534,10 +1641,10 @@ public:
       data.processMode = 0;
       data.symbolicSampleSize = 0;
       data.numSamples = static_cast<int32>(n);
-      data.numInputs = numInputs > 0 ? 1 : 0;
-      data.numOutputs = numOutputs > 0 ? 1 : 0;
-      data.inputs = numInputs > 0 ? &inBus : nullptr;
-      data.outputs = numOutputs > 0 ? &outBus : nullptr;
+      data.numInputs = negotiatedInCh_ > 0 ? 1 : 0;
+      data.numOutputs = negotiatedOutCh_ > 0 ? 1 : 0;
+      data.inputs = negotiatedInCh_ > 0 ? &inBus : nullptr;
+      data.outputs = negotiatedOutCh_ > 0 ? &outBus : nullptr;
       data.inputParameterChanges = &paramChanges_;
       data.inputEvents = &eventList_;
       data.processContext = &ctx;
@@ -1545,9 +1652,15 @@ public:
       processor_->process(data);
       paramChanges_.clear();
 
-      for (uint32_t i = 0; i < n; ++i) {
-        outL[offset + i] = sanitize(outBufs_[0][i]);
-        outR[offset + i] = sanitize(outBufs_[1][i]);
+      if (negotiatedOutCh_ == 0) {
+        std::fill_n(outL + offset, n, 0.0f);
+        std::fill_n(outR + offset, n, 0.0f);
+      } else {
+        const float* srcR = (negotiatedOutCh_ > 1 && outBufs_.size() > 1) ? outBufs_[1].data() : outBufs_[0].data();
+        for (uint32_t i = 0; i < n; ++i) {
+          outL[offset + i] = sanitizeSample(outBufs_[0][i]);
+          outR[offset + i] = sanitizeSample(srcR[i]);
+        }
       }
     }
   }
@@ -1585,7 +1698,7 @@ public:
     return out;
   }
 
-  bool openEditor(int32_t& outW, int32_t& outH, std::string& errOut) override {
+  bool openEditor(int32_t& outW, int32_t& outH, std::string& errOut, uintptr_t parentHwnd = 0) override {
     if (!controller_ || !hasEditor) {
       errOut = "Plugin does not expose a VST3 editor view.";
       return false;
@@ -1593,6 +1706,7 @@ public:
 #if defined(_WIN32)
     if (editorThread_.joinable()) {
       if (plugFrame_.hwnd && IsWindow(plugFrame_.hwnd)) {
+        attachOwnerHwnd(plugFrame_.hwnd, parentHwnd);
         outW = plugFrame_.width;
         outH = plugFrame_.height;
         bringWindowToFront(plugFrame_.hwnd);
@@ -1604,7 +1718,7 @@ public:
     editorReady_.store(false);
     editorStop_.store(false);
     editorOk_ = false;
-    editorThread_ = std::thread([this]() {
+    editorThread_ = std::thread([this, parentHwnd]() {
       OleInitialize(nullptr);
       plugView_ = static_cast<IPlugView*>(controller_->createView("editor"));
       if (plugView_ && plugView_->isPlatformTypeSupported("HWND") == kResultOk) {
@@ -1633,6 +1747,7 @@ public:
         );
 
         if (plugFrame_.hwnd) {
+          attachOwnerHwnd(plugFrame_.hwnd, parentHwnd);
           plugView_->setFrame(&plugFrame_);
           if (plugView_->attached(plugFrame_.hwnd, "HWND") == kResultOk) {
             bringWindowToFront(plugFrame_.hwnd);
@@ -1682,6 +1797,7 @@ public:
     }
     return true;
 #else
+    (void)parentHwnd;
     outW = 0;
     outH = 0;
     errOut = "Native VST3 HWND editor hosting is available on Windows desktop builds.";
@@ -1699,26 +1815,92 @@ public:
 
   std::string getStateBase64() override {
     if (!component_) return "";
-    MemoryBStream* stream = new MemoryBStream();
-    std::string out;
-    if (component_->getState(stream) == kResultOk && !stream->bytes().empty()) {
-      out = "VST3COMP:" + base64Encode(stream->bytes().data(), stream->bytes().size());
+    std::lock_guard<std::mutex> lock(dspMutex_);
+    MemoryBStream* compStream = new MemoryBStream();
+    std::vector<uint8_t> compBytes;
+    if (component_->getState(compStream) == kResultOk && !compStream->bytes().empty()) {
+      compBytes = compStream->bytes();
     }
-    stream->release();
-    return out;
+    compStream->release();
+
+    std::vector<uint8_t> ctrlBytes;
+    if (controller_) {
+      MemoryBStream* ctrlStream = new MemoryBStream();
+      if (controller_->getState(ctrlStream) == kResultOk && !ctrlStream->bytes().empty()) {
+        ctrlBytes = ctrlStream->bytes();
+      }
+      ctrlStream->release();
+    }
+
+    if (compBytes.empty() && ctrlBytes.empty()) return "";
+
+    if (!ctrlBytes.empty()) {
+      uint32_t compLen = static_cast<uint32_t>(compBytes.size());
+      std::vector<uint8_t> full;
+      full.resize(4u + compBytes.size() + ctrlBytes.size());
+      std::memcpy(full.data(), &compLen, 4);
+      if (!compBytes.empty()) {
+        std::memcpy(full.data() + 4, compBytes.data(), compBytes.size());
+      }
+      std::memcpy(full.data() + 4 + compBytes.size(), ctrlBytes.data(), ctrlBytes.size());
+      std::fprintf(stderr, "[hexa-vst-bridge] SAVE VST3 full state name=%s compBytes=%zu ctrlBytes=%zu\n",
+                   name.c_str(), compBytes.size(), ctrlBytes.size());
+      return "VST3FULL:" + base64Encode(full.data(), full.size());
+    }
+
+    std::fprintf(stderr, "[hexa-vst-bridge] SAVE VST3 comp state name=%s bytes=%zu\n",
+                 name.c_str(), compBytes.size());
+    return "VST3COMP:" + base64Encode(compBytes.data(), compBytes.size());
   }
 
   bool setStateBase64(const std::string& state) override {
-    if (!component_ || state.rfind("VST3COMP:", 0) != 0) return false;
-    auto bytes = base64Decode(state.substr(9));
-    if (bytes.empty()) return false;
-    MemoryBStream* stream = new MemoryBStream(std::move(bytes));
-    bool ok = component_->setState(stream) == kResultOk;
-    if (ok && controller_) {
-      stream->seek(0, 0, nullptr);
-      controller_->setComponentState(stream);
+    if (!component_ || state.empty()) return false;
+    std::lock_guard<std::mutex> lock(dspMutex_);
+    std::vector<uint8_t> compBytes;
+    std::vector<uint8_t> ctrlBytes;
+
+    if (state.rfind("VST3FULL:", 0) == 0) {
+      auto raw = base64Decode(state.substr(9));
+      if (raw.size() < 4) return false;
+      uint32_t compLen = 0;
+      std::memcpy(&compLen, raw.data(), 4);
+      if (4u + static_cast<size_t>(compLen) > raw.size()) return false;
+      compBytes.assign(raw.begin() + 4, raw.begin() + 4 + compLen);
+      ctrlBytes.assign(raw.begin() + 4 + compLen, raw.end());
+    } else if (state.rfind("VST3COMP:", 0) == 0) {
+      compBytes = base64Decode(state.substr(9));
+    } else {
+      return false;
     }
-    stream->release();
+
+    if (compBytes.empty() && ctrlBytes.empty()) return false;
+
+    if (processor_) processor_->setProcessing(0);
+    component_->setActive(0);
+
+    bool ok = true;
+    if (!compBytes.empty()) {
+      MemoryBStream* compStream = new MemoryBStream(compBytes);
+      ok = (component_->setState(compStream) == kResultOk);
+      if (controller_) {
+        compStream->seek(0, 0, nullptr);
+        controller_->setComponentState(compStream);
+      }
+      compStream->release();
+    }
+    if (controller_ && !ctrlBytes.empty()) {
+      MemoryBStream* ctrlStream = new MemoryBStream(ctrlBytes);
+      controller_->setState(ctrlStream);
+      ctrlStream->release();
+    }
+
+    component_->setActive(1);
+    if (processor_) {
+      processor_->setProcessing(1);
+      latencySamples = static_cast<int32_t>(processor_->getLatencySamples());
+    }
+    std::fprintf(stderr, "[hexa-vst-bridge] RESTORE VST3 name=%s ok=%d compBytes=%zu ctrlBytes=%zu pdc=%d\n",
+                 name.c_str(), ok ? 1 : 0, compBytes.size(), ctrlBytes.size(), latencySamples);
     return ok;
   }
 
@@ -1729,6 +1911,8 @@ private:
   IAudioProcessor* processor_ = nullptr;
   IEditController* controller_ = nullptr;
   bool separateController_ = false;
+  int32_t negotiatedInCh_ = 2;
+  int32_t negotiatedOutCh_ = 2;
   HostApplication hostApp_;
   HostParameterChanges paramChanges_;
   HostEventList eventList_;
@@ -1736,8 +1920,8 @@ private:
   std::mutex dspMutex_;
   std::vector<std::vector<float>> inBufs_;
   std::vector<std::vector<float>> outBufs_;
-  float* inPtrs_[2]{nullptr, nullptr};
-  float* outPtrs_[2]{nullptr, nullptr};
+  std::vector<float*> inPtrs_;
+  std::vector<float*> outPtrs_;
 
 #if defined(_WIN32)
   IPlugView* plugView_ = nullptr;
@@ -1867,7 +2051,7 @@ public:
   }
 
   std::vector<ParamDescriptor> getParameters() override { return {}; }
-  bool openEditor(int32_t& outW, int32_t& outH, std::string& errOut) override {
+  bool openEditor(int32_t& outW, int32_t& outH, std::string& errOut, uintptr_t = 0) override {
     outW = 0; outH = 0;
     errOut = "AU native Cocoa view opening uses inline parameter controls.";
     return false;
@@ -2099,6 +2283,15 @@ int main(int argc, char** argv) {
   }
 
 #if defined(_WIN32)
+  // Opt into Per-Monitor v2 DPI Awareness so native VST2/VST3 editor GUIs render crisply on HiDPI displays
+  if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+    using SetDpiCtxFn = BOOL(WINAPI*)(HANDLE);
+    if (auto setDpiCtx = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"))) {
+      setDpiCtx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)));
+    } else {
+      SetProcessDPIAware();
+    }
+  }
   _setmode(_fileno(stdin), _O_BINARY);
   _setmode(_fileno(stdout), _O_BINARY);
   SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
@@ -2153,6 +2346,7 @@ int main(int argc, char** argv) {
       case hexa_vst::kMsgLoadPlugin: {
         std::string path = hexa_vst::extractJsonString(reqJson, "path");
         std::string fmt = hexa_vst::extractJsonString(reqJson, "format", "AUTO");
+        std::string initState = hexa_vst::extractJsonString(reqJson, "stateBase64");
         double sr = hexa_vst::extractJsonNumber(reqJson, "sampleRate", 48000.0);
         int32_t bs = static_cast<int32_t>(hexa_vst::extractJsonNumber(reqJson, "blockSize", 512.0));
 
@@ -2163,6 +2357,10 @@ int main(int argc, char** argv) {
           std::string resp = "{\"ok\":false,\"error\":\"" + hexa_vst::jsonEscape(err) + "\"}";
           hexa_vst::writePacket(stdout, hdr.msgType, 1, hdr.reqId, 0, resp.data(), static_cast<uint32_t>(resp.size()));
         } else {
+          bool stateRestored = false;
+          if (!initState.empty()) {
+            stateRestored = inst->setStateBase64(initState);
+          }
           std::string pJson = hexa_vst::serializeParamsJson(inst->getParameters());
           std::ostringstream ss;
           ss << "{\"ok\":true,\"instanceId\":" << id
@@ -2173,6 +2371,8 @@ int main(int argc, char** argv) {
              << ",\"hasEditor\":" << (inst->hasEditor ? "true" : "false")
              << ",\"numInputs\":" << inst->numInputs
              << ",\"numOutputs\":" << inst->numOutputs
+             << ",\"latencySamples\":" << inst->latencySamples
+             << ",\"stateRestored\":" << (stateRestored ? "true" : "false")
              << ",\"params\":" << pJson << "}";
           engine.registerInstance(std::move(inst));
           std::string resp = ss.str();
@@ -2283,7 +2483,12 @@ int main(int argc, char** argv) {
         auto* inst = engine.find(hdr.instanceId);
         int32_t w = 0, h = 0;
         std::string err;
-        bool ok = inst && inst->openEditor(w, h, err);
+        uintptr_t parentHwnd = 0;
+        std::string hwndStr = hexa_vst::extractJsonString(reqJson, "parentHwnd");
+        if (!hwndStr.empty()) {
+          parentHwnd = static_cast<uintptr_t>(std::strtoull(hwndStr.c_str(), nullptr, 16));
+        }
+        bool ok = inst && inst->openEditor(w, h, err, parentHwnd);
         std::ostringstream ss;
         ss << "{\"ok\":" << (ok ? "true" : "false") << ",\"width\":" << w << ",\"height\":" << h
            << ",\"error\":\"" << hexa_vst::jsonEscape(err) << "\"}";
@@ -2303,8 +2508,12 @@ int main(int argc, char** argv) {
       case hexa_vst::kMsgGetState: {
         auto* inst = engine.find(hdr.instanceId);
         std::string state = inst ? inst->getStateBase64() : "";
-        std::string resp = "{\"ok\":true,\"stateBase64\":\"" + hexa_vst::jsonEscape(state) + "\"}";
-        hexa_vst::writePacket(stdout, hdr.msgType, 0, hdr.reqId, hdr.instanceId, resp.data(), static_cast<uint32_t>(resp.size()));
+        std::ostringstream ss;
+        ss << "{\"ok\":" << (inst ? "true" : "false")
+           << ",\"byteLength\":" << state.size()
+           << ",\"stateBase64\":\"" << hexa_vst::jsonEscape(state) << "\"}";
+        std::string resp = ss.str();
+        hexa_vst::writePacket(stdout, hdr.msgType, inst ? 0 : 1, hdr.reqId, hdr.instanceId, resp.data(), static_cast<uint32_t>(resp.size()));
         break;
       }
 
@@ -2312,7 +2521,10 @@ int main(int argc, char** argv) {
         auto* inst = engine.find(hdr.instanceId);
         std::string state = hexa_vst::extractJsonString(reqJson, "stateBase64");
         bool ok = inst && inst->setStateBase64(state);
-        std::string resp = ok ? "{\"ok\":true}" : "{\"ok\":false}";
+        std::ostringstream ss;
+        ss << "{\"ok\":" << (ok ? "true" : "false")
+           << ",\"latencySamples\":" << (inst ? inst->latencySamples : 0) << "}";
+        std::string resp = ss.str();
         hexa_vst::writePacket(stdout, hdr.msgType, ok ? 0 : 1, hdr.reqId, hdr.instanceId, resp.data(), static_cast<uint32_t>(resp.size()));
         break;
       }

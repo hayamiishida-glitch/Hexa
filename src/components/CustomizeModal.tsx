@@ -27,6 +27,11 @@ import {
   VolumeX,
   Save,
   Bell,
+  Copy,
+  Check,
+  Terminal,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import { AccentId, DensityId, ProjectData, ThemeId, WorkspacePreferences } from '../types/daw';
 import { DEFAULT_PREFERENCES } from '../data/starterProject';
@@ -182,6 +187,12 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   const [testToneBusy, setTestToneBusy] = useState(false);
   const [recoverySnap, setRecoverySnap] = useState<RecoverySnapshot | null>(() => loadRecoverySnapshot());
   const [crashLogs, setCrashLogs] = useState<CrashLogEntry[]>(() => getCrashLog());
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagEntries, setDiagEntries] = useState<
+    Array<{ timestamp: number; time: string; category: string; message: string }>
+  >([]);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagCopied, setDiagCopied] = useState(false);
   const importPrefsInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const pluginsState = propPluginsState ?? localPluginsState;
@@ -319,16 +330,33 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
     }
   }, []);
 
+  const refreshDiagnostics = useCallback(async () => {
+    setDiagLoading(true);
+    try {
+      const entries = await audioEngine.getDiagnostics();
+      setDiagEntries(entries);
+    } finally {
+      setDiagLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (tab !== 'audio') return;
     void refreshDevices(false);
+    void refreshDiagnostics();
+    const unsubHw = audioEngine.subscribeHardwareState((info) => {
+      setHwInfo(info);
+      setStreamSynced(info.synced);
+      void refreshDiagnostics();
+    });
     const md = navigator.mediaDevices;
     const onDeviceChange = () => void refreshDevices(false);
     md?.addEventListener?.('devicechange', onDeviceChange);
     return () => {
+      unsubHw();
       md?.removeEventListener?.('devicechange', onDeviceChange);
     };
-  }, [tab, refreshDevices]);
+  }, [tab, refreshDevices, refreshDiagnostics]);
 
   const inputBuses = useMemo(
     () => buildInputBuses(hwInfo?.maxInputChannels ?? 2),
@@ -1016,8 +1044,21 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                           Bound Out: <span style={{ color: 'var(--text-secondary)' }}>{hwInfo.boundOutputLabel || 'System Default'}</span>
                         </span>
                         <span>
-                          Actual: <span style={{ color: 'var(--text-secondary)' }}>{Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate)} Hz / {hwInfo.actualBufferSize || hwInfo.bufferSize} smp</span>
+                          Actual:{' '}
+                          <span style={{ color: 'var(--text-secondary)' }}>
+                            {Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate)} Hz / {hwInfo.actualBufferSize || hwInfo.bufferSize} smp
+                          </span>
+                          {(hwInfo.actualInputChannels || hwInfo.actualOutputChannels) ? (
+                            <span style={{ color: 'var(--text-muted)' }}>
+                              {' '}({hwInfo.actualInputChannels ?? hwInfo.maxInputChannels}in/{hwInfo.actualOutputChannels ?? hwInfo.maxOutputChannels}out)
+                            </span>
+                          ) : null}
                         </span>
+                        {hwInfo.deviceOpen === false ? (
+                          <span style={{ color: '#e06a5a' }}>Device Closed</span>
+                        ) : hwInfo.callbackAttached ? (
+                          <span style={{ color: '#34b37e' }}>HW Live</span>
+                        ) : null}
                         {hwInfo.isExclusive && (
                           <span style={{ color: '#34b37e' }}>Exclusive</span>
                         )}
@@ -1027,38 +1068,59 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                       </div>
                     )}
 
-                    {hwInfo?.sampleRateMismatch && (
+                    {(hwInfo?.sampleRateMismatch || hwInfo?.bufferSizeMismatch || hwInfo?.deviceOpen === false) && (
                       <div
                         className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-[10.5px]"
                         style={{
-                          backgroundColor: 'rgba(224,159,62,0.1)',
-                          borderColor: 'rgba(224,159,62,0.35)',
-                          color: '#e09f3e',
+                          backgroundColor: hwInfo?.deviceOpen === false ? 'rgba(224,106,90,0.1)' : 'rgba(224,159,62,0.1)',
+                          borderColor: hwInfo?.deviceOpen === false ? 'rgba(224,106,90,0.38)' : 'rgba(224,159,62,0.35)',
+                          color: hwInfo?.deviceOpen === false ? '#e06a5a' : '#e09f3e',
                         }}
                       >
                         <span>
-                          Sample rate mismatch: requested {hwInfo.requestedSampleRate} Hz, active {Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate)} Hz (causes heavy resampling queue).
+                          {hwInfo?.deviceOpen === false
+                            ? 'Audio hardware device is not open. Click RE-SYNC or choose another driver/device.'
+                            : [
+                                hwInfo?.sampleRateMismatch
+                                  ? `Sample rate mismatch: requested ${hwInfo.requestedSampleRate} Hz, hardware ${Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate)} Hz`
+                                  : null,
+                                hwInfo?.bufferSizeMismatch
+                                  ? `Buffer mismatch: requested ${hwInfo.requestedBufferSize} smp, hardware ${hwInfo.actualBufferSize || hwInfo.bufferSize} smp`
+                                  : null,
+                              ]
+                                .filter(Boolean)
+                                .join(' • ')}
                         </span>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const targetRate = Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate || 48000);
-                            onChange({ audioSampleRate: targetRate });
-                            setStreamSyncing(true);
-                            try {
-                              const res = await audioEngine.applyStreamingSettings({ sampleRate: targetRate });
-                              setStreamSynced(res.synced);
-                              const fresh = await audioEngine.listAudioDevices(false);
-                              setHwInfo(fresh);
-                            } finally {
-                              setStreamSyncing(false);
-                            }
-                          }}
-                          className="px-2 py-0.5 rounded border text-[10.5px] font-semibold cursor-pointer hover:bg-[var(--bg-hover)] shrink-0"
-                          style={{ borderColor: 'rgba(224,159,62,0.55)', color: '#e09f3e', backgroundColor: 'var(--bg-surface)' }}
-                        >
-                          Match {Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate)} Hz
-                        </button>
+                        {(hwInfo?.sampleRateMismatch || hwInfo?.bufferSizeMismatch) && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const targetRate = Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate || 48000);
+                              const targetBuf = Math.round(hwInfo.actualBufferSize || hwInfo.bufferSize || 256);
+                              onChange({
+                                audioSampleRate: targetRate,
+                                audioBufferSize: targetBuf,
+                              });
+                              setStreamSyncing(true);
+                              try {
+                                const res = await audioEngine.applyStreamingSettings({
+                                  sampleRate: targetRate,
+                                  bufferSize: targetBuf,
+                                });
+                                setStreamSynced(res.synced);
+                                const fresh = await audioEngine.listAudioDevices(false);
+                                setHwInfo(fresh);
+                                void refreshDiagnostics();
+                              } finally {
+                                setStreamSyncing(false);
+                              }
+                            }}
+                            className="px-2 py-0.5 rounded border text-[10.5px] font-semibold cursor-pointer hover:bg-[var(--bg-hover)] shrink-0"
+                            style={{ borderColor: 'rgba(224,159,62,0.55)', color: '#e09f3e', backgroundColor: 'var(--bg-surface)' }}
+                          >
+                            Match Hardware ({Math.round(hwInfo.actualSampleRate || hwInfo.sampleRate)} Hz / {hwInfo.actualBufferSize || hwInfo.bufferSize})
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -1229,12 +1291,20 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
               {(() => {
                 const sampleRate = prefs.audioSampleRate || hwInfo?.sampleRate || 48000;
                 const bufferSize = prefs.audioBufferSize || hwInfo?.bufferSize || 256;
+                const liveSampleRate =
+                  hwInfo?.callbackAttached && hwInfo.actualSampleRate
+                    ? Math.round(hwInfo.actualSampleRate)
+                    : sampleRate;
+                const liveBufferSize =
+                  hwInfo?.callbackAttached && hwInfo.actualBufferSize
+                    ? Math.round(hwInfo.actualBufferSize)
+                    : bufferSize;
                 const driverType = prefs.audioDriverType || 'auto';
                 const safeMode = prefs.audioSafeMode ?? false;
                 const clockSource = prefs.audioClockSource || 'usb-internal';
                 const inCh = prefs.audioInputChannels || Math.min(2, hwInfo?.maxInputChannels ?? 2) || 2;
                 const outCh = prefs.audioOutputChannels || Math.min(2, hwInfo?.maxOutputChannels ?? 2) || 2;
-                const latency = audioEngine.computeRoundTripLatency(sampleRate, bufferSize, safeMode);
+                const latency = audioEngine.computeRoundTripLatency(liveSampleRate, liveBufferSize, safeMode);
 
                 const availableSampleRates = Array.from(
                   new Set([
@@ -1272,6 +1342,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                     if (res.message) setHwMessage(res.message);
                     const fresh = await audioEngine.listAudioDevices(false);
                     setHwInfo(fresh);
+                    void refreshDiagnostics();
                   } finally {
                     setStreamSyncing(false);
                   }
@@ -1491,6 +1562,109 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                             : 'Minimum latency active (128/1-block, no extra staging). Live armed/monitored tracks run natively on ASIO/Exclusive.'}
                         </span>
                       </div>
+                    </div>
+
+                    {/* Engine & VST Diagnostic Log */}
+                    <div
+                      className="p-3 rounded-lg border space-y-2"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = !diagOpen;
+                            setDiagOpen(next);
+                            if (next) void refreshDiagnostics();
+                          }}
+                          className="flex items-center gap-1.5 text-[12px] font-semibold cursor-pointer text-left"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          {diagOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          <Terminal size={13} style={{ color: 'var(--accent)' }} />
+                          <span>Engine &amp; VST Diagnostic Log</span>
+                          <span
+                            className="text-[10px] font-mono px-1.5 py-0.5 rounded"
+                            style={{ backgroundColor: 'var(--bg-sunken)', color: 'var(--text-muted)' }}
+                          >
+                            {diagEntries.length}
+                          </span>
+                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void refreshDiagnostics()}
+                            disabled={diagLoading}
+                            className="flex items-center gap-1 px-2 py-1 rounded border text-[10.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              borderColor: 'var(--border-strong)',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            <RefreshCw size={10.5} className={diagLoading ? 'animate-spin' : ''} />
+                            <span>Refresh</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const text =
+                                diagEntries.length === 0
+                                  ? '[No diagnostic entries recorded]'
+                                  : diagEntries
+                                      .map((e) => `[${e.time}] [${e.category}] ${e.message}`)
+                                      .join('\n');
+                              void navigator.clipboard
+                                ?.writeText(text)
+                                .then(() => {
+                                  setDiagCopied(true);
+                                  onNotify?.('Copied Engine & VST diagnostic log');
+                                  window.setTimeout(() => setDiagCopied(false), 1800);
+                                })
+                                .catch(() => {
+                                  onNotify?.('Clipboard unavailable');
+                                });
+                            }}
+                            className="flex items-center gap-1 px-2 py-1 rounded border text-[10.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              borderColor: 'var(--border-strong)',
+                              color: diagCopied ? '#34b37e' : 'var(--text-primary)',
+                            }}
+                          >
+                            {diagCopied ? <Check size={10.5} /> : <Copy size={10.5} />}
+                            <span>{diagCopied ? 'Copied' : 'Copy Log'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {diagOpen && (
+                        <div
+                          className="max-h-48 overflow-y-auto rounded-md border p-2 font-mono text-[10.5px] leading-relaxed space-y-1"
+                          style={{
+                            backgroundColor: 'var(--bg-sunken)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {diagEntries.length === 0 ? (
+                            <div style={{ color: 'var(--text-muted)' }}>
+                              No engine or VST events recorded yet. Change sample rate/buffer, load a VST, or click RE-SYNC to capture telemetry.
+                            </div>
+                          ) : (
+                            diagEntries
+                              .slice()
+                              .reverse()
+                              .map((entry, idx) => (
+                                <div key={`${entry.timestamp}-${idx}`} className="break-words">
+                                  <span style={{ color: 'var(--text-muted)' }}>[{entry.time}]</span>{' '}
+                                  <span style={{ color: 'var(--accent)' }}>[{entry.category}]</span>{' '}
+                                  <span>{entry.message}</span>
+                                </div>
+                              ))
+                          )}
+                        </div>
+                      )}
                     </div>
                   </>
                 );

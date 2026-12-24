@@ -250,6 +250,8 @@ interface HexaVstLoadResult {
   hasEditor?: boolean;
   numInputs?: number;
   numOutputs?: number;
+  latencySamples?: number;
+  stateRestored?: boolean;
   params?: HexaVstParamInfo[];
   error?: string;
 }
@@ -262,6 +264,45 @@ interface HexaVstMidiEvent {
   flags?: number;
 }
 
+interface HexaDiagnosticEntry {
+  timestamp: number;
+  time: string;
+  category: string;
+  message: string;
+}
+
+interface HexaAudioDeviceState {
+  ok: boolean;
+  deviceOpen?: boolean;
+  currentType?: string;
+  currentInput?: string;
+  currentOutput?: string;
+  isExclusive?: boolean;
+  isSharedMode?: boolean;
+  sampleRate?: number;
+  bufferSize?: number;
+  actualSampleRate?: number;
+  actualBufferSize?: number;
+  requestedSampleRate?: number;
+  requestedBufferSize?: number;
+  actualInputChannels?: number;
+  actualOutputChannels?: number;
+  sampleRates?: number[];
+  bufferSizes?: number[];
+  hasControlPanel?: boolean;
+  inputLatencySamples?: number;
+  outputLatencySamples?: number;
+  pluginPdcSamples?: number;
+  roundTripLatencySamples?: number;
+  roundTripLatencyMs?: number;
+  callbackAttached?: boolean;
+  asioCompiled?: boolean;
+  installedAsioDrivers?: string[];
+  deviceTypes?: Array<{ type: string; inputs: string[]; outputs: string[] }>;
+  midiInputs?: Array<{ name: string; id: string }>;
+  error?: string;
+}
+
 interface HexaVstBridge {
   getStatus: () => Promise<HexaVstStatus>;
   loadPlugin: (opts: {
@@ -269,6 +310,7 @@ interface HexaVstBridge {
     format?: string;
     sampleRate?: number;
     blockSize?: number;
+    initialStateBase64?: string;
   }) => Promise<HexaVstLoadResult>;
   unloadPlugin: (instanceId: number) => Promise<{ ok: boolean; error?: string }>;
   processBlock: (opts: {
@@ -286,37 +328,10 @@ interface HexaVstBridge {
   getParams: (instanceId: number) => Promise<{ ok: boolean; params: HexaVstParamInfo[]; error?: string }>;
   openEditor: (instanceId: number) => Promise<{ ok: boolean; width?: number; height?: number; error?: string }>;
   closeEditor: (instanceId: number) => Promise<{ ok: boolean; error?: string }>;
-  getState: (instanceId: number) => Promise<{ ok: boolean; stateBase64?: string; error?: string }>;
-  setState: (instanceId: number, stateBase64: string) => Promise<{ ok: boolean; error?: string }>;
+  getState: (instanceId: number) => Promise<{ ok: boolean; byteLength?: number; stateBase64?: string; error?: string }>;
+  setState: (instanceId: number, stateBase64: string) => Promise<{ ok: boolean; latencySamples?: number; params?: HexaVstParamInfo[]; error?: string }>;
   scanNativePlugins?: (folders?: string[]) => Promise<{ ok: boolean; plugins: unknown[]; error?: string }>;
-  listAudioDevices?: () => Promise<{
-    ok: boolean;
-    currentType?: string;
-    currentInput?: string;
-    currentOutput?: string;
-    isExclusive?: boolean;
-    isSharedMode?: boolean;
-    sampleRate?: number;
-    bufferSize?: number;
-    actualSampleRate?: number;
-    actualBufferSize?: number;
-    requestedSampleRate?: number;
-    requestedBufferSize?: number;
-    sampleRates?: number[];
-    bufferSizes?: number[];
-    hasControlPanel?: boolean;
-    inputLatencySamples?: number;
-    outputLatencySamples?: number;
-    pluginPdcSamples?: number;
-    roundTripLatencySamples?: number;
-    roundTripLatencyMs?: number;
-    callbackAttached?: boolean;
-    asioCompiled?: boolean;
-    installedAsioDrivers?: string[];
-    deviceTypes?: Array<{ type: string; inputs: string[]; outputs: string[] }>;
-    midiInputs?: Array<{ name: string; id: string }>;
-    error?: string;
-  }>;
+  listAudioDevices?: () => Promise<HexaAudioDeviceState>;
   listMidiDevices?: () => Promise<{ ok: boolean; inputs?: Array<{ name: string; id: string; direction: string }>; outputs?: Array<{ name: string; id: string; direction: string }>; error?: string }>;
   setAudioDevice?: (opts: {
     deviceType?: string;
@@ -326,33 +341,7 @@ interface HexaVstBridge {
     bufferSize?: number;
     inputChannels?: number;
     outputChannels?: number;
-  }) => Promise<{
-    ok: boolean;
-    currentType?: string;
-    currentInput?: string;
-    currentOutput?: string;
-    isExclusive?: boolean;
-    isSharedMode?: boolean;
-    sampleRate?: number;
-    bufferSize?: number;
-    actualSampleRate?: number;
-    actualBufferSize?: number;
-    requestedSampleRate?: number;
-    requestedBufferSize?: number;
-    sampleRates?: number[];
-    bufferSizes?: number[];
-    hasControlPanel?: boolean;
-    inputLatencySamples?: number;
-    outputLatencySamples?: number;
-    pluginPdcSamples?: number;
-    roundTripLatencySamples?: number;
-    roundTripLatencyMs?: number;
-    callbackAttached?: boolean;
-    asioCompiled?: boolean;
-    installedAsioDrivers?: string[];
-    deviceTypes?: Array<{ type: string; inputs: string[]; outputs: string[] }>;
-    error?: string;
-  }>;
+  }) => Promise<HexaAudioDeviceState>;
   openAudioControlPanel?: () => Promise<{ ok: boolean; error?: string }>;
   setLiveTrack?: (
     instanceId: number,
@@ -391,6 +380,13 @@ interface HexaVstBridge {
     recordedSamples?: number;
     pluginPdcSamples?: number;
   }>;
+  getDiagnostics?: () => Promise<{
+    ok: boolean;
+    entries: HexaDiagnosticEntry[];
+    nativeEntries?: string[];
+  }>;
+  onDeviceReset?: (callback: (payload: HexaAudioDeviceState) => void) => () => void;
+  onDiagnostic?: (callback: (entry: HexaDiagnosticEntry) => void) => () => void;
 }
 
 interface HexaInstalledPack {

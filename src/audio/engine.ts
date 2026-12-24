@@ -134,12 +134,16 @@ export interface AudioHardwareInfo {
   actualBufferSize?: number;
   requestedSampleRate?: number;
   requestedBufferSize?: number;
+  actualInputChannels?: number;
+  actualOutputChannels?: number;
+  deviceOpen?: boolean;
   nativeInputDevice?: string;
   nativeOutputDevice?: string;
   boundOutputLabel?: string;
   isExclusive?: boolean;
   isSharedMode?: boolean;
   sampleRateMismatch?: boolean;
+  bufferSizeMismatch?: boolean;
   outputQueueWarning?: string;
   recordCompMs?: number;
   recordCompSamples?: number;
@@ -270,12 +274,18 @@ class DawAudioEngine {
   private nativeRoundTripLatencyMs = 0;
   private nativeActualSampleRate = 0;
   private nativeActualBufferSize = 0;
+  private nativeActualInputChannels = 0;
+  private nativeActualOutputChannels = 0;
+  private nativeDeviceOpen = true;
   private nativeInputDeviceName = '';
   private nativeOutputDeviceName = '';
   private nativeIsExclusive = false;
   private nativeIsSharedMode = false;
   private nativeCallbackAttached = false;
   private liveNativeVstIds = new Set<number>();
+  private hardwareSubscribers = new Set<(info: AudioHardwareInfo) => void>();
+  private diagnosticLog: Array<{ timestamp: number; time: string; category: string; message: string }> = [];
+  private nativeEventsSubscribed = false;
   private activeDriverName: string | undefined;
   private micMonitorGain: GainNode | null = null;
   private micMonitorConnected = false;
@@ -294,18 +304,161 @@ class DawAudioEngine {
   private previewGain: GainNode | null = null;
   private builtinSamplesRegistered = false;
 
+  private pushDiagnostic(category: string, message: string): void {
+    const text = String(message || '').trim();
+    if (!text) return;
+    this.diagnosticLog.push({
+      timestamp: Date.now(),
+      time: new Date().toLocaleTimeString([], { hour12: false }),
+      category,
+      message: text,
+    });
+    if (this.diagnosticLog.length > 250) {
+      this.diagnosticLog.splice(0, this.diagnosticLog.length - 250);
+    }
+  }
+
+  private setupNativeEventListeners(): void {
+    if (this.nativeEventsSubscribed || !window.hexaVst) return;
+    this.nativeEventsSubscribed = true;
+
+    window.hexaVst.onDeviceReset?.((payload) => {
+      if (!payload) return;
+      if (payload.currentType) this.activeDriverName = payload.currentType;
+      if (typeof payload.currentInput === 'string') this.nativeInputDeviceName = payload.currentInput;
+      if (typeof payload.currentOutput === 'string') this.nativeOutputDeviceName = payload.currentOutput;
+      if (Array.isArray(payload.sampleRates)) this.nativeSupportedSampleRates = payload.sampleRates;
+      if (Array.isArray(payload.bufferSizes)) this.nativeSupportedBufferSizes = payload.bufferSizes;
+      if (typeof payload.hasControlPanel === 'boolean') this.nativeHasControlPanel = payload.hasControlPanel;
+      if (Number.isFinite(payload.inputLatencySamples)) this.nativeInputLatencySamples = Number(payload.inputLatencySamples);
+      if (Number.isFinite(payload.outputLatencySamples)) this.nativeOutputLatencySamples = Number(payload.outputLatencySamples);
+      if (Number.isFinite(payload.pluginPdcSamples)) this.nativePluginPdcSamples = Number(payload.pluginPdcSamples);
+      if (Number.isFinite(payload.roundTripLatencyMs)) this.nativeRoundTripLatencyMs = Number(payload.roundTripLatencyMs);
+      if (Number.isFinite(payload.actualSampleRate)) this.nativeActualSampleRate = Number(payload.actualSampleRate);
+      else if (Number.isFinite(payload.sampleRate)) this.nativeActualSampleRate = Number(payload.sampleRate);
+      if (Number.isFinite(payload.actualBufferSize)) this.nativeActualBufferSize = Number(payload.actualBufferSize);
+      else if (Number.isFinite(payload.bufferSize)) this.nativeActualBufferSize = Number(payload.bufferSize);
+      if (Number.isFinite(payload.actualInputChannels)) this.nativeActualInputChannels = Number(payload.actualInputChannels);
+      if (Number.isFinite(payload.actualOutputChannels)) this.nativeActualOutputChannels = Number(payload.actualOutputChannels);
+      if (typeof payload.deviceOpen === 'boolean') this.nativeDeviceOpen = payload.deviceOpen;
+      this.nativeIsExclusive = Boolean(payload.isExclusive);
+      this.nativeIsSharedMode = Boolean(payload.isSharedMode);
+      this.nativeCallbackAttached = Boolean(payload.callbackAttached);
+
+      const srMismatch = Boolean(
+        this.nativeActualSampleRate > 0 &&
+          Math.round(this.nativeActualSampleRate) !== Math.round(this.preferredSampleRate)
+      );
+      const bsMismatch = Boolean(
+        this.nativeActualBufferSize > 0 &&
+          Math.round(this.nativeActualBufferSize) !== Math.round(this.preferredBufferSize)
+      );
+      this.audioClockSynced = !srMismatch && !bsMismatch && this.nativeDeviceOpen;
+
+      const activeBs = this.nativeActualBufferSize > 0 ? this.nativeActualBufferSize : this.preferredBufferSize;
+      this.channels.forEach((ch) => {
+        ch.vstInsert.setStreamingProfile(activeBs, this.safeMode);
+      });
+
+      this.pushDiagnostic(
+        'audio',
+        `ASIO/Hardware reset: ${this.activeDriverName || 'Audio'} | actual=${this.nativeActualSampleRate || 0}Hz / ${this.nativeActualBufferSize || 0} smp | open=${this.nativeDeviceOpen}`
+      );
+      void this.notifyHardwareSubscribers();
+    });
+
+    window.hexaVst.onDiagnostic?.((entry) => {
+      if (entry && entry.message) {
+        this.diagnosticLog.push({
+          timestamp: Number(entry.timestamp) || Date.now(),
+          time: entry.time || new Date().toLocaleTimeString([], { hour12: false }),
+          category: entry.category || 'native',
+          message: entry.message,
+        });
+        if (this.diagnosticLog.length > 250) {
+          this.diagnosticLog.splice(0, this.diagnosticLog.length - 250);
+        }
+      }
+    });
+  }
+
+  public subscribeHardwareState(cb: (info: AudioHardwareInfo) => void): () => void {
+    this.hardwareSubscribers.add(cb);
+    return () => {
+      this.hardwareSubscribers.delete(cb);
+    };
+  }
+
+  private async notifyHardwareSubscribers(): Promise<void> {
+    if (this.hardwareSubscribers.size === 0) return;
+    try {
+      const info = await this.listAudioDevices(false);
+      this.hardwareSubscribers.forEach((fn) => {
+        try {
+          fn(info);
+        } catch {
+          // ignore
+        }
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  public async getDiagnostics(): Promise<Array<{ timestamp: number; time: string; category: string; message: string }>> {
+    this.setupNativeEventListeners();
+    const combined = [...this.diagnosticLog];
+    if (window.hexaVst?.getDiagnostics) {
+      try {
+        const res = await window.hexaVst.getDiagnostics();
+        if (res?.ok && Array.isArray(res.entries)) {
+          for (const e of res.entries) {
+            if (!combined.some((x) => x.timestamp === e.timestamp && x.message === e.message)) {
+              combined.push(e);
+            }
+          }
+        }
+        if (res?.ok && Array.isArray(res.nativeEntries)) {
+          for (const line of res.nativeEntries) {
+            if (line && !combined.some((x) => x.message === line)) {
+              combined.push({
+                timestamp: Date.now(),
+                time: new Date().toLocaleTimeString([], { hour12: false }),
+                category: 'native',
+                message: line,
+              });
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    combined.sort((a, b) => a.timestamp - b.timestamp);
+    return combined.slice(-200);
+  }
+
   public ensureContext(): AudioContext {
+    this.setupNativeEventListeners();
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const targetRate =
+        this.nativeCallbackAttached && this.nativeActualSampleRate > 0
+          ? this.nativeActualSampleRate
+          : this.preferredSampleRate;
+      const targetBuffer =
+        this.nativeCallbackAttached && this.nativeActualBufferSize > 0
+          ? this.nativeActualBufferSize
+          : this.preferredBufferSize;
       const targetLatencySec = Math.max(
         0.002,
-        Math.min(0.15, (this.preferredBufferSize * (this.safeMode ? 2 : 1)) / Math.max(8000, this.preferredSampleRate))
+        Math.min(0.15, (targetBuffer * (this.safeMode ? 2 : 1)) / Math.max(8000, targetRate))
       );
       const preferredLatencyHint: AudioContextLatencyCategory | number =
-        !this.safeMode && this.preferredBufferSize <= 256 ? 'interactive' : targetLatencySec;
+        !this.safeMode && targetBuffer <= 256 ? 'interactive' : targetLatencySec;
       try {
         this.ctx = new AudioCtx({
-          sampleRate: this.preferredSampleRate,
+          sampleRate: targetRate,
           latencyHint: preferredLatencyHint,
         });
       } catch {
@@ -319,10 +472,16 @@ class DawAudioEngine {
           }
         }
       }
-      this.lastAppliedBufferSize = this.preferredBufferSize;
+      this.lastAppliedBufferSize = targetBuffer;
       this.lastAppliedSafeMode = this.safeMode;
       this.lastAppliedDriverType = this.preferredDriverType;
-      this.audioClockSynced = true;
+      const srMismatch =
+        this.nativeActualSampleRate > 0 &&
+        Math.round(this.nativeActualSampleRate) !== Math.round(this.preferredSampleRate);
+      const bsMismatch =
+        this.nativeActualBufferSize > 0 &&
+        Math.round(this.nativeActualBufferSize) !== Math.round(this.preferredBufferSize);
+      this.audioClockSynced = !srMismatch && !bsMismatch && this.nativeDeviceOpen;
       if (this.selectedOutputDeviceId && this.selectedOutputDeviceId !== 'default') {
         void this.applyOutputDevice(this.selectedOutputDeviceId);
       }
@@ -816,16 +975,23 @@ class DawAudioEngine {
     const ctx = await this.ensureVstAudioPipelineReady(trackId);
     if (this.vstOpVersions.get(trackId) !== opVer) return;
 
-    const sr = ctx.sampleRate || 48000;
+    const hardwareSr =
+      this.nativeCallbackAttached && this.nativeActualSampleRate > 0
+        ? this.nativeActualSampleRate
+        : ctx.sampleRate || 48000;
+    const hardwareBs =
+      this.nativeCallbackAttached && this.nativeActualBufferSize > 0
+        ? this.nativeActualBufferSize
+        : computeVstBridgeProfile(this.preferredBufferSize, this.safeMode).blockSize;
     const key = buildVstConfigKey(vst);
-    const blockSize = computeVstBridgeProfile(this.preferredBufferSize, this.safeMode).blockSize;
 
     try {
       const res = await window.hexaVst.loadPlugin({
         path: vst.filePath,
         format: vst.format,
-        sampleRate: sr,
-        blockSize,
+        sampleRate: hardwareSr,
+        blockSize: hardwareBs,
+        initialStateBase64: vst.stateBase64 || '',
       });
 
       if (this.vstOpVersions.get(trackId) !== opVer) {
@@ -836,6 +1002,7 @@ class DawAudioEngine {
       }
 
       if (!res?.ok || !res.instanceId) {
+        this.pushDiagnostic('fault', `VST load failed (${vst.name}): ${res?.error || 'unknown error'}`);
         this.onVstSessionUpdated?.(trackId, {
           bridgeStatus: 'error',
           bridgeError: res?.error || 'Failed to load plugin.',
@@ -844,9 +1011,13 @@ class DawAudioEngine {
         return;
       }
 
-      if (vst.stateBase64) {
-        await window.hexaVst.setState(res.instanceId, vst.stateBase64).catch(() => {});
-      } else if (Array.isArray(vst.params) && vst.params.length > 0) {
+      if (vst.stateBase64 && !res.stateRestored) {
+        const restoreRes = await window.hexaVst.setState(res.instanceId, vst.stateBase64).catch(() => null);
+        this.pushDiagnostic(
+          'state',
+          `Fallback VST state restore (${vst.name}) bytes=${vst.stateBase64.length} ok=${Boolean(restoreRes?.ok)}`
+        );
+      } else if (!vst.stateBase64 && Array.isArray(vst.params) && vst.params.length > 0) {
         for (const p of vst.params) {
           await window.hexaVst.setParam(res.instanceId, p.id, p.value).catch(() => {});
         }
@@ -876,9 +1047,21 @@ class DawAudioEngine {
 
       const ch = this.channels.get(trackId);
       if (ch) {
-        ch.vstInsert.setStreamingProfile(this.preferredBufferSize, this.safeMode);
+        ch.vstInsert.setFaultHandler((errMsg) => {
+          this.pushDiagnostic('fault', `Bypassed VST "${vst.name}" after bridge fault: ${errMsg}`);
+          this.onVstSessionUpdated?.(trackId, {
+            bridgeStatus: 'error',
+            bridgeError: `Auto-bypassed after bridge timeout/fault (${errMsg})`,
+          });
+        });
+        ch.vstInsert.setStreamingProfile(hardwareBs, this.safeMode);
         ch.vstInsert.setActive(Boolean(vst.enabled), session.isInstrument, session.instanceId);
       }
+
+      this.pushDiagnostic(
+        'vst',
+        `Loaded "${res.name || vst.name}" (${res.format || vst.format}) sr=${hardwareSr}Hz bs=${hardwareBs} in=${res.numInputs ?? 2} out=${res.numOutputs ?? 2} pdc=${res.latencySamples ?? 0} stateRestored=${Boolean(res.stateRestored)}`
+      );
 
       this.onVstSessionUpdated?.(trackId, {
         instanceId: session.instanceId,
@@ -892,9 +1075,11 @@ class DawAudioEngine {
       });
     } catch (err) {
       if (this.vstOpVersions.get(trackId) !== opVer) return;
+      const errMsg = err instanceof Error ? err.message : 'Unable to initialize plugin.';
+      this.pushDiagnostic('fault', `VST init exception (${vst.name}): ${errMsg}`);
       this.onVstSessionUpdated?.(trackId, {
         bridgeStatus: 'error',
-        bridgeError: err instanceof Error ? err.message : 'Unable to initialize plugin.',
+        bridgeError: errMsg,
         instanceId: null,
       });
     }
@@ -939,12 +1124,20 @@ class DawAudioEngine {
         };
       }
 
-      const blockSize = computeVstBridgeProfile(this.preferredBufferSize, this.safeMode).blockSize;
+      const hardwareSr =
+        this.nativeCallbackAttached && this.nativeActualSampleRate > 0
+          ? this.nativeActualSampleRate
+          : ctx.sampleRate || 48000;
+      const hardwareBs =
+        this.nativeCallbackAttached && this.nativeActualBufferSize > 0
+          ? this.nativeActualBufferSize
+          : computeVstBridgeProfile(this.preferredBufferSize, this.safeMode).blockSize;
       const res = await window.hexaVst.loadPlugin({
         path: config.filePath,
         format: config.format,
-        sampleRate: ctx.sampleRate || 48000,
-        blockSize,
+        sampleRate: hardwareSr,
+        blockSize: hardwareBs,
+        initialStateBase64: config.stateBase64 || '',
       });
 
       if (this.vstOpVersions.get(trackId) !== opVer) {
@@ -961,6 +1154,7 @@ class DawAudioEngine {
       }
 
       if (!res?.ok || !res.instanceId) {
+        this.pushDiagnostic('fault', `VST load failed (${config.name}): ${res?.error || 'unknown error'}`);
         return {
           ...config,
           enabled: false,
@@ -970,7 +1164,16 @@ class DawAudioEngine {
         };
       }
 
-      const params = Array.isArray(res.params) ? res.params : [];
+      if (config.stateBase64 && !res.stateRestored) {
+        await window.hexaVst.setState(res.instanceId, config.stateBase64).catch(() => {});
+      }
+
+      const freshParams = await window.hexaVst.getParams(res.instanceId).catch(() => null);
+      const params = Array.isArray(freshParams?.params) && freshParams.params.length > 0
+        ? freshParams.params
+        : Array.isArray(res.params)
+          ? res.params
+          : [];
       const session: LoadedNativeVstSession = {
         trackId,
         configKey: buildVstConfigKey(config),
@@ -985,9 +1188,21 @@ class DawAudioEngine {
 
       const ch = this.channels.get(trackId);
       if (ch) {
-        ch.vstInsert.setStreamingProfile(this.preferredBufferSize, this.safeMode);
+        ch.vstInsert.setFaultHandler((errMsg) => {
+          this.pushDiagnostic('fault', `Bypassed VST "${config.name}" after bridge fault: ${errMsg}`);
+          this.onVstSessionUpdated?.(trackId, {
+            bridgeStatus: 'error',
+            bridgeError: `Auto-bypassed after bridge timeout/fault (${errMsg})`,
+          });
+        });
+        ch.vstInsert.setStreamingProfile(hardwareBs, this.safeMode);
         ch.vstInsert.setActive(true, session.isInstrument, session.instanceId);
       }
+
+      this.pushDiagnostic(
+        'vst',
+        `Loaded "${res.name || config.name}" (${res.format || config.format}) sr=${hardwareSr}Hz bs=${hardwareBs} in=${res.numInputs ?? 2} out=${res.numOutputs ?? 2} pdc=${res.latencySamples ?? 0}`
+      );
 
       return {
         ...config,
@@ -1063,6 +1278,7 @@ class DawAudioEngine {
     if (!session || !window.hexaVst || !session.instanceId) {
       return { ok: true };
     }
+    await this.snapshotTrackVstState(trackId).catch(() => null);
     return window.hexaVst.closeEditor(session.instanceId);
   }
 
@@ -1071,6 +1287,72 @@ class DawAudioEngine {
     if (!session || !window.hexaVst || !session.instanceId) return '';
     const res = await window.hexaVst.getState(session.instanceId).catch(() => null);
     return res?.stateBase64 || '';
+  }
+
+  public async snapshotTrackVstState(
+    trackId: string
+  ): Promise<{ stateBase64: string; params?: TrackExternalVstConfig['params'] } | null> {
+    const session = this.vstSessions.get(trackId);
+    if (!session || !window.hexaVst || !session.instanceId) return null;
+    try {
+      const [stateRes, paramRes] = await Promise.all([
+        window.hexaVst.getState(session.instanceId).catch(() => null),
+        window.hexaVst.getParams(session.instanceId).catch(() => null),
+      ]);
+      const stateBase64 = stateRes?.stateBase64 || '';
+      const params =
+        Array.isArray(paramRes?.params) && paramRes.params.length > 0
+          ? paramRes.params
+          : session.params;
+      if (stateBase64) {
+        this.pushDiagnostic(
+          'state',
+          `Captured VST state track=${trackId} chars=${stateBase64.length} params=${params.length}`
+        );
+      }
+      if (this.project) {
+        const tr = this.project.tracks.find((t) => t.id === trackId);
+        if (tr?.vstPlugin) {
+          tr.vstPlugin = {
+            ...tr.vstPlugin,
+            stateBase64: stateBase64 || tr.vstPlugin.stateBase64,
+            params,
+          };
+        }
+      }
+      this.onVstSessionUpdated?.(trackId, {
+        ...(stateBase64 ? { stateBase64 } : {}),
+        params,
+      });
+      return { stateBase64, params };
+    } catch {
+      return null;
+    }
+  }
+
+  public async snapshotAllVstStates(targetProject?: ProjectData | null): Promise<number> {
+    const trackIds = Array.from(this.vstSessions.keys());
+    if (trackIds.length === 0) return 0;
+    let captured = 0;
+    const proj = targetProject ?? this.project;
+    await Promise.all(
+      trackIds.map(async (tid) => {
+        const snap = await this.snapshotTrackVstState(tid);
+        if (!snap) return;
+        if (snap.stateBase64) captured++;
+        if (proj) {
+          const tr = proj.tracks.find((t) => t.id === tid);
+          if (tr?.vstPlugin) {
+            tr.vstPlugin = {
+              ...tr.vstPlugin,
+              stateBase64: snap.stateBase64 || tr.vstPlugin.stateBase64,
+              params: snap.params ?? tr.vstPlugin.params,
+            };
+          }
+        }
+      })
+    );
+    return captured;
   }
 
   private rebuildAllTrackChannels(): void {
@@ -2181,6 +2463,7 @@ class DawAudioEngine {
   }
 
   public async listAudioDevices(requestPermission = false): Promise<AudioHardwareInfo> {
+    this.setupNativeEventListeners();
     if (requestPermission && typeof navigator.mediaDevices?.getUserMedia === 'function') {
       await this.ensureMicAccess();
     }
@@ -2269,6 +2552,13 @@ class DawAudioEngine {
             : Number.isFinite(nativeDevs.bufferSize)
               ? Number(nativeDevs.bufferSize)
               : 0;
+          this.nativeActualInputChannels = Number.isFinite(nativeDevs.actualInputChannels)
+            ? Number(nativeDevs.actualInputChannels)
+            : 0;
+          this.nativeActualOutputChannels = Number.isFinite(nativeDevs.actualOutputChannels)
+            ? Number(nativeDevs.actualOutputChannels)
+            : 0;
+          this.nativeDeviceOpen = nativeDevs.deviceOpen ?? true;
           this.nativeInputDeviceName = typeof nativeDevs.currentInput === 'string' ? nativeDevs.currentInput : '';
           this.nativeOutputDeviceName = typeof nativeDevs.currentOutput === 'string' ? nativeDevs.currentOutput : '';
           this.nativeIsExclusive = Boolean(nativeDevs.isExclusive);
@@ -2280,8 +2570,15 @@ class DawAudioEngine {
       }
     }
 
-    const activeRate = this.ctx?.sampleRate || this.preferredSampleRate || 48000;
-    const latency = this.computeRoundTripLatency(activeRate, this.preferredBufferSize, this.safeMode);
+    const hardwareActive = Boolean(this.nativeCallbackAttached && this.nativeActualSampleRate > 0);
+    const activeRate = hardwareActive
+      ? this.nativeActualSampleRate
+      : this.ctx?.sampleRate || this.preferredSampleRate || 48000;
+    const activeBufferSize =
+      hardwareActive && this.nativeActualBufferSize > 0
+        ? this.nativeActualBufferSize
+        : this.preferredBufferSize;
+    const latency = this.computeRoundTripLatency(activeRate, activeBufferSize, this.safeMode);
     const boundOutObj =
       outputs.find((d) => d.deviceId === this.selectedOutputDeviceId) ||
       outputs.find((d) => d.deviceId === 'default') ||
@@ -2296,8 +2593,14 @@ class DawAudioEngine {
         Math.round(this.nativeActualSampleRate) !== Math.round(this.preferredSampleRate)
     );
     const sampleRateMismatch = ctxRateMismatch || nativeRateMismatch;
-    if (sampleRateMismatch) {
+    const bufferSizeMismatch = Boolean(
+      this.nativeActualBufferSize > 0 &&
+        Math.round(this.nativeActualBufferSize) !== Math.round(this.preferredBufferSize)
+    );
+    if (sampleRateMismatch || bufferSizeMismatch || !this.nativeDeviceOpen) {
       this.audioClockSynced = false;
+    } else {
+      this.audioClockSynced = true;
     }
 
     const suspiciousEndpoint = /bluetooth|hands-free|a2dp|headset|hdmi|virtual|vb-cable|voicemeeter|cable input/i.test(
@@ -2315,8 +2618,8 @@ class DawAudioEngine {
     return {
       inputs,
       outputs,
-      maxInputChannels,
-      maxOutputChannels,
+      maxInputChannels: this.nativeActualInputChannels > 0 ? this.nativeActualInputChannels : maxInputChannels,
+      maxOutputChannels: this.nativeActualOutputChannels > 0 ? this.nativeActualOutputChannels : maxOutputChannels,
       supportsSinkId: this.supportsOutputSelection(),
       hasLabels,
       activeInputDeviceId: this.selectedInputDeviceId,
@@ -2324,7 +2627,7 @@ class DawAudioEngine {
       activeInputBus: this.selectedInputBus,
       activeOutputBus: this.selectedOutputBus,
       sampleRate: activeRate,
-      bufferSize: this.preferredBufferSize,
+      bufferSize: activeBufferSize,
       safeMode: this.safeMode,
       clockSource: this.clockSource,
       synced: this.audioClockSynced,
@@ -2345,9 +2648,12 @@ class DawAudioEngine {
       supportedSampleRates: this.nativeSupportedSampleRates,
       supportedBufferSizes: this.nativeSupportedBufferSizes,
       actualSampleRate: this.nativeActualSampleRate || activeRate,
-      actualBufferSize: this.nativeActualBufferSize || this.preferredBufferSize,
+      actualBufferSize: this.nativeActualBufferSize || activeBufferSize,
       requestedSampleRate: this.preferredSampleRate,
       requestedBufferSize: this.preferredBufferSize,
+      actualInputChannels: this.nativeActualInputChannels,
+      actualOutputChannels: this.nativeActualOutputChannels,
+      deviceOpen: this.nativeDeviceOpen,
       nativeInputDevice: this.nativeInputDeviceName || undefined,
       nativeOutputDevice: this.nativeOutputDeviceName || undefined,
       boundOutputLabel,
@@ -2357,6 +2663,7 @@ class DawAudioEngine {
       pluginPdcSamples: latency.pluginPdcSamples,
       pluginPdcMs: latency.pluginPdcMs,
       sampleRateMismatch,
+      bufferSizeMismatch,
       outputQueueWarning,
     };
   }
@@ -2585,21 +2892,38 @@ class DawAudioEngine {
           else if (Number.isFinite(res.sampleRate)) this.nativeActualSampleRate = Number(res.sampleRate);
           if (Number.isFinite(res.actualBufferSize)) this.nativeActualBufferSize = Number(res.actualBufferSize);
           else if (Number.isFinite(res.bufferSize)) this.nativeActualBufferSize = Number(res.bufferSize);
+          if (Number.isFinite(res.actualInputChannels)) this.nativeActualInputChannels = Number(res.actualInputChannels);
+          if (Number.isFinite(res.actualOutputChannels)) this.nativeActualOutputChannels = Number(res.actualOutputChannels);
+          if (typeof res.deviceOpen === 'boolean') this.nativeDeviceOpen = res.deviceOpen;
           if (typeof res.currentInput === 'string') this.nativeInputDeviceName = res.currentInput;
           if (typeof res.currentOutput === 'string') this.nativeOutputDeviceName = res.currentOutput;
           this.nativeIsExclusive = Boolean(res.isExclusive);
           this.nativeIsSharedMode = Boolean(res.isSharedMode);
           this.nativeCallbackAttached = Boolean(res.callbackAttached);
+          this.pushDiagnostic(
+            'audio',
+            `RE-SYNC: driver="${this.activeDriverName || this.preferredDriverType}" requested=${this.preferredSampleRate}Hz/${this.preferredBufferSize}smp actual=${this.nativeActualSampleRate || 0}Hz/${this.nativeActualBufferSize || 0}smp open=${this.nativeDeviceOpen}`
+          );
         } else if (res?.error) {
           message = res.error;
+          this.pushDiagnostic('fault', `RE-SYNC error: ${res.error}`);
         }
       } catch {
         // ignore native device error when running without native host
       }
     }
 
-    const rateChanged = Boolean(this.ctx && Math.round(this.ctx.sampleRate) !== Math.round(this.preferredSampleRate));
-    const bufferChanged = Boolean(this.ctx && this.lastAppliedBufferSize !== this.preferredBufferSize);
+    const effectiveHardwareRate =
+      this.nativeCallbackAttached && this.nativeActualSampleRate > 0
+        ? this.nativeActualSampleRate
+        : this.preferredSampleRate;
+    const effectiveHardwareBuffer =
+      this.nativeCallbackAttached && this.nativeActualBufferSize > 0
+        ? this.nativeActualBufferSize
+        : this.preferredBufferSize;
+
+    const rateChanged = Boolean(this.ctx && Math.round(this.ctx.sampleRate) !== Math.round(effectiveHardwareRate));
+    const bufferChanged = Boolean(this.ctx && this.lastAppliedBufferSize !== effectiveHardwareBuffer);
     const safeModeChanged = Boolean(this.ctx && this.lastAppliedSafeMode !== this.safeMode);
     const driverChanged = Boolean(this.ctx && this.lastAppliedDriverType !== this.preferredDriverType);
     const hadActiveMic = Boolean(this.micStream);
@@ -2614,21 +2938,36 @@ class DawAudioEngine {
           void this.ensureMicAccess();
         }
       }
-    } else {
-      this.audioClockSynced = true;
-      if (hadActiveMic) {
-        this.releaseMicStream();
-        void this.ensureMicAccess();
-      }
+    } else if (hadActiveMic) {
+      this.releaseMicStream();
+      void this.ensureMicAccess();
     }
 
-    const activeRate = this.ctx?.sampleRate || this.preferredSampleRate;
-    const latency = this.computeRoundTripLatency(activeRate, this.preferredBufferSize, this.safeMode);
+    const srMismatch = Boolean(
+      this.nativeActualSampleRate > 0 &&
+        Math.round(this.nativeActualSampleRate) !== Math.round(this.preferredSampleRate)
+    );
+    const bsMismatch = Boolean(
+      this.nativeActualBufferSize > 0 &&
+        Math.round(this.nativeActualBufferSize) !== Math.round(this.preferredBufferSize)
+    );
+    this.audioClockSynced = !srMismatch && !bsMismatch && this.nativeDeviceOpen;
+
+    const activeRate =
+      this.nativeCallbackAttached && this.nativeActualSampleRate > 0
+        ? this.nativeActualSampleRate
+        : this.ctx?.sampleRate || this.preferredSampleRate;
+    const activeBuffer =
+      this.nativeCallbackAttached && this.nativeActualBufferSize > 0
+        ? this.nativeActualBufferSize
+        : this.preferredBufferSize;
+    const latency = this.computeRoundTripLatency(activeRate, activeBuffer, this.safeMode);
+    void this.notifyHardwareSubscribers();
     return {
       ok: true,
       synced: this.audioClockSynced,
       sampleRate: activeRate,
-      bufferSize: this.preferredBufferSize,
+      bufferSize: activeBuffer,
       roundTripLatencyMs: latency.ms,
       roundTripLatencySamples: latency.samples,
       message,
@@ -2636,6 +2975,10 @@ class DawAudioEngine {
   }
 
   private async recreateAudioContextAtPreferredRate(): Promise<void> {
+    // Capture every loaded VST's binary state chunk BEFORE tearing down the Web Audio context
+    // or unloading plugin instances so tweaks made inside native VST GUIs survive RE-SYNC cleanly.
+    await this.snapshotAllVstStates(this.project).catch(() => 0);
+
     this.channels.forEach((ch) => disconnectTrackChannel(ch));
     this.channels.clear();
 
