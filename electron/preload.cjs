@@ -70,6 +70,7 @@ contextBridge.exposeInMainWorld('hexaVst', {
   listAudioDevices: () => ipcRenderer.invoke('hexa-vst:list-audio-devices'),
   listMidiDevices: () => ipcRenderer.invoke('hexa-vst:list-midi-devices'),
   setAudioDevice: (opts) => ipcRenderer.invoke('hexa-vst:set-audio-device', opts),
+  openAudioControlPanel: () => ipcRenderer.invoke('hexa-vst:open-audio-control-panel'),
 });
 
 contextBridge.exposeInMainWorld('hexaUpdater', {

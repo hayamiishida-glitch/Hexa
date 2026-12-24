@@ -62,7 +62,18 @@ jobs:
         continue-on-error: true
         run: |
           New-Item -ItemType Directory -Force -Path "native-host/dist" | Out-Null
-          cmake -S native-host -B native-host/build-win -A x64
+          $cmakeArgs = @("-S", "native-host", "-B", "native-host/build-win", "-A", "x64")
+          if ($env:ASIO_SDK_PATH -and (Test-Path "$($env:ASIO_SDK_PATH)/common/iasiodrv.h")) {
+            $cmakeArgs += "-DHEXA_ASIO_SDK_PATH=$($env:ASIO_SDK_PATH)"
+            Write-Host "Building HexaNativeHost with Steinberg ASIO SDK at $env:ASIO_SDK_PATH"
+          } elseif (Test-Path "native-host/third_party/asiosdk/common/iasiodrv.h") {
+            $cmakeArgs += "-DHEXA_ASIO_SDK_PATH=$PWD/native-host/third_party/asiosdk"
+            Write-Host "Building HexaNativeHost with bundled Steinberg ASIO SDK"
+          } else {
+            $cmakeArgs += "-DHEXA_FETCH_ASIO_SDK=ON"
+            Write-Host "Fetching Steinberg ASIO SDK 2.3.4 automatically for HexaNativeHost"
+          }
+          cmake @cmakeArgs
           cmake --build native-host/build-win --config Release --parallel
           if (Test-Path "native-host/dist/Hexa Native Host.exe") {
             & "native-host/dist/Hexa Native Host.exe" --self-test

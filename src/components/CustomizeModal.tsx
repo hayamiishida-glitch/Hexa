@@ -594,6 +594,109 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                 </div>
               )}
 
+              {/* Audio Driver / ASIO */}
+              {(() => {
+                const selectedDriver = prefs.audioDriverType || 'auto';
+                const driverOptions = hwInfo?.driverTypes ?? [];
+                const installedAsio = hwInfo?.installedAsioDrivers ?? [];
+                const hasAsioType = driverOptions.some((d) => d.type.toLowerCase() === 'asio');
+                return (
+                  <div
+                    className="p-3 rounded-lg border space-y-2.5"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        <Activity size={13} style={{ color: 'var(--accent)' }} />
+                        <span>Audio Driver (ASIO / Native)</span>
+                      </div>
+                      {hwInfo?.hasControlPanel && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const res = await audioEngine.openAudioControlPanel();
+                            if (!res.ok && res.error) {
+                              setHwMessage(res.error);
+                            } else {
+                              setHwMessage(null);
+                              const fresh = await audioEngine.listAudioDevices(false);
+                              setHwInfo(fresh);
+                            }
+                          }}
+                          className="px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          Open Control Panel
+                        </button>
+                      )}
+                    </div>
+
+                    <label className="block space-y-1">
+                      <span className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                        Driver Protocol
+                      </span>
+                      <select
+                        aria-label="Audio Driver Protocol"
+                        value={selectedDriver}
+                        onChange={async (e) => {
+                          const nextDriver = e.target.value;
+                          onChange({ audioDriverType: nextDriver });
+                          setStreamSyncing(true);
+                          setHwMessage(null);
+                          try {
+                            const res = await audioEngine.applyStreamingSettings({
+                              driverType: nextDriver,
+                              sampleRate: prefs.audioSampleRate || hwInfo?.sampleRate || 48000,
+                              bufferSize: prefs.audioBufferSize || hwInfo?.bufferSize || 256,
+                              safeMode: prefs.audioSafeMode ?? false,
+                            });
+                            setStreamSynced(res.synced);
+                            if (res.message) setHwMessage(res.message);
+                            const fresh = await audioEngine.listAudioDevices(false);
+                            setHwInfo(fresh);
+                          } finally {
+                            setStreamSyncing(false);
+                          }
+                        }}
+                        className="w-full rounded-md border px-2.5 py-1.5 text-[12px] outline-none cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--bg-sunken)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        <option value="auto">System Default (Low-Latency Auto)</option>
+                        {driverOptions.map((d) => (
+                          <option key={d.type} value={d.type}>
+                            {d.type}
+                          </option>
+                        ))}
+                        {!hasAsioType && installedAsio.length > 0 && (
+                          <option value="ASIO" disabled>
+                            ASIO (SDK required in native build)
+                          </option>
+                        )}
+                      </select>
+                    </label>
+
+                    {installedAsio.length > 0 && (
+                      <div className="text-[10.5px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                        Detected ASIO drivers: <span className="font-mono" style={{ color: 'var(--text-secondary)' }}>{installedAsio.join(', ')}</span>
+                        {!hwInfo?.asioCompiled && (
+                          <span>
+                            {' '}— this build was compiled without Steinberg ASIO SDK headers (set ASIO_SDK_PATH when building HexaNativeHost to enable direct ASIO).
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Input Hardware & Bus */}
               <div
                 className="p-3 rounded-lg border space-y-3"
@@ -733,12 +836,31 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
               {/* Streaming Settings */}
               {(() => {
                 const sampleRate = prefs.audioSampleRate || hwInfo?.sampleRate || 48000;
-                const bufferSize = prefs.audioBufferSize || hwInfo?.bufferSize || 512;
-                const safeMode = prefs.audioSafeMode ?? true;
+                const bufferSize = prefs.audioBufferSize || hwInfo?.bufferSize || 256;
+                const driverType = prefs.audioDriverType || 'auto';
+                const safeMode = prefs.audioSafeMode ?? false;
                 const clockSource = prefs.audioClockSource || 'usb-internal';
                 const inCh = prefs.audioInputChannels || Math.min(2, hwInfo?.maxInputChannels ?? 2) || 2;
                 const outCh = prefs.audioOutputChannels || Math.min(2, hwInfo?.maxOutputChannels ?? 2) || 2;
                 const latency = audioEngine.computeRoundTripLatency(sampleRate, bufferSize, safeMode);
+
+                const availableSampleRates = Array.from(
+                  new Set([
+                    ...(hwInfo?.supportedSampleRates && hwInfo.supportedSampleRates.length > 0
+                      ? hwInfo.supportedSampleRates
+                      : [44100, 48000, 88200, 96000, 192000]),
+                    sampleRate,
+                  ])
+                ).sort((a, b) => a - b);
+
+                const availableBufferSizes = Array.from(
+                  new Set([
+                    ...(hwInfo?.supportedBufferSizes && hwInfo.supportedBufferSizes.length > 0
+                      ? hwInfo.supportedBufferSizes
+                      : [64, 128, 256, 512, 1024, 2048]),
+                    bufferSize,
+                  ])
+                ).sort((a, b) => a - b);
 
                 const updateStreaming = async (patch: Partial<WorkspacePreferences>) => {
                   onChange(patch);
@@ -748,6 +870,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                     const res = await audioEngine.applyStreamingSettings({
                       sampleRate: patch.audioSampleRate ?? sampleRate,
                       bufferSize: patch.audioBufferSize ?? bufferSize,
+                      driverType: patch.audioDriverType ?? driverType,
                       safeMode: patch.audioSafeMode ?? safeMode,
                       clockSource: patch.audioClockSource ?? clockSource,
                       inputChannels: patch.audioInputChannels ?? inCh,
@@ -798,7 +921,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                                 color: 'var(--text-primary)',
                               }}
                             >
-                              {[44100, 48000, 88200, 96000, 192000].map((sr) => (
+                              {availableSampleRates.map((sr) => (
                                 <option key={sr} value={sr}>
                                   {sr}
                                 </option>
@@ -821,7 +944,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                                 color: 'var(--text-primary)',
                               }}
                             >
-                              {[64, 128, 256, 512, 1024, 2048].map((bs) => (
+                              {availableBufferSizes.map((bs) => (
                                 <option key={bs} value={bs}>
                                   {bs}
                                 </option>
@@ -936,8 +1059,20 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                         <span style={{ color: 'var(--text-secondary)' }}>Round-Trip Latency:</span>
                         <span className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
-                          {latency.ms.toFixed(1)}ms - ({latency.samples} samples)
+                          {latency.ms.toFixed(1)}ms ({latency.samples} samples)
                         </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                        {latency.hardwareMs > 0 && (
+                          <span>Driver I/O: {latency.hardwareMs.toFixed(1)}ms</span>
+                        )}
+                        {(latency.baseMs > 0 || latency.outputMs > 0) && (
+                          <span>
+                            Engine: {latency.baseMs.toFixed(1)}ms base + {latency.outputMs.toFixed(1)}ms out
+                          </span>
+                        )}
+                        <span>VST Bridge: {latency.vstMs.toFixed(1)}ms</span>
                       </div>
 
                       <div className="flex items-center justify-between gap-3 pt-0.5">

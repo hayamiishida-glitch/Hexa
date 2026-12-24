@@ -21,12 +21,12 @@ import {
 import { ensureReverseWorklet, resolveReverseWindowMs } from './reverseProcessor';
 import {
   buildVstConfigKey,
+  computeVstBridgeProfile,
   ensureVstBridgeWorklet,
   isVstBridgeWorkletReady,
   LoadedNativeVstSession,
   queryVstBridgeStatus,
   renderExternalVstOfflineBuffer,
-  VST_BRIDGE_BLOCK_FRAMES,
   VstBridgeStatusSnapshot,
 } from './vstPluginNode';
 import { BUILTIN_SAMPLE_SPECS } from '../utils/builtinSamples';
@@ -118,7 +118,18 @@ export interface AudioHardwareInfo {
   synced: boolean;
   roundTripLatencyMs: number;
   roundTripLatencySamples: number;
+  baseLatencyMs?: number;
+  outputLatencyMs?: number;
+  hardwareLatencyMs?: number;
+  vstBufferLatencyMs?: number;
   driverName?: string;
+  driverType?: string;
+  driverTypes?: Array<{ type: string; inputs: string[]; outputs: string[] }>;
+  asioCompiled?: boolean;
+  installedAsioDrivers?: string[];
+  hasControlPanel?: boolean;
+  supportedSampleRates?: number[];
+  supportedBufferSizes?: number[];
 }
 
 export interface LiveMeterFrame {
@@ -221,12 +232,26 @@ class DawAudioEngine {
   private selectedOutputBus = 'out-1-2';
   private detectedInputChannels = 2;
   private preferredSampleRate = 48000;
-  private preferredBufferSize = 512;
-  private safeMode = true;
+  private preferredBufferSize = 256;
+  private safeMode = false;
+  private preferredDriverType = 'auto';
+  private lastAppliedBufferSize = 256;
+  private lastAppliedSafeMode = false;
+  private lastAppliedDriverType = 'auto';
   private clockSource = 'usb-internal';
   private preferredInputChannels = 2;
   private preferredOutputChannels = 2;
   private audioClockSynced = true;
+  private nativeDriverTypes: Array<{ type: string; inputs: string[]; outputs: string[] }> = [];
+  private nativeAsioCompiled = false;
+  private nativeInstalledAsioDrivers: string[] = [];
+  private nativeHasControlPanel = false;
+  private nativeSupportedSampleRates: number[] = [];
+  private nativeSupportedBufferSizes: number[] = [];
+  private nativeInputLatencySamples = 0;
+  private nativeOutputLatencySamples = 0;
+  private nativeRoundTripLatencyMs = 0;
+  private activeDriverName: string | undefined;
   private micMonitorGain: GainNode | null = null;
   private micBuf = new Float32Array(new ArrayBuffer(1024 * 4));
   private mediaRecorder: MediaRecorder | null = null;
@@ -244,20 +269,33 @@ class DawAudioEngine {
   public ensureContext(): AudioContext {
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const latencyHint: AudioContextLatencyCategory = this.safeMode ? 'playback' : 'interactive';
+      const targetLatencySec = Math.max(
+        0.002,
+        Math.min(0.15, (this.preferredBufferSize * (this.safeMode ? 2 : 1)) / Math.max(8000, this.preferredSampleRate))
+      );
       try {
         this.ctx = new AudioCtx({
           sampleRate: this.preferredSampleRate,
-          latencyHint,
+          latencyHint: targetLatencySec,
         });
       } catch {
         try {
-          this.ctx = new AudioCtx({ latencyHint });
+          this.ctx = new AudioCtx({ latencyHint: targetLatencySec });
         } catch {
-          this.ctx = new AudioCtx();
+          try {
+            this.ctx = new AudioCtx({ latencyHint: this.safeMode ? 'balanced' : 'interactive' });
+          } catch {
+            this.ctx = new AudioCtx();
+          }
         }
       }
+      this.lastAppliedBufferSize = this.preferredBufferSize;
+      this.lastAppliedSafeMode = this.safeMode;
+      this.lastAppliedDriverType = this.preferredDriverType;
       this.audioClockSynced = true;
+      if (this.selectedOutputDeviceId && this.selectedOutputDeviceId !== 'default') {
+        void this.applyOutputDevice(this.selectedOutputDeviceId);
+      }
       Promise.all([ensureReverseWorklet(this.ctx), ensureVstBridgeWorklet(this.ctx)]).then(
         ([revOk, vstOk]) => {
           if ((revOk || vstOk) && this.project) {
@@ -679,11 +717,12 @@ class DawAudioEngine {
 
   private async warmupVstInstance(instanceId: number, bpm = 120): Promise<void> {
     if (!window.hexaVst || !instanceId) return;
-    const silent = new Float32Array(VST_BRIDGE_BLOCK_FRAMES);
+    const blockSize = computeVstBridgeProfile(this.preferredBufferSize, this.safeMode).blockSize;
+    const silent = new Float32Array(blockSize);
     await window.hexaVst
       .processBlock({
         instanceId,
-        numFrames: VST_BRIDGE_BLOCK_FRAMES,
+        numFrames: blockSize,
         midi: [],
         samplePos: 0,
         bpm,
@@ -703,13 +742,14 @@ class DawAudioEngine {
 
     const sr = ctx.sampleRate || 48000;
     const key = buildVstConfigKey(vst);
+    const blockSize = computeVstBridgeProfile(this.preferredBufferSize, this.safeMode).blockSize;
 
     try {
       const res = await window.hexaVst.loadPlugin({
         path: vst.filePath,
         format: vst.format,
         sampleRate: sr,
-        blockSize: VST_BRIDGE_BLOCK_FRAMES,
+        blockSize,
       });
 
       if (this.vstOpVersions.get(trackId) !== opVer) {
@@ -823,11 +863,12 @@ class DawAudioEngine {
         };
       }
 
+      const blockSize = computeVstBridgeProfile(this.preferredBufferSize, this.safeMode).blockSize;
       const res = await window.hexaVst.loadPlugin({
         path: config.filePath,
         format: config.format,
         sampleRate: ctx.sampleRate || 48000,
-        blockSize: VST_BRIDGE_BLOCK_FRAMES,
+        blockSize,
       });
 
       if (this.vstOpVersions.get(trackId) !== opVer) {
@@ -2054,12 +2095,32 @@ class DawAudioEngine {
       }
     }
 
-    let driverName: string | undefined;
     if (window.hexaVst?.listAudioDevices) {
       try {
         const nativeDevs = await window.hexaVst.listAudioDevices();
-        if (nativeDevs?.ok && nativeDevs.currentType) {
-          driverName = nativeDevs.currentType;
+        if (nativeDevs?.ok) {
+          this.activeDriverName = nativeDevs.currentType || this.activeDriverName;
+          this.nativeDriverTypes = Array.isArray(nativeDevs.deviceTypes) ? nativeDevs.deviceTypes : [];
+          this.nativeAsioCompiled = Boolean(nativeDevs.asioCompiled);
+          this.nativeInstalledAsioDrivers = Array.isArray(nativeDevs.installedAsioDrivers)
+            ? nativeDevs.installedAsioDrivers
+            : [];
+          this.nativeHasControlPanel = Boolean(nativeDevs.hasControlPanel);
+          this.nativeSupportedSampleRates = Array.isArray(nativeDevs.sampleRates)
+            ? nativeDevs.sampleRates.filter((r) => Number.isFinite(r) && r >= 8000)
+            : [];
+          this.nativeSupportedBufferSizes = Array.isArray(nativeDevs.bufferSizes)
+            ? nativeDevs.bufferSizes.filter((b) => Number.isFinite(b) && b >= 16)
+            : [];
+          this.nativeInputLatencySamples = Number.isFinite(nativeDevs.inputLatencySamples)
+            ? Number(nativeDevs.inputLatencySamples)
+            : 0;
+          this.nativeOutputLatencySamples = Number.isFinite(nativeDevs.outputLatencySamples)
+            ? Number(nativeDevs.outputLatencySamples)
+            : 0;
+          this.nativeRoundTripLatencyMs = Number.isFinite(nativeDevs.roundTripLatencyMs)
+            ? Number(nativeDevs.roundTripLatencyMs)
+            : 0;
         }
       } catch {
         // ignore native device query errors
@@ -2087,22 +2148,91 @@ class DawAudioEngine {
       synced: this.audioClockSynced,
       roundTripLatencyMs: latency.ms,
       roundTripLatencySamples: latency.samples,
-      driverName,
+      baseLatencyMs: latency.baseMs,
+      outputLatencyMs: latency.outputMs,
+      hardwareLatencyMs: latency.hardwareMs,
+      vstBufferLatencyMs: latency.vstMs,
+      driverName: this.activeDriverName,
+      driverType: this.preferredDriverType,
+      driverTypes: this.nativeDriverTypes,
+      asioCompiled: this.nativeAsioCompiled,
+      installedAsioDrivers: this.nativeInstalledAsioDrivers,
+      hasControlPanel: this.nativeHasControlPanel,
+      supportedSampleRates: this.nativeSupportedSampleRates,
+      supportedBufferSizes: this.nativeSupportedBufferSizes,
     };
+  }
+
+  public async openAudioControlPanel(): Promise<{ ok: boolean; error?: string }> {
+    if (!window.hexaVst?.openAudioControlPanel) {
+      return { ok: false, error: 'Driver control panels require the Hexa desktop app.' };
+    }
+    try {
+      const res = await window.hexaVst.openAudioControlPanel();
+      if (res?.ok) {
+        await this.listAudioDevices().catch(() => {});
+      }
+      return res;
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Could not open control panel.' };
+    }
   }
 
   public computeRoundTripLatency(
     sampleRate = this.ctx?.sampleRate || this.preferredSampleRate,
     bufferSize = this.preferredBufferSize,
     safeMode = this.safeMode
-  ): { ms: number; samples: number } {
+  ): {
+    ms: number;
+    samples: number;
+    baseMs: number;
+    outputMs: number;
+    hardwareMs: number;
+    vstMs: number;
+  } {
     const sr = Math.max(8000, sampleRate || 48000);
-    const bs = Math.max(64, Math.min(4096, bufferSize || 512));
-    const safeGuard = safeMode ? Math.max(384, Math.round(bs * 0.75)) : 0;
-    const converterPad = 24;
-    const samples = Math.max(64, Math.round(bs * 2 + converterPad + safeGuard));
-    const ms = Math.round(((samples / sr) * 1000) * 10) / 10;
-    return { ms, samples };
+    const bs = Math.max(32, Math.min(4096, bufferSize || 256));
+    const vstProfile = computeVstBridgeProfile(bs, safeMode);
+    const vstMs = Math.round(((vstProfile.prefillFrames / sr) * 1000) * 10) / 10;
+
+    let baseMs = 0;
+    let outputMs = 0;
+    if (this.ctx) {
+      const rawBase = (this.ctx as AudioContext & { baseLatency?: number }).baseLatency;
+      const rawOut = (this.ctx as AudioContext & { outputLatency?: number }).outputLatency;
+      if (typeof rawBase === 'number' && Number.isFinite(rawBase) && rawBase > 0) {
+        baseMs = Math.round(rawBase * 1000 * 10) / 10;
+      }
+      if (typeof rawOut === 'number' && Number.isFinite(rawOut) && rawOut > 0) {
+        outputMs = Math.round(rawOut * 1000 * 10) / 10;
+      }
+    }
+
+    const hardwareSamples = this.nativeInputLatencySamples + this.nativeOutputLatencySamples;
+    const hardwareMs =
+      this.nativeRoundTripLatencyMs > 0
+        ? Math.round(this.nativeRoundTripLatencyMs * 10) / 10
+        : hardwareSamples > 0
+          ? Math.round(((hardwareSamples / sr) * 1000) * 10) / 10
+          : 0;
+
+    const usesAsio =
+      this.preferredDriverType.toLowerCase() === 'asio' ||
+      (this.activeDriverName?.toLowerCase() === 'asio' && hardwareMs > 0);
+
+    let totalMs: number;
+    if (usesAsio && hardwareMs > 0) {
+      totalMs = Math.round(hardwareMs * 10) / 10;
+    } else if (baseMs > 0 || outputMs > 0) {
+      totalMs = Math.round((baseMs + outputMs) * 10) / 10;
+    } else {
+      const safeGuard = safeMode ? Math.round(bs * 0.75) : 0;
+      const estSamples = bs * 2 + 24 + safeGuard;
+      totalMs = Math.round(((estSamples / sr) * 1000) * 10) / 10;
+    }
+
+    const samples = Math.max(32, Math.round((totalMs / 1000) * sr));
+    return { ms: totalMs, samples, baseMs, outputMs, hardwareMs, vstMs };
   }
 
   public setAudioPreferences(opts: {
@@ -2113,6 +2243,7 @@ class DawAudioEngine {
     sampleRate?: number;
     bufferSize?: number;
     safeMode?: boolean;
+    driverType?: string;
     clockSource?: string;
     inputChannels?: number;
     outputChannels?: number;
@@ -2126,11 +2257,14 @@ class DawAudioEngine {
     if (opts.sampleRate !== undefined && opts.sampleRate >= 8000) {
       this.preferredSampleRate = opts.sampleRate;
     }
-    if (opts.bufferSize !== undefined && opts.bufferSize >= 64) {
+    if (opts.bufferSize !== undefined && opts.bufferSize >= 32) {
       this.preferredBufferSize = opts.bufferSize;
     }
     if (opts.safeMode !== undefined) {
       this.safeMode = Boolean(opts.safeMode);
+    }
+    if (opts.driverType !== undefined) {
+      this.preferredDriverType = opts.driverType || 'auto';
     }
     if (opts.clockSource !== undefined) {
       this.clockSource = opts.clockSource || 'usb-internal';
@@ -2168,6 +2302,9 @@ class DawAudioEngine {
     sampleRate?: number;
     bufferSize?: number;
     safeMode?: boolean;
+    driverType?: string;
+    inputDeviceId?: string;
+    outputDeviceId?: string;
     clockSource?: string;
     inputChannels?: number;
     outputChannels?: number;
@@ -2182,26 +2319,55 @@ class DawAudioEngine {
   }> {
     this.setAudioPreferences(opts);
 
+    let message: string | undefined;
+
     if (window.hexaVst?.setAudioDevice) {
-      await window.hexaVst
-        .setAudioDevice({
+      try {
+        const res = await window.hexaVst.setAudioDevice({
+          deviceType: this.preferredDriverType !== 'auto' ? this.preferredDriverType : undefined,
           sampleRate: this.preferredSampleRate,
           bufferSize: this.preferredBufferSize,
-        })
-        .catch(() => {});
+          inputChannels: this.preferredInputChannels,
+          outputChannels: this.preferredOutputChannels,
+        });
+        if (res?.ok) {
+          if (res.currentType) this.activeDriverName = res.currentType;
+          if (Array.isArray(res.sampleRates)) this.nativeSupportedSampleRates = res.sampleRates;
+          if (Array.isArray(res.bufferSizes)) this.nativeSupportedBufferSizes = res.bufferSizes;
+          if (typeof res.hasControlPanel === 'boolean') this.nativeHasControlPanel = res.hasControlPanel;
+          if (Number.isFinite(res.inputLatencySamples)) this.nativeInputLatencySamples = Number(res.inputLatencySamples);
+          if (Number.isFinite(res.outputLatencySamples)) this.nativeOutputLatencySamples = Number(res.outputLatencySamples);
+          if (Number.isFinite(res.roundTripLatencyMs)) this.nativeRoundTripLatencyMs = Number(res.roundTripLatencyMs);
+        } else if (res?.error) {
+          message = res.error;
+        }
+      } catch {
+        // ignore native device error when running without native host
+      }
     }
 
-    let message: string | undefined;
     const rateChanged = Boolean(this.ctx && Math.round(this.ctx.sampleRate) !== Math.round(this.preferredSampleRate));
-    if (rateChanged) {
+    const bufferChanged = Boolean(this.ctx && this.lastAppliedBufferSize !== this.preferredBufferSize);
+    const safeModeChanged = Boolean(this.ctx && this.lastAppliedSafeMode !== this.safeMode);
+    const driverChanged = Boolean(this.ctx && this.lastAppliedDriverType !== this.preferredDriverType);
+    const hadActiveMic = Boolean(this.micStream);
+
+    if (rateChanged || bufferChanged || safeModeChanged || driverChanged) {
       if (this.isPlaying || this.isRecording) {
         this.audioClockSynced = false;
-        message = 'Stop playback to switch active engine sample rate.';
+        message = 'Stop playback to apply new audio engine latency settings.';
       } else {
         await this.recreateAudioContextAtPreferredRate();
+        if (hadActiveMic) {
+          void this.ensureMicAccess();
+        }
       }
     } else {
       this.audioClockSynced = true;
+      if (hadActiveMic) {
+        this.releaseMicStream();
+        void this.ensureMicAccess();
+      }
     }
 
     const activeRate = this.ctx?.sampleRate || this.preferredSampleRate;
@@ -2329,10 +2495,17 @@ class DawAudioEngine {
     if (!navigator.mediaDevices?.getUserMedia) return false;
     try {
       const ctx = this.ensureContext();
-      const baseAudio: MediaTrackConstraints = {
+      const targetLatencySec = Math.max(
+        0.002,
+        Math.min(0.1, this.preferredBufferSize / Math.max(8000, this.preferredSampleRate))
+      );
+      const baseAudio: MediaTrackConstraints & { latency?: ConstrainDouble } = {
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false,
+        latency: { ideal: targetLatencySec },
+        sampleRate: { ideal: this.preferredSampleRate },
+        channelCount: { ideal: Math.max(1, Math.min(8, this.preferredInputChannels)) },
       };
       const constraints: MediaTrackConstraints =
         this.selectedInputDeviceId && this.selectedInputDeviceId !== 'default'
@@ -2342,8 +2515,14 @@ class DawAudioEngine {
       try {
         this.micStream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
       } catch {
-        // Fallback to system default input if previously saved device is unplugged
-        this.micStream = await navigator.mediaDevices.getUserMedia({ audio: baseAudio });
+        // Fallback to system default input if previously saved device is unplugged or rejects ideal hints
+        this.micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+        });
       }
 
       const track = this.micStream.getAudioTracks()[0];

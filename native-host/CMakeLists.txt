@@ -48,10 +48,35 @@ if(HEXA_ENABLE_VST2 AND EXISTS "${HEXA_VST2_SDK_PATH}")
     target_include_directories(HexaNativeHost PRIVATE "${HEXA_VST2_SDK_PATH}")
 endif()
 
+option(HEXA_FETCH_ASIO_SDK "Automatically fetch Steinberg ASIO SDK 2.3.4 (GPLv3 / Proprietary dual license) on Windows when no local path is provided" ON)
+
 set(HEXA_ASIO_DEF 0)
-if(WIN32 AND EXISTS "${HEXA_ASIO_SDK_PATH}/common/iasiodrv.h")
+set(HEXA_RESOLVED_ASIO_PATH "${HEXA_ASIO_SDK_PATH}")
+if(NOT HEXA_RESOLVED_ASIO_PATH AND DEFINED ENV{ASIO_SDK_PATH})
+    set(HEXA_RESOLVED_ASIO_PATH "$ENV{ASIO_SDK_PATH}")
+endif()
+if(NOT HEXA_RESOLVED_ASIO_PATH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/asiosdk/common/iasiodrv.h")
+    set(HEXA_RESOLVED_ASIO_PATH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/asiosdk")
+endif()
+if(WIN32 AND NOT (HEXA_RESOLVED_ASIO_PATH AND EXISTS "${HEXA_RESOLVED_ASIO_PATH}/common/iasiodrv.h") AND HEXA_FETCH_ASIO_SDK)
+    message(STATUS "HexaNativeHost: Fetching Steinberg ASIO SDK 2.3.4 (github.com/audiosdk/asio)...")
+    FetchContent_Declare(
+        asiosdk
+        GIT_REPOSITORY https://github.com/audiosdk/asio.git
+        GIT_TAG 496a0765b8bb9c26f764f22f9a9712a937177db2
+    )
+    FetchContent_MakeAvailable(asiosdk)
+    FetchContent_GetProperties(asiosdk)
+    if(asiosdk_SOURCE_DIR AND EXISTS "${asiosdk_SOURCE_DIR}/common/iasiodrv.h")
+        set(HEXA_RESOLVED_ASIO_PATH "${asiosdk_SOURCE_DIR}")
+    endif()
+endif()
+if(WIN32 AND HEXA_RESOLVED_ASIO_PATH AND EXISTS "${HEXA_RESOLVED_ASIO_PATH}/common/iasiodrv.h")
     set(HEXA_ASIO_DEF 1)
-    target_include_directories(HexaNativeHost PRIVATE "${HEXA_ASIO_SDK_PATH}/common")
+    target_include_directories(HexaNativeHost PRIVATE "${HEXA_RESOLVED_ASIO_PATH}/common")
+    message(STATUS "HexaNativeHost: Steinberg ASIO SDK enabled (${HEXA_RESOLVED_ASIO_PATH})")
+elseif(WIN32)
+    message(STATUS "HexaNativeHost: Steinberg ASIO SDK not provided (JUCE_ASIO=0; WASAPI + DirectSound enabled)")
 endif()
 
 target_compile_definitions(HexaNativeHost PRIVATE

@@ -119,6 +119,7 @@ public:
     nlohmann::json listAudioDevices();
     nlohmann::json listMidiDevices();
     nlohmann::json setAudioDevice(const nlohmann::json& opts);
+    nlohmann::json openAudioControlPanel();
 
     bool runSelfTest(std::string& summaryOut);
 

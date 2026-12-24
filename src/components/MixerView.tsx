@@ -106,6 +106,12 @@ export const MixerView: React.FC<MixerViewProps> = ({
     <div className="flex h-full overflow-hidden select-none">
       {/* Scrollable Track Channel Strips */}
       <div className="flex-1 min-w-0 flex overflow-x-auto overflow-y-hidden p-2.5 gap-2">
+        {project.tracks.length === 0 && (
+          <div className="flex-1 flex flex-col items-center justify-center text-center p-6 text-xs text-[var(--text-muted)] gap-2 select-none">
+            <p className="font-medium text-[var(--text-secondary)]">No Track Strips</p>
+            <p className="text-[11px] max-w-[200px]">Add audio or instrument tracks to mix your session.</p>
+          </div>
+        )}
         {project.tracks.map((track) => {
           const isSelected = track.id === selectedTrackId;
           const channelMode = track.channelMode ?? (track.type === 'audio' ? 'mono' : 'stereo');

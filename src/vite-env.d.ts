@@ -289,9 +289,53 @@ interface HexaVstBridge {
   getState: (instanceId: number) => Promise<{ ok: boolean; stateBase64?: string; error?: string }>;
   setState: (instanceId: number, stateBase64: string) => Promise<{ ok: boolean; error?: string }>;
   scanNativePlugins?: (folders?: string[]) => Promise<{ ok: boolean; plugins: unknown[]; error?: string }>;
-  listAudioDevices?: () => Promise<{ ok: boolean; currentType?: string; currentInput?: string; currentOutput?: string; sampleRate?: number; bufferSize?: number; deviceTypes?: Array<{ type: string; inputs: string[]; outputs: string[] }>; midiInputs?: Array<{ name: string; id: string }>; error?: string }>;
+  listAudioDevices?: () => Promise<{
+    ok: boolean;
+    currentType?: string;
+    currentInput?: string;
+    currentOutput?: string;
+    sampleRate?: number;
+    bufferSize?: number;
+    sampleRates?: number[];
+    bufferSizes?: number[];
+    hasControlPanel?: boolean;
+    inputLatencySamples?: number;
+    outputLatencySamples?: number;
+    roundTripLatencyMs?: number;
+    asioCompiled?: boolean;
+    installedAsioDrivers?: string[];
+    deviceTypes?: Array<{ type: string; inputs: string[]; outputs: string[] }>;
+    midiInputs?: Array<{ name: string; id: string }>;
+    error?: string;
+  }>;
   listMidiDevices?: () => Promise<{ ok: boolean; inputs?: Array<{ name: string; id: string; direction: string }>; outputs?: Array<{ name: string; id: string; direction: string }>; error?: string }>;
-  setAudioDevice?: (opts: { deviceType?: string; inputDevice?: string; outputDevice?: string; sampleRate?: number; bufferSize?: number }) => Promise<{ ok: boolean; error?: string }>;
+  setAudioDevice?: (opts: {
+    deviceType?: string;
+    inputDevice?: string;
+    outputDevice?: string;
+    sampleRate?: number;
+    bufferSize?: number;
+    inputChannels?: number;
+    outputChannels?: number;
+  }) => Promise<{
+    ok: boolean;
+    currentType?: string;
+    currentInput?: string;
+    currentOutput?: string;
+    sampleRate?: number;
+    bufferSize?: number;
+    sampleRates?: number[];
+    bufferSizes?: number[];
+    hasControlPanel?: boolean;
+    inputLatencySamples?: number;
+    outputLatencySamples?: number;
+    roundTripLatencyMs?: number;
+    asioCompiled?: boolean;
+    installedAsioDrivers?: string[];
+    deviceTypes?: Array<{ type: string; inputs: string[]; outputs: string[] }>;
+    error?: string;
+  }>;
+  openAudioControlPanel?: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 interface HexaInstalledPack {

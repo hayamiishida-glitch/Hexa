@@ -3,8 +3,38 @@ import { beatsToSeconds } from '../utils/music';
 import { evaluateMidiClipAutomation, MIDI_CLIP_AUTOMATION_META } from '../utils/theory';
 
 const VST_WORKLET_PROCESSOR_NAME = 'hexa-vst-bridge-processor';
-export const VST_BRIDGE_BLOCK_FRAMES = 1024;
+export const VST_BRIDGE_BLOCK_FRAMES = 256;
 const BLOCK_FRAMES = VST_BRIDGE_BLOCK_FRAMES;
+
+export interface VstBridgeProfile {
+  blockSize: number;
+  prefillFrames: number;
+  maxQueueFrames: number;
+  trimTargetFrames: number;
+  maxQueuedBlocks: number;
+}
+
+export function computeVstBridgeProfile(bufferSize: number, safeMode: boolean): VstBridgeProfile {
+  const raw = Math.max(64, Math.min(2048, Math.round(bufferSize || VST_BRIDGE_BLOCK_FRAMES)));
+  if (safeMode) {
+    const blockSize = Math.max(256, Math.min(2048, raw));
+    return {
+      blockSize,
+      prefillFrames: Math.min(8192, blockSize * 2),
+      maxQueueFrames: Math.min(12288, blockSize * 6),
+      trimTargetFrames: Math.min(8192, blockSize * 3),
+      maxQueuedBlocks: 6,
+    };
+  }
+  const blockSize = Math.max(128, Math.min(1024, raw));
+  return {
+    blockSize,
+    prefillFrames: blockSize,
+    maxQueueFrames: Math.min(8192, blockSize * 4),
+    trimTargetFrames: Math.min(4096, blockSize * 2),
+    maxQueuedBlocks: 3,
+  };
+}
 
 const VST_WORKLET_CODE = `
 class HexaVstBridgeProcessor extends AudioWorkletProcessor {
@@ -18,9 +48,9 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
     this.inCount = 0;
 
     this.outCap = 16384;
-    this.prefillFrames = 1536;
-    this.maxQueueFrames = 8192;
-    this.trimTargetFrames = 3072;
+    this.prefillFrames = ${BLOCK_FRAMES};
+    this.maxQueueFrames = ${BLOCK_FRAMES * 4};
+    this.trimTargetFrames = ${BLOCK_FRAMES * 2};
     this.outRingL = new Float32Array(this.outCap);
     this.outRingR = new Float32Array(this.outCap);
     this.outRead = 0;
@@ -63,8 +93,27 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
         return;
       }
       if (msg.type === 'profile') {
+        if (typeof msg.blockSize === 'number' && Number.isFinite(msg.blockSize)) {
+          const nextBlock = Math.max(64, Math.min(2048, Math.round(msg.blockSize)));
+          if (nextBlock !== this.blockSize) {
+            this.blockSize = nextBlock;
+            this.inBufL = new Float32Array(this.blockSize);
+            this.inBufR = new Float32Array(this.blockSize);
+            this.inCount = 0;
+            this.outRead = 0;
+            this.outWrite = 0;
+            this.outAvail = 0;
+            this.buffering = true;
+          }
+        }
         if (typeof msg.prefillFrames === 'number' && Number.isFinite(msg.prefillFrames)) {
-          this.prefillFrames = Math.max(512, Math.min(4096, Math.round(msg.prefillFrames)));
+          this.prefillFrames = Math.max(64, Math.min(this.outCap - 256, Math.round(msg.prefillFrames)));
+        }
+        if (typeof msg.maxQueueFrames === 'number' && Number.isFinite(msg.maxQueueFrames)) {
+          this.maxQueueFrames = Math.max(this.prefillFrames + 128, Math.min(this.outCap, Math.round(msg.maxQueueFrames)));
+        }
+        if (typeof msg.trimTargetFrames === 'number' && Number.isFinite(msg.trimTargetFrames)) {
+          this.trimTargetFrames = Math.max(this.prefillFrames, Math.min(this.maxQueueFrames, Math.round(msg.trimTargetFrames)));
         }
         return;
       }
@@ -281,6 +330,7 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
   let currentInstanceId: number | null = null;
   let processingChain = Promise.resolve();
   let queuedCount = 0;
+  let maxQueuedBlocks = 3;
   let samplePos = 0;
   let bpm = 120;
   let isPlaying = false;
@@ -308,8 +358,8 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
         const left: Float32Array = msg.left;
         const right: Float32Array = msg.right;
 
-        // Allow up to 8 queued blocks (~170ms headroom) so transient IPC jitter never drops audio
-        if (queuedCount >= 8) {
+        // Cap queued blocks dynamically based on low-latency vs safe mode profile
+        if (queuedCount >= maxQueuedBlocks) {
           return;
         }
         queuedCount++;
@@ -396,12 +446,16 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
       isPlaying = nextPlaying;
     },
     setStreamingProfile(bufferSize, safeMode) {
+      const profile = computeVstBridgeProfile(bufferSize, safeMode);
+      maxQueuedBlocks = profile.maxQueuedBlocks;
       if (!workletNode) return;
-      const clamped = Math.max(64, Math.min(2048, Math.round(bufferSize || 512)));
-      const prefillFrames = safeMode
-        ? Math.max(1536, Math.min(4096, Math.round(clamped * 2.5)))
-        : Math.max(512, Math.min(2048, clamped * 2));
-      workletNode.port.postMessage({ type: 'profile', prefillFrames });
+      workletNode.port.postMessage({
+        type: 'profile',
+        blockSize: profile.blockSize,
+        prefillFrames: profile.prefillFrames,
+        maxQueueFrames: profile.maxQueueFrames,
+        trimTargetFrames: profile.trimTargetFrames,
+      });
     },
     disconnect() {
       active = false;

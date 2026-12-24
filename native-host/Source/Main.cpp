@@ -181,10 +181,11 @@ private:
                     return;
                 }
 
-                // Commands that mutate AudioProcessorGraph or open native HWNDs MUST run on JUCE Message Thread
+                // Commands that mutate AudioProcessorGraph, COM/ASIO devices, or native HWNDs MUST run on JUCE Message Thread
                 const bool needsMessageThread =
                     (cmd == "load" || cmd == "unload" || cmd == "open_editor" || cmd == "close_editor" ||
-                     cmd == "scan" || cmd == "set_audio_device" || cmd == "get_state" || cmd == "set_state");
+                     cmd == "scan" || cmd == "list_audio_devices" || cmd == "set_audio_device" ||
+                     cmd == "open_audio_control_panel" || cmd == "get_state" || cmd == "set_state");
 
                 if (needsMessageThread) {
                     juce::MessageManager::callAsync([this, reqId, cmd, req]() {
@@ -302,6 +303,9 @@ private:
             }
             if (cmd == "set_audio_device") {
                 return engine_->setAudioDevice(req);
+            }
+            if (cmd == "open_audio_control_panel") {
+                return engine_->openAudioControlPanel();
             }
             return { { "ok", false }, { "error", "Unknown command: " + cmd } };
         } catch (const std::exception& e) {

@@ -595,6 +595,7 @@ export default function App() {
       outputBus: prefs.audioOutputBus,
       sampleRate: prefs.audioSampleRate,
       bufferSize: prefs.audioBufferSize,
+      driverType: prefs.audioDriverType,
       safeMode: prefs.audioSafeMode,
       clockSource: prefs.audioClockSource,
       inputChannels: prefs.audioInputChannels,
@@ -607,6 +608,7 @@ export default function App() {
     prefs.audioOutputBus,
     prefs.audioSampleRate,
     prefs.audioBufferSize,
+    prefs.audioDriverType,
     prefs.audioSafeMode,
     prefs.audioClockSource,
     prefs.audioInputChannels,
@@ -987,7 +989,13 @@ export default function App() {
       tracks.find((t) => t.armed) ||
       selected ||
       tracks.find((t) => t.type === 'audio') ||
-      tracks[0];
+      tracks[0] ||
+      null;
+
+    if (!targetTrack) {
+      showToast('Add a track before recording');
+      return;
+    }
 
     if (targetTrack.type === 'audio') {
       isStartingRecordRef.current = true;

@@ -14,6 +14,8 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch('enable-web-midi');
 app.commandLine.appendSwitch('use-winrt-midi-api');
 app.commandLine.appendSwitch('enable-exclusive-audio');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
 
 let mainWindow = null;
 let updater = null;
@@ -374,6 +376,7 @@ if (hasSingleInstanceLock) {
     ipcMain.handle('hexa-vst:list-audio-devices', () => vstBridgeManager.listAudioDevices());
     ipcMain.handle('hexa-vst:list-midi-devices', () => vstBridgeManager.listMidiDevices());
     ipcMain.handle('hexa-vst:set-audio-device', (_e, opts) => vstBridgeManager.setAudioDevice(opts));
+    ipcMain.handle('hexa-vst:open-audio-control-panel', () => vstBridgeManager.openAudioControlPanel());
 
     updater = createUpdater({
       getMainWindow: () => mainWindow,

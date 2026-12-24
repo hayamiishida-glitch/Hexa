@@ -4,7 +4,43 @@
 #include <cmath>
 #include <set>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace hexa {
+
+namespace {
+
+std::vector<std::string> enumerateInstalledAsioDrivers() {
+    std::vector<std::string> drivers;
+#if defined(_WIN32)
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO", 0, KEY_READ | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS) {
+        DWORD index = 0;
+        wchar_t nameBuf[256];
+        DWORD nameLen = 256;
+        while (RegEnumKeyExW(hKey, index, nameBuf, &nameLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            const juce::String jName(nameBuf, static_cast<size_t>(nameLen));
+            const std::string sName = jName.toStdString();
+            if (!sName.empty()) {
+                drivers.push_back(sName);
+            }
+            index++;
+            nameLen = 256;
+        }
+        RegCloseKey(hKey);
+    }
+    std::sort(drivers.begin(), drivers.end());
+    drivers.erase(std::unique(drivers.begin(), drivers.end()), drivers.end());
+#endif
+    return drivers;
+}
+
+} // namespace
 
 // ============================================================================
 // PluginEditorWindow (Native VST3 / VST2 / AU Window on JUCE Message Thread)
@@ -63,7 +99,7 @@ bool AudioHostEngine::initializeAudio(std::string& errorOut) {
     // never concurrently on a hardware audio thread. Avoid probing/closing WASAPI at startup so
     // it never collides with Web Audio's output stream; device enumeration runs on demand.
     sampleRate_ = 48000.0;
-    blockSize_ = 1024;
+    blockSize_ = 256;
     audioInitialized_ = true;
     return true;
 }
@@ -641,6 +677,45 @@ nlohmann::json AudioHostEngine::listAudioDevices() {
     }
 
     auto setup = deviceManager_.getAudioDeviceSetup();
+    auto* activeDev = deviceManager_.getCurrentAudioDevice();
+
+    nlohmann::json sampleRates = nlohmann::json::array();
+    nlohmann::json bufferSizes = nlohmann::json::array();
+    bool hasControlPanel = false;
+    int inputLatencySamples = 0;
+    int outputLatencySamples = 0;
+    double activeSampleRate = setup.sampleRate > 0.0 ? setup.sampleRate : sampleRate_;
+    int activeBufferSize = setup.bufferSize > 0 ? setup.bufferSize : blockSize_;
+
+    if (activeDev != nullptr) {
+        activeSampleRate = activeDev->getCurrentSampleRate();
+        activeBufferSize = activeDev->getCurrentBufferSizeSamples();
+        hasControlPanel = activeDev->hasControlPanel();
+        inputLatencySamples = activeDev->getInputLatencyInSamples();
+        outputLatencySamples = activeDev->getOutputLatencyInSamples();
+        for (const double sr : activeDev->getAvailableSampleRates()) {
+            sampleRates.push_back(sr);
+        }
+        for (const int bs : activeDev->getAvailableBufferSizes()) {
+            bufferSizes.push_back(bs);
+        }
+    }
+
+    const double roundTripLatencyMs = activeSampleRate > 0.0
+        ? (static_cast<double>(inputLatencySamples + outputLatencySamples) / activeSampleRate) * 1000.0
+        : 0.0;
+
+    nlohmann::json installedAsio = nlohmann::json::array();
+    for (const auto& d : enumerateInstalledAsioDrivers()) {
+        installedAsio.push_back(d);
+    }
+
+#if defined(JUCE_ASIO) && JUCE_ASIO
+    const bool asioCompiled = true;
+#else
+    const bool asioCompiled = false;
+#endif
+
     nlohmann::json midiInputs = nlohmann::json::array();
     for (const auto& dev : juce::MidiInput::getAvailableDevices()) {
         midiInputs.push_back({
@@ -654,8 +729,16 @@ nlohmann::json AudioHostEngine::listAudioDevices() {
         { "currentType", deviceManager_.getCurrentAudioDeviceType().toStdString() },
         { "currentInput", setup.inputDeviceName.toStdString() },
         { "currentOutput", setup.outputDeviceName.toStdString() },
-        { "sampleRate", setup.sampleRate },
-        { "bufferSize", setup.bufferSize },
+        { "sampleRate", activeSampleRate },
+        { "bufferSize", activeBufferSize },
+        { "sampleRates", sampleRates },
+        { "bufferSizes", bufferSizes },
+        { "hasControlPanel", hasControlPanel },
+        { "inputLatencySamples", inputLatencySamples },
+        { "outputLatencySamples", outputLatencySamples },
+        { "roundTripLatencyMs", roundTripLatencyMs },
+        { "asioCompiled", asioCompiled },
+        { "installedAsioDrivers", installedAsio },
         { "deviceTypes", types },
         { "midiInputs", midiInputs }
     };
@@ -686,10 +769,16 @@ nlohmann::json AudioHostEngine::listMidiDevices() {
 }
 
 nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
+    juce::String requestedType;
     if (opts.contains("deviceType") && opts["deviceType"].is_string()) {
-        deviceManager_.setCurrentAudioDeviceType(
-            juce::String::fromUTF8(opts["deviceType"].get<std::string>().c_str()), true);
+        requestedType = juce::String::fromUTF8(opts["deviceType"].get<std::string>().c_str());
+        if (requestedType.isNotEmpty() && requestedType != "auto") {
+            deviceManager_.setCurrentAudioDeviceType(requestedType, true);
+        }
     }
+
+    const juce::String activeType = deviceManager_.getCurrentAudioDeviceType();
+    const bool isAsio = activeType.equalsIgnoreCase("ASIO");
 
     auto setup = deviceManager_.getAudioDeviceSetup();
     if (opts.contains("inputDevice") && opts["inputDevice"].is_string()) {
@@ -698,11 +787,39 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
     if (opts.contains("outputDevice") && opts["outputDevice"].is_string()) {
         setup.outputDeviceName = juce::String::fromUTF8(opts["outputDevice"].get<std::string>().c_str());
     }
+    // ASIO drivers require matching input and output device names when both are specified.
+    if (isAsio) {
+        if (setup.outputDeviceName.isNotEmpty() && setup.inputDeviceName != setup.outputDeviceName) {
+            setup.inputDeviceName = setup.outputDeviceName;
+        } else if (setup.inputDeviceName.isNotEmpty() && setup.outputDeviceName.isEmpty()) {
+            setup.outputDeviceName = setup.inputDeviceName;
+        }
+    }
     if (opts.contains("sampleRate") && opts["sampleRate"].is_number()) {
-        setup.sampleRate = opts["sampleRate"].get<double>();
+        const double sr = opts["sampleRate"].get<double>();
+        if (sr >= 8000.0 && sr <= 384000.0) {
+            setup.sampleRate = sr;
+        }
     }
     if (opts.contains("bufferSize") && opts["bufferSize"].is_number_integer()) {
-        setup.bufferSize = opts["bufferSize"].get<int>();
+        const int bs = opts["bufferSize"].get<int>();
+        if (bs >= 16 && bs <= 8192) {
+            setup.bufferSize = bs;
+        }
+    }
+    if (opts.contains("inputChannels") && opts["inputChannels"].is_number_integer()) {
+        const int inCount = std::clamp(opts["inputChannels"].get<int>(), 0, 64);
+        setup.useDefaultInputChannels = false;
+        setup.inputChannels.clear();
+        if (inCount > 0) {
+            setup.inputChannels.setRange(0, inCount, true);
+        }
+    }
+    if (opts.contains("outputChannels") && opts["outputChannels"].is_number_integer()) {
+        const int outCount = std::clamp(opts["outputChannels"].get<int>(), 1, 64);
+        setup.useDefaultOutputChannels = false;
+        setup.outputChannels.clear();
+        setup.outputChannels.setRange(0, outCount, true);
     }
 
     const juce::String err = deviceManager_.setAudioDeviceSetup(setup, true);
@@ -710,12 +827,53 @@ nlohmann::json AudioHostEngine::setAudioDevice(const nlohmann::json& opts) {
         return { { "ok", false }, { "error", err.toStdString() } };
     }
 
+    double newSr = sampleRate_;
+    int newBs = blockSize_;
     if (auto* dev = deviceManager_.getCurrentAudioDevice()) {
-        sampleRate_ = dev->getCurrentSampleRate();
-        blockSize_ = dev->getCurrentBufferSizeSamples();
+        newSr = dev->getCurrentSampleRate();
+        newBs = dev->getCurrentBufferSizeSamples();
+    }
+
+    const bool changed = std::abs(newSr - sampleRate_) > 0.5 || newBs != blockSize_;
+    sampleRate_ = newSr;
+    blockSize_ = newBs;
+
+    if (changed) {
+        std::vector<std::shared_ptr<HostedPluginEntry>> entries;
+        {
+            std::lock_guard<std::mutex> lock(engineMutex_);
+            entries.reserve(instances_.size());
+            for (const auto& kv : instances_) {
+                if (kv.second) entries.push_back(kv.second);
+            }
+        }
+        for (const auto& entry : entries) {
+            std::lock_guard<std::mutex> procLock(entry->processMutex);
+            if (entry->processor) {
+                entry->processor->releaseResources();
+                entry->processor->prepareToPlay(sampleRate_, blockSize_);
+                entry->preparedSampleRate = sampleRate_;
+                entry->preparedBlockSize = blockSize_;
+            }
+        }
     }
 
     return listAudioDevices();
+}
+
+nlohmann::json AudioHostEngine::openAudioControlPanel() {
+    auto* dev = deviceManager_.getCurrentAudioDevice();
+    if (dev == nullptr) {
+        return { { "ok", false }, { "error", "No active audio device." } };
+    }
+    if (!dev->hasControlPanel()) {
+        return { { "ok", false }, { "error", "Active audio driver does not provide a control panel." } };
+    }
+    const bool opened = dev->showControlPanel();
+    if (!opened) {
+        return { { "ok", false }, { "error", "Audio driver failed to open its control panel." } };
+    }
+    return { { "ok", true } };
 }
 
 bool AudioHostEngine::runSelfTest(std::string& summaryOut) {

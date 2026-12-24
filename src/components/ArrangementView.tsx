@@ -2871,7 +2871,16 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               onDrop={(e) => handleFileDropOnTarget(e, null, playheadBeat)}
               className="flex-1 min-h-[56px]"
               title="Click empty space to deselect track, or drop an audio/MIDI file here to create a new track"
-            />
+            >
+              {visibleTracks.length === 0 && (
+                <div className="flex flex-col items-center justify-center p-6 text-center text-xs text-[var(--text-muted)] gap-2 select-none">
+                  <p className="font-medium text-[var(--text-secondary)]">No tracks yet</p>
+                  <p className="text-[10px] max-w-[150px] opacity-75">
+                    Click + above or drop an audio / MIDI file here to start.
+                  </p>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -2950,7 +2959,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                 }}
               >
                 {/* Track Lanes */}
-                <div className="relative">
+                <div className="relative" style={{ minHeight: visibleTracks.length === 0 ? 220 : undefined }}>
               {/* Background Vertical Grid Lines (follows active snap mode & visibility preference) */}
               {prefs.showWaveformGrid && (prefs.gridLineOpacity ?? 1) > 0 && (() => {
                 const barPx = beatsPerBar * pxPerBeat;
@@ -2989,6 +2998,19 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                   />
                 );
               })()}
+
+              {visibleTracks.length === 0 && (
+                <div
+                  className="flex flex-col items-center justify-center h-44 border border-dashed rounded-lg m-6 text-center text-[var(--text-muted)] gap-2 select-none pointer-events-none"
+                  style={{ borderColor: 'var(--border-subtle)', width: Math.min(timelineWidth - 48, 560) }}
+                >
+                  <Music2 size={24} className="opacity-40" />
+                  <p className="text-xs font-medium text-[var(--text-secondary)]">Drop Audio or MIDI Files Here</p>
+                  <p className="text-[11px] opacity-75">
+                    Drop audio (.wav, .mp3) or MIDI (.mid) anywhere to automatically create a track
+                  </p>
+                </div>
+              )}
 
               {/* Lanes & Clips */}
               {visibleTracks.map((track) => {

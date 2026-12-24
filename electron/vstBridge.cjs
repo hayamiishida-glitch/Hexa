@@ -1026,6 +1026,18 @@ function createVstBridgeManager() {
       }
     },
 
+    async openAudioControlPanel() {
+      refreshClients();
+      if (!juceClient) {
+        return { ok: false, error: 'Audio device engine is not installed.' };
+      }
+      try {
+        return await juceClient.send('open_audio_control_panel', {}, 15000);
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+      }
+    },
+
     async listMidiDevices() {
       refreshClients();
       if (!juceClient) {
