@@ -58,6 +58,7 @@ const requiredFiles = [
   'electron/preload.cjs',
   'electron/updater.cjs',
   'electron/vstBridge.cjs',
+  'electron/soundbanks.cjs',
   'electron/icons/icon.ico',
   'electron/icons/icon.png',
   'electron/installer.nsh',
@@ -71,13 +72,22 @@ const requiredFiles = [
   'native-host/Source/Main.cpp',
   'native-host/Source/AudioHostEngine.h',
   'native-host/Source/AudioHostEngine.cpp',
+  'native-launcher/CMakeLists.txt',
+  'native-launcher/Source/Launcher.rc',
+  'native-launcher/Source/LauncherCore.hpp',
+  'native-launcher/Source/Main.cpp',
+  'native-launcher/generated_manifest.hpp',
   'native/asio-driver/README.md',
+  'mirrors.json',
   'public/logo.png',
   'public/favicon.ico',
   'electron-builder.yml',
   'LICENSE',
   'scripts/resolve-release-version.mjs',
   'scripts/fetch-flexasio.mjs',
+  'scripts/fetch-runtime-deps.mjs',
+  'scripts/fetch-soundbanks.mjs',
+  'scripts/build-release-manifest.mjs',
   'dist/index.html',
 ];
 for (const file of requiredFiles) {
@@ -277,6 +287,7 @@ if (exists('electron/main.cjs')) {
     ['hexa-updater:check', 'GitHub Releases update check IPC handler registered'],
     ['scheduleStartupCheck', 'Automatic startup update check scheduled'],
     ['hexa-vst:load', 'Native C++ VST host IPC handlers registered'],
+    ['hexa-soundbanks:list', 'Offline SoundBank manager IPC handlers registered'],
   ];
   for (const [token, desc] of requiredTokens) {
     if (mainCjs.includes(token)) {
@@ -298,6 +309,11 @@ if (exists('electron/preload.cjs')) {
     pass('Preload script exposes window.hexaVst C++ bridge with matching method names');
   } else {
     fail('electron/preload.cjs missing window.hexaVst loadPlugin/unloadPlugin/processBlock methods');
+  }
+  if (preloadCjs.includes('hexaSoundBanks') && preloadCjs.includes('hexa-soundbanks:download-core')) {
+    pass('Preload script exposes window.hexaSoundBanks bridge');
+  } else {
+    fail('electron/preload.cjs missing window.hexaSoundBanks bridge');
   }
 }
 

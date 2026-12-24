@@ -7,6 +7,7 @@ const { createStorageManager } = require('./storage.cjs');
 const { createPluginManager } = require('./plugins.cjs');
 const { createVstBridgeManager } = require('./vstBridge.cjs');
 const { createPackManager } = require('./packManager.cjs');
+const { createSoundBankManager } = require('./soundbanks.cjs');
 
 app.setName('Hexa');
 // Allow Web Audio playback and previews without gesture blocks in the desktop app.
@@ -38,6 +39,7 @@ let storageManager = null;
 let pluginManager = null;
 let vstBridgeManager = null;
 let packManager = null;
+let soundBankManager = null;
 let allowForceClose = false;
 let powerSaveBlockerId = null;
 const isMac = process.platform === 'darwin';
@@ -373,6 +375,15 @@ if (hasSingleInstanceLock) {
     ipcMain.handle('hexa-packs:download', (_event, url, packName) => packManager.downloadPackFromUrl(url, packName));
     ipcMain.handle('hexa-packs:cancel', () => packManager.cancelDownload());
     ipcMain.handle('hexa-packs:import-local', () => packManager.importLocalPackZip());
+
+    soundBankManager = createSoundBankManager({ storageManager, getMainWindow: () => mainWindow });
+    ipcMain.handle('hexa-soundbanks:list', () => soundBankManager.listSoundBanks());
+    ipcMain.handle('hexa-soundbanks:download-core', (_event, customUrl) =>
+      soundBankManager.downloadCorePack(customUrl)
+    );
+    ipcMain.handle('hexa-soundbanks:cancel', () => soundBankManager.cancelDownload());
+    ipcMain.handle('hexa-soundbanks:import', () => soundBankManager.importLocalFile());
+    ipcMain.handle('hexa-soundbanks:open-folder', () => soundBankManager.openFolder());
 
     pluginManager = createPluginManager();
     ipcMain.handle('hexa-plugins:get-state', () => pluginManager.getState());

@@ -16,7 +16,10 @@
     "lint": "tsc --noEmit",
     "verify": "node scripts/verify-app.mjs",
     "fetch:asio": "node scripts/fetch-flexasio.mjs",
-    "dist:win": "npm run fetch:asio && npm run build && npm run verify && electron-builder --win nsis --x64 --publish never"
+    "fetch:deps": "node scripts/fetch-runtime-deps.mjs",
+    "fetch:soundbanks": "node scripts/fetch-soundbanks.mjs",
+    "manifest:build": "node scripts/build-release-manifest.mjs",
+    "dist:win": "npm run fetch:deps && npm run build && npm run verify && electron-builder --win nsis --x64 --publish never"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.3.2",

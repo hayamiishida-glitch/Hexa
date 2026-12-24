@@ -2,19 +2,46 @@ const { app, shell } = require('electron');
 const crypto = require('crypto');
 const fs = require('fs');
 const https = require('https');
+const net = require('net');
 const path = require('path');
 
 const ALLOWED_HOSTS = new Set([
   'api.github.com',
   'github.com',
+  'raw.githubusercontent.com',
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
   'github-releases.githubusercontent.com',
+  'huggingface.co',
+  'cdn-lfs.huggingface.co',
+  'cdn-lfs-us-1.huggingface.co',
+  'cas-bridge.xethub.hf.co',
 ]);
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const USER_AGENT = `Hexa/${app.getVersion()} (${process.platform}; ${process.arch})`;
 const MAX_REDIRECTS = 5;
+
+function isPrivateOrLoopbackIp(ip) {
+  const version = net.isIP(ip);
+  if (version === 4) {
+    const parts = ip.split('.').map(Number);
+    if (parts[0] === 0 || parts[0] === 10 || parts[0] === 127) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] >= 224) return true;
+    return false;
+  }
+  if (version === 6) {
+    const norm = ip.toLowerCase();
+    if (norm === '::1' || norm === '::') return true;
+    if (norm.startsWith('fc') || norm.startsWith('fd') || norm.startsWith('fe80')) return true;
+    if (norm.startsWith('::ffff:')) return isPrivateOrLoopbackIp(norm.slice(7));
+    return false;
+  }
+  return false;
+}
 
 function parseSemver(raw) {
   if (typeof raw !== 'string') return null;
@@ -62,7 +89,7 @@ function compareSemver(aRaw, bRaw) {
   return 0;
 }
 
-function validateAllowedUrl(urlString) {
+function validateAllowedUrl(urlString, { allowCustomPublicHttps = false } = {}) {
   let parsed;
   try {
     parsed = new URL(urlString);
@@ -72,7 +99,18 @@ function validateAllowedUrl(urlString) {
   if (parsed.protocol !== 'https:') {
     throw new Error('Only HTTPS update URLs are allowed');
   }
-  if (!ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) {
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    isPrivateOrLoopbackIp(host)
+  ) {
+    throw new Error(`Disallowed local/private update host: ${parsed.hostname}`);
+  }
+  if (!allowCustomPublicHttps && !ALLOWED_HOSTS.has(host)) {
     throw new Error(`Disallowed update host: ${parsed.hostname}`);
   }
   return parsed;
@@ -89,11 +127,11 @@ function normalizeRepo(input) {
   return REPO_PATTERN.test(trimmed) ? trimmed : '';
 }
 
-function httpsGetText(urlString, redirects = 0) {
+function httpsGetText(urlString, redirects = 0, opts = {}) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
-      parsed = validateAllowedUrl(urlString);
+      parsed = validateAllowedUrl(urlString, opts);
     } catch (err) {
       reject(err);
       return;
@@ -105,7 +143,7 @@ function httpsGetText(urlString, redirects = 0) {
         path: `${parsed.pathname}${parsed.search}`,
         headers: {
           'User-Agent': USER_AGENT,
-          Accept: 'application/vnd.github+json',
+          Accept: 'application/vnd.github+json, application/json',
         },
         timeout: 15000,
       },
@@ -118,12 +156,12 @@ function httpsGetText(urlString, redirects = 0) {
             return;
           }
           const nextUrl = new URL(res.headers.location, parsed).toString();
-          resolve(httpsGetText(nextUrl, redirects + 1));
+          resolve(httpsGetText(nextUrl, redirects + 1, opts));
           return;
         }
         if (code < 200 || code >= 300) {
           res.resume();
-          reject(new Error(`GitHub returned HTTP ${code}`));
+          reject(new Error(`Update endpoint returned HTTP ${code}`));
           return;
         }
         const chunks = [];
@@ -139,11 +177,11 @@ function httpsGetText(urlString, redirects = 0) {
   });
 }
 
-function downloadFileWithProgress(urlString, destPath, onProgress, redirects = 0) {
+function downloadFileWithProgress(urlString, destPath, onProgress, redirects = 0, opts = {}) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
-      parsed = validateAllowedUrl(urlString);
+      parsed = validateAllowedUrl(urlString, opts);
     } catch (err) {
       reject(err);
       return;
@@ -168,7 +206,7 @@ function downloadFileWithProgress(urlString, destPath, onProgress, redirects = 0
             return;
           }
           const nextUrl = new URL(res.headers.location, parsed).toString();
-          resolve(downloadFileWithProgress(nextUrl, destPath, onProgress, redirects + 1));
+          resolve(downloadFileWithProgress(nextUrl, destPath, onProgress, redirects + 1, opts));
           return;
         }
         if (code < 200 || code >= 300) {
@@ -318,6 +356,8 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
     platform: process.platform,
     arch: process.arch,
     githubRepo: '',
+    mirrorManifestUrl: '',
+    activeMirrorLabel: '',
     autoCheck: true,
     lastCheckedAt: null,
     error: null,
@@ -326,17 +366,42 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
   let downloadInFlight = false;
   let selectedAsset = null;
   let checksumAsset = null;
+  let manifestMirrors = [];
+  let manifestExpectedSha = '';
   let startupTimer = null;
   let pollTimer = null;
+
+  function loadBundledMirrorsJson() {
+    const candidates = [
+      process.resourcesPath ? path.join(process.resourcesPath, 'mirrors.json') : '',
+      path.join(__dirname, '..', 'mirrors.json'),
+    ].filter(Boolean);
+    for (const p of candidates) {
+      try {
+        if (fs.existsSync(p)) {
+          return JSON.parse(fs.readFileSync(p, 'utf8'));
+        }
+      } catch {
+        // ignore invalid bundled mirrors.json
+      }
+    }
+    return null;
+  }
 
   function loadBundledRepo() {
     try {
       if (fs.existsSync(bundledSourcePath)) {
         const data = JSON.parse(fs.readFileSync(bundledSourcePath, 'utf8'));
-        return normalizeRepo(data.githubRepo);
+        const r = normalizeRepo(data.githubRepo);
+        if (r) return r;
       }
     } catch {
       // ignore invalid bundled file
+    }
+    const bundledMirrors = loadBundledMirrorsJson();
+    if (bundledMirrors?.githubRepo) {
+      const r = normalizeRepo(bundledMirrors.githubRepo);
+      if (r) return r;
     }
     try {
       const pkgPath = path.join(__dirname, '..', 'package.json');
@@ -362,6 +427,7 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
     }
     const repo = normalizeRepo(saved.githubRepo) || loadBundledRepo();
     state.githubRepo = repo;
+    state.mirrorManifestUrl = typeof saved.mirrorManifestUrl === 'string' ? saved.mirrorManifestUrl.trim() : '';
     state.autoCheck = saved.autoCheck !== false;
   }
 
@@ -370,7 +436,15 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
       fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
       fs.writeFileSync(
         settingsPath,
-        JSON.stringify({ githubRepo: state.githubRepo, autoCheck: state.autoCheck }, null, 2),
+        JSON.stringify(
+          {
+            githubRepo: state.githubRepo,
+            mirrorManifestUrl: state.mirrorManifestUrl,
+            autoCheck: state.autoCheck,
+          },
+          null,
+          2
+        ),
         'utf8'
       );
     } catch {
@@ -397,13 +471,85 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
 
   loadSettings();
 
+  async function checkFromMirrorManifest(manifestUrl, { allowCustomPublicHttps = false } = {}) {
+    const raw = await httpsGetText(manifestUrl, 0, { allowCustomPublicHttps });
+    const manifest = JSON.parse(raw);
+    const appPkg = manifest?.packages?.hexa_app;
+    if (!manifest || typeof manifest.version !== 'string' || !appPkg || !Array.isArray(appPkg.mirrors) || appPkg.mirrors.length === 0) {
+      throw new Error('Invalid mirrors.json manifest (missing packages.hexa_app mirrors).');
+    }
+    const latestVersion = manifest.version.trim().replace(/^v/i, '');
+    const cmp = compareSemver(latestVersion, state.currentVersion);
+    manifestMirrors = appPkg.mirrors.filter((m) => m && typeof m.url === 'string');
+    manifestExpectedSha = typeof appPkg.sha256 === 'string' ? appPkg.sha256.trim().toLowerCase() : '';
+
+    if (cmp <= 0) {
+      selectedAsset = null;
+      checksumAsset = null;
+      return patchState({
+        status: 'not-available',
+        latestVersion,
+        releaseName: `Hexa Studio v${latestVersion}`,
+        releaseNotes: manifest.updatedAt ? `Mirror updated: ${manifest.updatedAt}` : '',
+        releaseUrl: state.githubRepo ? `https://github.com/${state.githubRepo}/releases` : null,
+        assetName: null,
+        assetSize: null,
+        downloadedFilePath: null,
+        checksumVerified: false,
+        activeMirrorLabel: manifestMirrors[0]?.label || 'Mirror',
+        lastCheckedAt: new Date().toISOString(),
+        error: null,
+      });
+    }
+
+    selectedAsset = {
+      name: appPkg.fileName || `Hexa-v${latestVersion}-windows-x64-setup.exe`,
+      size: Number(appPkg.bytes || 0),
+      browser_download_url: manifestMirrors[0].url,
+      allowCustomPublicHttps,
+    };
+    checksumAsset = null;
+
+    return patchState({
+      status: 'available',
+      latestVersion,
+      releaseName: `Hexa Studio v${latestVersion}`,
+      releaseNotes: `Available via ${manifestMirrors.map((m) => m.label || 'Mirror').join(' -> ')}`,
+      releaseUrl: state.githubRepo ? `https://github.com/${state.githubRepo}/releases` : manifestUrl,
+      assetName: selectedAsset.name,
+      assetSize: selectedAsset.size || null,
+      downloadedFilePath: null,
+      checksumVerified: false,
+      activeMirrorLabel: manifestMirrors[0]?.label || 'Mirror',
+      lastCheckedAt: new Date().toISOString(),
+      error: null,
+    });
+  }
+
   async function checkForUpdates({ silent = false } = {}) {
     if (downloadInFlight || (silent && state.status === 'downloaded')) return getSnapshot();
+
+    if (state.mirrorManifestUrl) {
+      patchState({ status: 'checking', error: null, downloadPercent: 0, transferredBytes: 0, totalBytes: 0 });
+      try {
+        return await checkFromMirrorManifest(state.mirrorManifestUrl, { allowCustomPublicHttps: true });
+      } catch (err) {
+        if (silent) {
+          return patchState({ status: 'idle', lastCheckedAt: new Date().toISOString(), error: null });
+        }
+        return patchState({
+          status: 'error',
+          lastCheckedAt: new Date().toISOString(),
+          error: err?.message || 'Could not load forkable mirrors.json manifest.',
+        });
+      }
+    }
+
     const repo = state.githubRepo;
     if (!repo) {
       return patchState({
         status: silent ? 'idle' : 'unconfigured',
-        error: silent ? null : 'Set the GitHub repository (owner/repo) to check for releases.',
+        error: silent ? null : 'Set the GitHub repository (owner/repo) or a mirrors.json URL to check for releases.',
         lastCheckedAt: new Date().toISOString(),
       });
     }
@@ -424,13 +570,14 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
         throw new Error('Unexpected response from GitHub Releases API');
       }
 
-      // Only consider published releases that ship a matching installer asset for this OS.
       const published = releases.filter(
         (r) => r && !r.draft && typeof r.tag_name === 'string' && Boolean(selectAssetForPlatform(r.assets))
       );
       if (published.length === 0) {
         selectedAsset = null;
         checksumAsset = null;
+        manifestMirrors = [];
+        manifestExpectedSha = '';
         return patchState({
           status: 'not-available',
           latestVersion: state.currentVersion,
@@ -439,7 +586,6 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
         });
       }
 
-      // Pick the highest SemVer published release (includes pre-releases like v0.2.0-alpha.2).
       published.sort((a, b) => compareSemver(b.tag_name, a.tag_name));
       const latest = published[0];
       const latestVersion = latest.tag_name.trim().replace(/^v/i, '');
@@ -448,6 +594,8 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
       if (cmp <= 0) {
         selectedAsset = null;
         checksumAsset = null;
+        manifestMirrors = [];
+        manifestExpectedSha = '';
         return patchState({
           status: 'not-available',
           latestVersion,
@@ -458,6 +606,7 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
           assetSize: null,
           downloadedFilePath: null,
           checksumVerified: false,
+          activeMirrorLabel: 'GitHub Releases',
           lastCheckedAt: new Date().toISOString(),
           error: null,
         });
@@ -470,6 +619,25 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
 
       selectedAsset = asset;
       checksumAsset = sums || null;
+      manifestMirrors = [];
+      manifestExpectedSha = '';
+
+      // If GitHub release also attaches mirrors.json or bundled HF repo exists, add Hugging Face mirror option
+      const mirrorsAsset = Array.isArray(latest.assets)
+        ? latest.assets.find((a) => a && typeof a.name === 'string' && a.name === 'mirrors.json')
+        : null;
+      if (mirrorsAsset?.browser_download_url) {
+        try {
+          const mRaw = await httpsGetText(mirrorsAsset.browser_download_url);
+          const mJson = JSON.parse(mRaw);
+          if (Array.isArray(mJson?.packages?.hexa_app?.mirrors)) {
+            manifestMirrors = mJson.packages.hexa_app.mirrors;
+            manifestExpectedSha = (mJson.packages.hexa_app.sha256 || '').toLowerCase();
+          }
+        } catch {
+          // keep GitHub primary asset
+        }
+      }
 
       return patchState({
         status: 'available',
@@ -481,10 +649,22 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
         assetSize: asset ? Number(asset.size || 0) : null,
         downloadedFilePath: null,
         checksumVerified: false,
+        activeMirrorLabel: manifestMirrors[0]?.label || 'GitHub Releases',
         lastCheckedAt: new Date().toISOString(),
         error: null,
       });
     } catch (err) {
+      // Fallback automatically to Hugging Face Hub / bundled mirrors.json if GitHub API is unreachable or rate-limited
+      const bundled = loadBundledMirrorsJson();
+      const fallbackUrl = Array.isArray(bundled?.manifestUrls) ? bundled.manifestUrls[0] : '';
+      if (fallbackUrl) {
+        try {
+          return await checkFromMirrorManifest(fallbackUrl, { allowCustomPublicHttps: false });
+        } catch {
+          // fall through to original error reporting
+        }
+      }
+
       if (silent) {
         return patchState({
           status: 'idle',
@@ -495,14 +675,14 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
       return patchState({
         status: 'error',
         lastCheckedAt: new Date().toISOString(),
-        error: err?.message || 'Could not reach GitHub to check for updates.',
+        error: err?.message || 'Could not reach GitHub or mirror to check for updates.',
       });
     }
   }
 
   async function downloadUpdate() {
     if (downloadInFlight) return getSnapshot();
-    if (!selectedAsset || !selectedAsset.browser_download_url) {
+    if (!selectedAsset || (!selectedAsset.browser_download_url && manifestMirrors.length === 0)) {
       return patchState({
         status: 'error',
         error: 'No matching installer was found for this operating system.',
@@ -515,6 +695,18 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
     fs.mkdirSync(updateDir, { recursive: true });
     const destPath = path.join(updateDir, safeName);
 
+    const urlQueue = [];
+    const seen = new Set();
+    for (const m of manifestMirrors) {
+      if (m?.url && !seen.has(m.url)) {
+        seen.add(m.url);
+        urlQueue.push({ label: m.label || 'Mirror', url: m.url });
+      }
+    }
+    if (selectedAsset.browser_download_url && !seen.has(selectedAsset.browser_download_url)) {
+      urlQueue.push({ label: 'GitHub Releases', url: selectedAsset.browser_download_url });
+    }
+
     patchState({
       status: 'downloading',
       downloadPercent: 0,
@@ -525,40 +717,58 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
     });
 
     try {
-      const result = await downloadFileWithProgress(
-        selectedAsset.browser_download_url,
-        destPath,
-        ({ transferred, total, percent }) => {
-          patchState({
-            status: 'downloading',
-            transferredBytes: transferred,
-            totalBytes: total || Number(selectedAsset.size || 0),
-            downloadPercent: percent,
-          });
+      let result = null;
+      let lastErr = null;
+      const allowCustom = Boolean(selectedAsset.allowCustomPublicHttps);
+
+      for (const candidate of urlQueue) {
+        patchState({ activeMirrorLabel: candidate.label });
+        try {
+          result = await downloadFileWithProgress(
+            candidate.url,
+            destPath,
+            ({ transferred, total, percent }) => {
+              patchState({
+                status: 'downloading',
+                transferredBytes: transferred,
+                totalBytes: total || Number(selectedAsset.size || 0),
+                downloadPercent: percent,
+              });
+            },
+            0,
+            { allowCustomPublicHttps: allowCustom }
+          );
+          break;
+        } catch (err) {
+          lastErr = err;
         }
-      );
+      }
+
+      if (!result) {
+        throw lastErr || new Error('All release mirrors failed.');
+      }
 
       let checksumVerified = false;
-      if (checksumAsset && checksumAsset.browser_download_url) {
+      let expected = manifestExpectedSha || '';
+      if (!expected && checksumAsset && checksumAsset.browser_download_url) {
         try {
           const sumText = await httpsGetText(checksumAsset.browser_download_url);
-          const expected = parseChecksumForFile(sumText, safeName);
-          if (expected) {
-            if (result.sha256.toLowerCase() !== expected) {
-              try {
-                fs.unlinkSync(result.filePath);
-              } catch {
-                // ignore
-              }
-              throw new Error('Installer checksum verification failed. Please retry the download.');
-            }
-            checksumVerified = true;
-          }
-        } catch (sumErr) {
-          if (sumErr?.message?.includes('checksum verification failed')) {
-            throw sumErr;
-          }
+          expected = parseChecksumForFile(sumText, safeName) || '';
+        } catch {
+          // ignore checksum lookup failure if unavailable
         }
+      }
+
+      if (expected) {
+        if (result.sha256.toLowerCase() !== expected) {
+          try {
+            fs.unlinkSync(result.filePath);
+          } catch {
+            // ignore
+          }
+          throw new Error('Installer checksum verification failed. Please retry the download.');
+        }
+        checksumVerified = true;
       }
 
       return patchState({
@@ -645,13 +855,24 @@ function createUpdater({ getMainWindow, onBeforeQuitForUpdate }) {
     }
   }
 
-  function updateConfig({ githubRepo, autoCheck } = {}) {
+  function updateConfig({ githubRepo, mirrorManifestUrl, autoCheck } = {}) {
     if (typeof githubRepo === 'string') {
       const normalized = normalizeRepo(githubRepo);
       if (githubRepo.trim() && !normalized) {
         return { ok: false, error: 'Enter a valid GitHub repository like owner/repo.', state: getSnapshot() };
       }
       state.githubRepo = normalized;
+    }
+    if (typeof mirrorManifestUrl === 'string') {
+      const trimmedUrl = mirrorManifestUrl.trim();
+      if (trimmedUrl) {
+        try {
+          validateAllowedUrl(trimmedUrl, { allowCustomPublicHttps: true });
+        } catch (err) {
+          return { ok: false, error: err?.message || 'Enter a valid HTTPS mirrors.json URL.', state: getSnapshot() };
+        }
+      }
+      state.mirrorManifestUrl = trimmedUrl;
     }
     if (typeof autoCheck === 'boolean') {
       state.autoCheck = autoCheck;

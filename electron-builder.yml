@@ -23,6 +23,8 @@ extraResources:
     to: bin
   - from: native-host/dist
     to: bin
+  - from: mirrors.json
+    to: mirrors.json
 
 win:
   icon: electron/icons/icon.ico

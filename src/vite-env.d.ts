@@ -198,6 +198,8 @@ interface HexaUpdateState {
   platform: string;
   arch: string;
   githubRepo: string;
+  mirrorManifestUrl?: string;
+  activeMirrorLabel?: string;
   autoCheck: boolean;
   lastCheckedAt: string | null;
   error: string | null;
@@ -211,6 +213,7 @@ interface HexaUpdaterBridge {
   openReleasePage: () => Promise<{ ok: boolean }>;
   updateConfig: (cfg: {
     githubRepo?: string;
+    mirrorManifestUrl?: string;
     autoCheck?: boolean;
   }) => Promise<{ ok: boolean; error?: string; state: HexaUpdateState }>;
   onStateChange: (callback: (state: HexaUpdateState) => void) => () => void;
@@ -431,6 +434,58 @@ interface HexaPacksBridge {
   onProgress: (callback: (payload: HexaPackProgress) => void) => () => void;
 }
 
+interface HexaSoundBankEntry {
+  id: string;
+  name: string;
+  fileName: string;
+  filePath: string;
+  sizeBytes: number;
+  ext: string;
+  scope: 'system' | 'user';
+}
+
+interface HexaSoundBanksState {
+  ok: boolean;
+  userDir: string;
+  systemDir: string;
+  banks: HexaSoundBankEntry[];
+  corePack: {
+    name: string;
+    fileName: string;
+    bytes: number;
+    sha256: string;
+    mirrors: Array<{ id?: string; label?: string; url: string }>;
+  } | null;
+}
+
+interface HexaSoundBankProgress {
+  stage: 'downloading' | 'extracting' | 'done' | 'error' | 'canceled';
+  bytesDownloaded: number;
+  totalBytes: number;
+  percent: number;
+  mirrorLabel: string;
+  message: string;
+}
+
+interface HexaSoundBanksBridge {
+  list: () => Promise<HexaSoundBanksState>;
+  downloadCorePack: (customManifestUrl?: string) => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    error?: string;
+    state?: HexaSoundBanksState;
+  }>;
+  cancelDownload: () => Promise<{ ok: boolean }>;
+  importLocalFile: () => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    imported?: number;
+    state?: HexaSoundBanksState;
+  }>;
+  openFolder: () => Promise<{ ok: boolean; error?: string; path?: string }>;
+  onProgress: (callback: (payload: HexaSoundBankProgress) => void) => () => void;
+}
+
 interface Window {
   hexaWindow?: HexaWindowBridge;
   hexaUpdater?: HexaUpdaterBridge;
@@ -439,4 +494,5 @@ interface Window {
   hexaVst?: HexaVstBridge;
   hexaSystem?: HexaSystemBridge;
   hexaPacks?: HexaPacksBridge;
+  hexaSoundBanks?: HexaSoundBanksBridge;
 }

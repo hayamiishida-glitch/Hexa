@@ -17,3 +17,7 @@ coverage/
 .aistudio/
 public/assets/aistudio/
 electron/release-source.json
+native/soundbanks-cache/
+native-launcher/build*/
+native-launcher/dist/
+

@@ -122,3 +122,17 @@ contextBridge.exposeInMainWorld('hexaPacks', {
     return () => ipcRenderer.removeListener('hexa-packs:progress', listener);
   },
 });
+
+contextBridge.exposeInMainWorld('hexaSoundBanks', {
+  list: () => ipcRenderer.invoke('hexa-soundbanks:list'),
+  downloadCorePack: (customManifestUrl) => ipcRenderer.invoke('hexa-soundbanks:download-core', customManifestUrl),
+  cancelDownload: () => ipcRenderer.invoke('hexa-soundbanks:cancel'),
+  importLocalFile: () => ipcRenderer.invoke('hexa-soundbanks:import'),
+  openFolder: () => ipcRenderer.invoke('hexa-soundbanks:open-folder'),
+  onProgress: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('hexa-soundbanks:progress', listener);
+    return () => ipcRenderer.removeListener('hexa-soundbanks:progress', listener);
+  },
+});
+

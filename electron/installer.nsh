@@ -25,6 +25,18 @@
   !define HEXA_HAS_FLEXASIO 1
 !endif
 
+!ifndef HEXA_VCREDIST_EXE
+  !ifdef PROJECT_DIR
+    !define HEXA_VCREDIST_EXE "${PROJECT_DIR}\native\runtime\vc_redist.x64.exe"
+  !else
+    !define HEXA_VCREDIST_EXE "native\runtime\vc_redist.x64.exe"
+  !endif
+!endif
+
+!if /FileExists "${HEXA_VCREDIST_EXE}"
+  !define HEXA_HAS_VCREDIST 1
+!endif
+
 Var HexaAsioDialog
 Var HexaAsioInstallChk
 Var HexaAsioConfigChk
@@ -124,6 +136,16 @@ Function hexaAsioPageLeave
   ${NSD_GetState} $HexaAsioConfigChk $HexaAsioConfigEnabled
   StrCpy $HexaAsioHandled "1"
 
+  ; Ensure Microsoft VC++ 2015-2022 x64 Runtime is present before ASIO / VST hosts
+  !ifdef HEXA_HAS_VCREDIST
+    ReadRegDWORD $3 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Installed"
+    ${If} $3 != 1
+      InitPluginsDir
+      File "/oname=$PLUGINSDIR\vc_redist.x64.exe" "${HEXA_VCREDIST_EXE}"
+      ExecWait '"$PLUGINSDIR\vc_redist.x64.exe" /install /quiet /norestart' $4
+    ${EndIf}
+  !endif
+
   ${If} $HexaAsioInstallEnabled == ${BST_CHECKED}
     !ifdef HEXA_HAS_FLEXASIO
       InitPluginsDir
@@ -164,6 +186,16 @@ FunctionEnd
 !macro customInstall
   ; Handle silent (/S) auto-update installs where custom wizard pages were skipped
   ${If} $HexaAsioHandled == "0"
+    !ifdef HEXA_HAS_VCREDIST
+      ReadRegDWORD $3 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Installed"
+      ${If} $3 != 1
+        DetailPrint "Installing Microsoft VC++ 2015-2022 x64 Runtime..."
+        InitPluginsDir
+        File "/oname=$PLUGINSDIR\vc_redist.x64.exe" "${HEXA_VCREDIST_EXE}"
+        ExecWait '"$PLUGINSDIR\vc_redist.x64.exe" /install /quiet /norestart' $4
+      ${EndIf}
+    !endif
+
     ReadRegStr $1 HKLM "SOFTWARE\ASIO\FlexASIO" "CLSID"
     ${If} $1 == ""
       !ifdef HEXA_HAS_FLEXASIO

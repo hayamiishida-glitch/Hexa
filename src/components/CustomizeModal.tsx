@@ -83,6 +83,7 @@ interface CustomizeModalProps {
   onNotify?: (msg: string) => void;
   onUpdateConfig?: (cfg: {
     githubRepo?: string;
+    mirrorManifestUrl?: string;
     autoCheck?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   onChange: (patch: Partial<WorkspacePreferences>) => void;
@@ -174,9 +175,14 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   const [streamSyncing, setStreamSyncing] = useState(false);
   const [repoDraft, setRepoDraft] = useState(updateState?.githubRepo ?? '');
   const [repoFeedback, setRepoFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [mirrorDraft, setMirrorDraft] = useState(updateState?.mirrorManifestUrl ?? '');
+  const [mirrorFeedback, setMirrorFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [storageCfg, setStorageCfg] = useState<HexaStorageConfig | null>(null);
   const [storageMsg, setStorageMsg] = useState<string | null>(null);
   const [storageBusy, setStorageBusy] = useState<string | null>(null);
+  const [soundBanksState, setSoundBanksState] = useState<HexaSoundBanksState | null>(null);
+  const [sbProgress, setSbProgress] = useState<HexaSoundBankProgress | null>(null);
+  const [sbBusy, setSbBusy] = useState(false);
   const [localPluginsState, setLocalPluginsState] = useState<HexaPluginsState | null>(propPluginsState);
   const [pluginBusy, setPluginBusy] = useState(false);
   const [pluginSearch, setPluginSearch] = useState('');
@@ -219,8 +225,26 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   }, [updateState?.githubRepo]);
 
   useEffect(() => {
-    if (tab !== 'storage' || !window.hexaStorage) return;
-    window.hexaStorage.getConfig().then(setStorageCfg).catch(() => {});
+    if (updateState?.mirrorManifestUrl !== undefined) {
+      setMirrorDraft(updateState.mirrorManifestUrl);
+    }
+  }, [updateState?.mirrorManifestUrl]);
+
+  useEffect(() => {
+    if (tab !== 'storage') return;
+    if (window.hexaStorage) {
+      window.hexaStorage.getConfig().then(setStorageCfg).catch(() => {});
+    }
+    if (window.hexaSoundBanks) {
+      window.hexaSoundBanks.list().then(setSoundBanksState).catch(() => {});
+      return window.hexaSoundBanks.onProgress((p) => {
+        setSbProgress(p);
+        if (p.stage === 'done' || p.stage === 'error' || p.stage === 'canceled') {
+          setSbBusy(false);
+          window.hexaSoundBanks?.list().then(setSoundBanksState).catch(() => {});
+        }
+      });
+    }
   }, [tab]);
 
   useEffect(() => {
@@ -2407,6 +2431,157 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                       <span>Reset folders to Documents/Hexa Studio</span>
                     </button>
                   </div>
+
+                  {/* Offline Studio SoundBanks */}
+                  {window.hexaSoundBanks && (
+                    <div
+                      className="p-3 rounded-lg border space-y-2.5"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            Offline Studio SoundBanks
+                          </div>
+                          <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            FluidR3 GM (MIT) + GeneralUser GS offline SoundFonts synced from Hugging Face Hub or GitHub fallback
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-mono tabular-nums shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                          {soundBanksState ? `${soundBanksState.banks.length} bank(s)` : 'Scanning…'}
+                        </span>
+                      </div>
+
+                      {soundBanksState && soundBanksState.banks.length > 0 && (
+                        <div
+                          className="rounded border divide-y"
+                          style={{
+                            backgroundColor: 'var(--bg-sunken)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          {soundBanksState.banks.map((bank) => (
+                            <div
+                              key={bank.filePath}
+                              className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                              style={{ borderColor: 'var(--border-subtle)' }}
+                            >
+                              <div className="min-w-0 truncate">
+                                <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                                  {bank.fileName}
+                                </span>
+                                <span className="ml-2 font-mono text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                                  {bank.scope === 'system' ? 'ProgramData' : 'Documents'}
+                                </span>
+                              </div>
+                              <span className="font-mono tabular-nums shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                                {formatBytesMB(bank.sizeBytes)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {sbProgress && (sbProgress.stage === 'downloading' || sbProgress.stage === 'extracting' || sbProgress.stage === 'error') && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px] font-mono tabular-nums" style={{ color: sbProgress.stage === 'error' ? '#e09f3e' : 'var(--text-secondary)' }}>
+                            <span className="truncate">{sbProgress.message}</span>
+                            {sbProgress.stage !== 'error' && <span>{sbProgress.percent}%</span>}
+                          </div>
+                          {sbProgress.stage !== 'error' && (
+                            <div className="w-full h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--bg-sunken)' }}>
+                              <div
+                                className="h-full transition-all duration-150"
+                                style={{
+                                  width: `${Math.max(4, sbProgress.percent)}%`,
+                                  backgroundColor: 'var(--accent)',
+                                }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        {!sbBusy ? (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!window.hexaSoundBanks) return;
+                              setSbBusy(true);
+                              setSbProgress(null);
+                              const customUrl = updateState?.mirrorManifestUrl || undefined;
+                              const res = await window.hexaSoundBanks.downloadCorePack(customUrl);
+                              setSbBusy(false);
+                              if (res.ok && res.state) {
+                                setSoundBanksState(res.state);
+                                setStorageMsg('Downloaded and extracted Offline Studio SoundBanks.');
+                              } else if (!res.canceled && res.error) {
+                                setStorageMsg(res.error);
+                              }
+                            }}
+                            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-semibold cursor-pointer"
+                            style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}
+                          >
+                            <Download size={12} />
+                            <span>Download Core Pack (~175 MB)</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void window.hexaSoundBanks?.cancelDownload();
+                              setSbBusy(false);
+                            }}
+                            className="px-2.5 py-1 rounded-md border text-[11.5px] font-medium cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              borderColor: 'var(--border-strong)',
+                              color: '#f06a71',
+                            }}
+                          >
+                            Cancel Download
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={sbBusy}
+                          onClick={async () => {
+                            const res = await window.hexaSoundBanks?.importLocalFile();
+                            if (res?.ok && res.state) {
+                              setSoundBanksState(res.state);
+                              setStorageMsg(`Imported ${res.imported || 1} SoundFont file(s).`);
+                            }
+                          }}
+                          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          <Upload size={12} />
+                          <span>Import .sf2…</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void window.hexaSoundBanks?.openFolder();
+                          }}
+                          className="px-2.5 py-1 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          Open Folder
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -2643,12 +2818,13 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                             {updateState.status === 'idle' && 'Check for new Hexa releases'}
                           </span>
                         </div>
-                        <div className="text-[11px] font-mono mt-1" style={{ color: 'var(--text-muted)' }}>
+                        <div className="text-[11px] font-mono mt-1 tabular-nums" style={{ color: 'var(--text-muted)' }}>
                           Installed: v{updateState.currentVersion}
                           {updateState.latestVersion && updateState.latestVersion !== updateState.currentVersion
                             ? `  →  Latest: v${updateState.latestVersion}`
                             : ''}
                           {`  (${updateState.platform === 'win32' ? 'Windows' : updateState.platform === 'darwin' ? 'macOS' : updateState.platform} ${updateState.arch})`}
+                          {updateState.activeMirrorLabel ? `  •  ${updateState.activeMirrorLabel}` : ''}
                         </div>
                       </div>
 
@@ -2861,6 +3037,68 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                     ) : (
                       <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
                         Filled automatically when built on GitHub Actions. Override only if using a fork.
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Forkable Mirror Manifest (mirrors.json) */}
+                  <div
+                    className="p-3 rounded-lg border space-y-2"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                      Forkable Mirror Manifest (mirrors.json)
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="url"
+                        value={mirrorDraft}
+                        onChange={(e) => {
+                          setMirrorDraft(e.target.value);
+                          setMirrorFeedback(null);
+                        }}
+                        placeholder="https://huggingface.co/datasets/.../resolve/main/mirrors.json"
+                        className="flex-1 rounded-md border px-2.5 py-1.5 text-[12px] font-mono outline-none"
+                        style={{
+                          backgroundColor: 'var(--bg-sunken)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!onUpdateConfig) return;
+                          const res = await onUpdateConfig({ mirrorManifestUrl: mirrorDraft });
+                          if (res.ok) {
+                            setMirrorFeedback({
+                              kind: 'ok',
+                              text: mirrorDraft.trim() ? 'Mirror saved.' : 'Reverted to built-in Hugging Face + GitHub mirrors.',
+                            });
+                          } else {
+                            setMirrorFeedback({ kind: 'err', text: res.error || 'Invalid HTTPS mirrors.json URL.' });
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        Save
+                      </button>
+                    </div>
+                    {mirrorFeedback ? (
+                      <div
+                        className="text-[11px]"
+                        style={{ color: mirrorFeedback.kind === 'ok' ? '#34b37e' : '#e09f3e' }}
+                      >
+                        {mirrorFeedback.text}
+                      </div>
+                    ) : (
+                      <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                        Leave blank to use Hugging Face Hub primary + GitHub fallback automatically, or point to your own forked HTTPS mirrors.json.
                       </div>
                     )}
                   </div>

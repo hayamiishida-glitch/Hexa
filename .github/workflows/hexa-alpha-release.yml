@@ -104,58 +104,104 @@ jobs:
         shell: pwsh
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
-      - name: Fetch open-source FlexASIO driver for installer bundle
+      - name: Fetch open-source FlexASIO, VC++ x64 Runtime, and Offline SoundBanks
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          node scripts/fetch-flexasio.mjs
-          if (-not (Test-Path "native/asio-driver/FlexASIO-Setup.exe")) {
-            Write-Error "Missing native/asio-driver/FlexASIO-Setup.exe after fetch"
-            exit 1
+          node scripts/fetch-runtime-deps.mjs
+          node scripts/fetch-soundbanks.mjs
+          foreach ($req in @("native/asio-driver/FlexASIO-Setup.exe", "native/runtime/vc_redist.x64.exe", "release/Hexa-SoundBanks-Core.zip")) {
+            if (-not (Test-Path $req)) {
+              Write-Error "Missing expected dependency payload: $req"
+              exit 1
+            }
           }
+
+      - name: Prepare initial mirrors.json for app resources
+        shell: pwsh
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          node scripts/build-release-manifest.mjs --version="$ver" --tag="$tag" --github-repo="${{ github.repository }}"
 
       - name: Build Windows standalone installer
         shell: pwsh
         run: npx electron-builder --win nsis --x64 --publish never
 
-      - name: Verify Windows standalone package
+      - name: Generate mirrors.json manifest and build Hexa-Online-Setup.exe
+        shell: pwsh
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          node scripts/build-release-manifest.mjs --version="$ver" --tag="$tag" --github-repo="${{ github.repository }}"
+          cmake -S native-launcher -B native-launcher/build-win -A x64
+          cmake --build native-launcher/build-win --config Release --parallel
+          if (-not (Test-Path "native-launcher/dist/Hexa-Online-Setup.exe")) {
+            Write-Error "Missing native-launcher/dist/Hexa-Online-Setup.exe after CMake build"
+            exit 1
+          }
+          & "native-launcher/dist/Hexa-Online-Setup.exe" --self-test
+          Copy-Item "native-launcher/dist/Hexa-Online-Setup.exe" "release/Hexa-Online-Setup.exe" -Force
+          Copy-Item "mirrors.json" "release/mirrors.json" -Force
+
+      - name: Verify Windows release payloads
         shell: pwsh
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
           $installer = "release/Hexa-v$ver-windows-x64-setup.exe"
+          $onlineSetup = "release/Hexa-Online-Setup.exe"
+          $soundBanks = "release/Hexa-SoundBanks-Core.zip"
+          $manifest = "release/mirrors.json"
           $unpackedExe = "release/win-unpacked/Hexa.exe"
           $asar = "release/win-unpacked/resources/app.asar"
           $icon = "release/win-unpacked/resources/icons/icon.ico"
           $vstBridge = "release/win-unpacked/resources/bin/hexa-vst-bridge.exe"
-          foreach ($path in @($installer, $unpackedExe, $asar, $icon, $vstBridge)) {
+          foreach ($path in @($installer, $onlineSetup, $soundBanks, $manifest, $unpackedExe, $asar, $icon, $vstBridge)) {
             if (-not (Test-Path $path)) {
               Write-Error "Missing expected packaged file: $path"
               exit 1
             }
           }
           $sizeMB = [math]::Round((Get-Item $installer).Length / 1MB, 2)
-          Write-Host "Windows installer size: $sizeMB MB"
+          $onlineKB = [math]::Round((Get-Item $onlineSetup).Length / 1KB, 1)
+          Write-Host "Windows standalone installer size: $sizeMB MB | Online launcher size: $onlineKB KB"
           if ($sizeMB -lt 50) {
             Write-Error "Windows installer is unexpectedly small ($sizeMB MB < 50 MB)"
             exit 1
           }
 
-      - name: Upload Windows installer artifact
+      - name: Stage release artifacts for upload
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "release-bundle/runtime" | Out-Null
+          $ver = "${{ steps.meta.outputs.version }}"
+          Copy-Item "release/Hexa-Online-Setup.exe" "release-bundle/Hexa-Online-Setup.exe" -Force
+          Copy-Item "release/Hexa-v$ver-windows-x64-setup.exe" "release-bundle/Hexa-v$ver-windows-x64-setup.exe" -Force
+          Copy-Item "release/Hexa-SoundBanks-Core.zip" "release-bundle/Hexa-SoundBanks-Core.zip" -Force
+          Copy-Item "release/mirrors.json" "release-bundle/mirrors.json" -Force
+          Copy-Item "native/asio-driver/FlexASIO-Setup.exe" "release-bundle/runtime/FlexASIO-Setup.exe" -Force
+          Copy-Item "native/runtime/vc_redist.x64.exe" "release-bundle/runtime/vc_redist.x64.exe" -Force
+
+      - name: Upload Windows release bundle artifact
         id: upload-win
         uses: actions/upload-artifact@v6
         with:
           name: Hexa-v${{ steps.meta.outputs.version }}-windows-x64-setup
-          path: release/Hexa-v${{ steps.meta.outputs.version }}-windows-x64-setup.exe
+          path: release-bundle/**/*
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
+    name: Publish GitHub Release & Mirrors
     needs: [build-windows]
     if: github.event_name != 'pull_request' && success()
     runs-on: ubuntu-latest
     steps:
-      - name: Download Windows installer artifact
+      - name: Download Windows release bundle artifact
         uses: actions/download-artifact@v7
         with:
           name: Hexa-v${{ needs.build-windows.outputs.version }}-windows-x64-setup
@@ -188,14 +234,44 @@ jobs:
         run: |
           cd release-files
           shopt -s nullglob
-          FILES=(*.exe)
+          FILES=(*.exe *.zip mirrors.json)
           if [ ${#FILES[@]} -eq 0 ]; then
-            echo "No installer files found to publish."
+            echo "No release files found to publish."
             exit 1
           fi
           sha256sum "${FILES[@]}" > SHA256SUMS.txt
           test -s SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Mirror packages to Hugging Face Hub (when HF_TOKEN is configured)
+        if: env.HF_TOKEN != ''
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO || format('{0}-Packages', github.repository) }}
+          APP_VER: ${{ needs.build-windows.outputs.version }}
+        shell: bash
+        run: |
+          python3 -m pip install --quiet -U huggingface_hub
+          python3 - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          repo_id = os.environ["HF_DATASET_REPO"]
+          ver = os.environ["APP_VER"]
+          api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True)
+          uploads = [
+            ("release-files/mirrors.json", "mirrors.json"),
+            ("release-files/Hexa-Online-Setup.exe", "releases/Hexa-Online-Setup.exe"),
+            (f"release-files/Hexa-v{ver}-windows-x64-setup.exe", f"releases/Hexa-v{ver}-windows-x64-setup.exe"),
+            ("release-files/Hexa-SoundBanks-Core.zip", "soundbanks/Hexa-SoundBanks-Core.zip"),
+            ("release-files/runtime/FlexASIO-Setup.exe", "runtime/FlexASIO-Setup.exe"),
+            ("release-files/runtime/vc_redist.x64.exe", "runtime/vc_redist.x64.exe"),
+          ]
+          for src, dst in uploads:
+            if os.path.exists(src):
+              api.upload_file(path_or_fileobj=src, path_in_repo=dst, repo_id=repo_id, repo_type="dataset")
+              print(f"Uploaded {src} -> datasets/{repo_id}/{dst}")
+          PY
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
@@ -211,5 +287,8 @@ jobs:
           generate_release_notes: true
           name: Hexa ${{ needs.build-windows.outputs.tag }}
           files: |
-            release-files/*.exe
+            release-files/Hexa-Online-Setup.exe
+            release-files/Hexa-v*.exe
+            release-files/Hexa-SoundBanks-Core.zip
+            release-files/mirrors.json
             release-files/SHA256SUMS.txt
