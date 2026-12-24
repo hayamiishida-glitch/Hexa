@@ -300,7 +300,7 @@ void AudioHostEngine::shutdown() {
 }
 
 void AudioHostEngine::ensurePreferredDriverType() {
-    auto rawTypes = deviceManager_.getAvailableDeviceTypes();
+    const auto& rawTypes = deviceManager_.getAvailableDeviceTypes();
     juce::AudioIODeviceType* best = nullptr;
     int bestRank = 99;
     for (auto* t : rawTypes) {
@@ -1139,7 +1139,7 @@ nlohmann::json AudioHostEngine::setState(int instanceId, const std::string& stat
 
 nlohmann::json AudioHostEngine::listAudioDevices() {
     nlohmann::json types = nlohmann::json::array();
-    auto rawTypes = deviceManager_.getAvailableDeviceTypes();
+    const auto& rawTypes = deviceManager_.getAvailableDeviceTypes();
     std::vector<juce::AudioIODeviceType*> sortedTypes(rawTypes.begin(), rawTypes.end());
     std::sort(sortedTypes.begin(), sortedTypes.end(), [](juce::AudioIODeviceType* a, juce::AudioIODeviceType* b) {
         const int ra = a ? driverTypeRank(a->getTypeName()) : 99;
