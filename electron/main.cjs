@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, systemPreferences } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, powerSaveBlocker, session, shell, systemPreferences } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -14,8 +14,23 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch('enable-web-midi');
 app.commandLine.appendSwitch('use-winrt-midi-api');
 app.commandLine.appendSwitch('enable-exclusive-audio');
+
+// Prevent OS/Chromium throttling so audio DSP & 3rd-party VSTs keep rock-solid timing
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-ipc-flooding-protection');
+app.commandLine.appendSwitch(
+  'disable-features',
+  'AudioServiceSandbox,WebRtcAllowInputVolumeAdjustment,CalculateNativeWinOcclusion'
+);
+
+// Unlock full PC GPU hardware acceleration (discrete GPU on hybrid laptops, zero-copy raster)
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+app.commandLine.appendSwitch('force_high_performance_gpu');
+app.commandLine.appendSwitch('enable-unsafe-webgpu');
 
 let mainWindow = null;
 let updater = null;
@@ -24,6 +39,7 @@ let pluginManager = null;
 let vstBridgeManager = null;
 let packManager = null;
 let allowForceClose = false;
+let powerSaveBlockerId = null;
 const isMac = process.platform === 'darwin';
 
 function getSystemStats() {
@@ -256,6 +272,20 @@ function createWindow() {
 
 if (hasSingleInstanceLock) {
   app.whenReady().then(async () => {
+    // Elevate main process priority & prevent CPU core parking/suspension during DAW sessions
+    try {
+      if (os.setPriority && os.constants?.priority?.PRIORITY_HIGH !== undefined) {
+        os.setPriority(process.pid, os.constants.priority.PRIORITY_HIGH);
+      }
+    } catch {
+      // Ignore if OS policy forbids raising priority
+    }
+    try {
+      powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    } catch {
+      powerSaveBlockerId = null;
+    }
+
     if (isMac && systemPreferences.askForMediaAccess) {
       systemPreferences.askForMediaAccess('microphone').catch(() => {});
     }
@@ -413,11 +443,19 @@ if (hasSingleInstanceLock) {
   });
 
   app.on('before-quit', () => {
+    if (powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      powerSaveBlocker.stop(powerSaveBlockerId);
+      powerSaveBlockerId = null;
+    }
     if (updater && updater.stopScheduledChecks) updater.stopScheduledChecks();
     if (vstBridgeManager) vstBridgeManager.shutdown();
   });
 
   app.on('will-quit', () => {
+    if (powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+      powerSaveBlocker.stop(powerSaveBlockerId);
+      powerSaveBlockerId = null;
+    }
     if (updater && updater.stopScheduledChecks) updater.stopScheduledChecks();
     if (vstBridgeManager) vstBridgeManager.shutdown();
   });

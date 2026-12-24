@@ -17,22 +17,22 @@ export interface VstBridgeProfile {
 export function computeVstBridgeProfile(bufferSize: number, safeMode: boolean): VstBridgeProfile {
   const raw = Math.max(64, Math.min(2048, Math.round(bufferSize || VST_BRIDGE_BLOCK_FRAMES)));
   if (safeMode) {
-    const blockSize = Math.max(256, Math.min(2048, raw));
+    const blockSize = Math.max(128, Math.min(1024, raw));
     return {
       blockSize,
-      prefillFrames: Math.min(8192, blockSize * 2),
-      maxQueueFrames: Math.min(12288, blockSize * 6),
-      trimTargetFrames: Math.min(8192, blockSize * 3),
-      maxQueuedBlocks: 6,
+      prefillFrames: Math.min(4096, blockSize * 2),
+      maxQueueFrames: Math.min(8192, blockSize * 4),
+      trimTargetFrames: Math.min(4096, blockSize * 2),
+      maxQueuedBlocks: 4,
     };
   }
-  const blockSize = Math.max(128, Math.min(1024, raw));
+  const blockSize = Math.max(64, Math.min(512, raw));
   return {
     blockSize,
     prefillFrames: blockSize,
-    maxQueueFrames: Math.min(8192, blockSize * 4),
-    trimTargetFrames: Math.min(4096, blockSize * 2),
-    maxQueuedBlocks: 3,
+    maxQueueFrames: Math.min(4096, blockSize * 3),
+    trimTargetFrames: blockSize,
+    maxQueuedBlocks: 2,
   };
 }
 
@@ -61,7 +61,7 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
     this.lastL = 0;
     this.lastR = 0;
     this.fadeInRemain = 0;
-    this.fadeInTotal = 64;
+    this.fadeInTotal = 32;
 
     this.port.onmessage = (event) => {
       const msg = event.data;
@@ -180,7 +180,7 @@ class HexaVstBridgeProcessor extends AudioWorkletProcessor {
       }
 
       if (this.buffering) {
-        if (this.outAvail >= this.prefillFrames) {
+        if (this.outAvail >= Math.min(this.prefillFrames, this.blockSize)) {
           this.buffering = false;
           this.fadeInRemain = this.fadeInTotal;
         }
@@ -309,10 +309,22 @@ export interface VstPluginNodeHandle {
   output: GainNode;
   hasWorklet: () => boolean;
   isActive: () => boolean;
+  enqueueMidi: (events: HexaVstMidiEvent[]) => void;
+  getMeasuredLatencyMs: () => number;
   setActive: (active: boolean, isInstrument: boolean, instanceId: number | null) => void;
   setTransportContext: (samplePos: number, bpm: number, isPlaying: boolean) => void;
   setStreamingProfile: (bufferSize: number, safeMode: boolean) => void;
   disconnect: () => void;
+}
+
+function toTransferableFloat32(arr: Float32Array | number[]): Float32Array {
+  if (arr instanceof Float32Array) {
+    if (arr.byteOffset === 0 && arr.byteLength === arr.buffer.byteLength) {
+      return arr;
+    }
+    return arr.slice();
+  }
+  return Float32Array.from(arr);
 }
 
 export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeHandle {
@@ -330,10 +342,12 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
   let currentInstanceId: number | null = null;
   let processingChain = Promise.resolve();
   let queuedCount = 0;
-  let maxQueuedBlocks = 3;
+  let maxQueuedBlocks = 2;
   let samplePos = 0;
   let bpm = 120;
   let isPlaying = false;
+  let pendingMidi: HexaVstMidiEvent[] = [];
+  let measuredRoundTripMs = 0;
 
   input.connect(dryGain);
   dryGain.connect(output);
@@ -358,29 +372,41 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
         const left: Float32Array = msg.left;
         const right: Float32Array = msg.right;
 
-        // Cap queued blocks dynamically based on low-latency vs safe mode profile
+        // If the native bridge is briefly saturated, skip this audio frame to prevent spiraling
+        // latency — while preserving any pending MIDI events so zero notes are dropped.
         if (queuedCount >= maxQueuedBlocks) {
           return;
         }
         queuedCount++;
         const curSample = samplePos;
         samplePos += left.length;
+        const midiBatch = pendingMidi.length > 0 ? pendingMidi : undefined;
+        if (midiBatch) pendingMidi = [];
 
+        const t0 = performance.now();
         processingChain = processingChain
           .then(async () => {
             try {
               const res = await window.hexaVst!.processBlock({
                 instanceId: instId,
                 numFrames: left.length,
+                midi: midiBatch,
                 samplePos: curSample,
                 bpm,
                 isPlaying,
                 left,
                 right,
               });
+              const elapsed = performance.now() - t0;
+              if (Number.isFinite(elapsed) && elapsed >= 0) {
+                measuredRoundTripMs =
+                  measuredRoundTripMs <= 0
+                    ? elapsed
+                    : measuredRoundTripMs * 0.8 + elapsed * 0.2;
+              }
               if (res?.ok && res.left && res.right && workletNode && active && currentInstanceId === instId) {
-                const outL = res.left instanceof Float32Array ? new Float32Array(res.left) : Float32Array.from(res.left);
-                const outR = res.right instanceof Float32Array ? new Float32Array(res.right) : Float32Array.from(res.right);
+                const outL = toTransferableFloat32(res.left);
+                const outR = toTransferableFloat32(res.right);
                 workletNode.port.postMessage(
                   { type: 'processed', left: outL, right: outR },
                   [outL.buffer, outR.buffer]
@@ -410,6 +436,18 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
     isActive() {
       return active;
     },
+    enqueueMidi(events) {
+      if (!events || events.length === 0) return;
+      for (const ev of events) {
+        pendingMidi.push(ev);
+      }
+      if (pendingMidi.length > 512) {
+        pendingMidi.splice(0, pendingMidi.length - 512);
+      }
+    },
+    getMeasuredLatencyMs() {
+      return measuredRoundTripMs;
+    },
     setActive(nextActive, nextIsInstrument, instanceId) {
       const resolvedActive = Boolean(nextActive && instanceId && workletNode && window.hexaVst);
       if (
@@ -422,6 +460,10 @@ export function createVstPluginInsertNode(ctx: BaseAudioContext): VstPluginNodeH
       active = resolvedActive;
       isInstrumentState = nextIsInstrument;
       currentInstanceId = instanceId;
+      if (!active) {
+        pendingMidi = [];
+        measuredRoundTripMs = 0;
+      }
       const t = ctx.currentTime;
       if (active) {
         dryGain.gain.setTargetAtTime(0, t, 0.01);

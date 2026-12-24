@@ -315,28 +315,18 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ appVersion, onComple
       >
         {/* Header / Brand Mark */}
         <div className="flex items-start justify-between gap-4">
-          <div className="flex items-center gap-3.5">
-            <img
-              src="./logo.png"
-              alt="Hexa"
-              width={44}
-              height={44}
-              draggable={false}
-              className="w-[44px] h-[44px] rounded-[10px] object-cover shrink-0 border border-white/10"
-            />
-            <div>
-              <h1
-                className="text-[28px] font-bold tracking-tight leading-none"
-                style={{ color: '#f2f4f8' }}
-              >
-                Hexa
-              </h1>
-              <div
-                className="text-[12px] mt-1.5"
-                style={{ color: '#8f98a8' }}
-              >
-                Digital Audio Workstation
-              </div>
+          <div>
+            <h1
+              className="text-[30px] font-bold tracking-[0.14em] leading-none"
+              style={{ color: '#f2f4f8' }}
+            >
+              HEXA
+            </h1>
+            <div
+              className="text-[12px] mt-1.5"
+              style={{ color: '#8f98a8' }}
+            >
+              Digital Audio Workstation
             </div>
           </div>
 

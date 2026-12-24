@@ -97,6 +97,19 @@ import { ProjectModal } from './components/ProjectModal';
 import { SplashScreen } from './components/SplashScreen';
 import { StartupPage } from './components/StartupPage';
 import { ShortcutsModal } from './components/ShortcutsModal';
+import { AboutModal } from './components/AboutModal';
+import {
+  RecoverySnapshot,
+  appendCrashLog,
+  clearRecoverySnapshot,
+  downloadProjectBackupJson,
+  loadRecoverySnapshot,
+  markSessionActive,
+  markSessionCleanExit,
+  registerEmergencySnapshotGetter,
+  saveRecoverySnapshot,
+  wasLastSessionUnclean,
+} from './utils/crashRecovery';
 
 const APP_VERSION_FALLBACK = '1.0.0-beta.1';
 const MIN_BOTTOM_DOCK_HEIGHT = 348;
@@ -162,6 +175,18 @@ export default function App() {
   const [playheadBeat, setPlayheadBeat] = useState(0);
   const [octave, setOctave] = useState(4);
   const [activeNotes, setActiveNotes] = useState<Set<number>>(new Set());
+  const [sustainedNotes, setSustainedNotes] = useState<Set<number>>(new Set());
+  const [sustainPedalDown, setSustainPedalDown] = useState(false);
+  const sustainPedalDownRef = useRef(false);
+  sustainPedalDownRef.current = sustainPedalDown;
+
+  const liveChordNotes = React.useMemo(() => {
+    if (sustainedNotes.size === 0) return activeNotes;
+    if (activeNotes.size === 0) return sustainedNotes;
+    const merged = new Set<number>(activeNotes);
+    sustainedNotes.forEach((p) => merged.add(p));
+    return merged;
+  }, [activeNotes, sustainedNotes]);
 
   const [masterMuted, setMasterMuted] = useState(false);
 
@@ -185,6 +210,8 @@ export default function App() {
   const [showAddTrackModal, setShowAddTrackModal] = useState(false);
   const [customizeTab, setCustomizeTab] = useState<PrefTab>('general');
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showAbout, setShowAbout] = useState(false);
+  const [recoveryPrompt, setRecoveryPrompt] = useState<RecoverySnapshot | null>(null);
   const [pluginsState, setPluginsState] = useState<HexaPluginsState | null>(null);
   const [openingVstEditors, setOpeningVstEditors] = useState<Set<string>>(() => new Set());
   const [openVstEditors, setOpenVstEditors] = useState<Set<string>>(() => new Set());
@@ -557,6 +584,68 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [prefs.autoSaveIntervalMinutes, hasOpenedWorkspace, showSplash]);
 
+  // Crash recovery: detect unclean shutdown on startup, register emergency getter & global error listeners
+  const crashRecoveryEnabledRef = useRef(prefs.crashRecoveryEnabled !== false);
+  crashRecoveryEnabledRef.current = prefs.crashRecoveryEnabled !== false;
+
+  useEffect(() => {
+    const unregister = registerEmergencySnapshotGetter(() => projectRef.current);
+    const unclean = wasLastSessionUnclean();
+    if (unclean) {
+      const snap = loadRecoverySnapshot();
+      if (snap && (snap.trackCount > 0 || snap.clipCount > 0 || snap.reason === 'crash')) {
+        setRecoveryPrompt(snap);
+      }
+    }
+    markSessionActive();
+
+    const onWindowError = (event: ErrorEvent) => {
+      const msg = event.message || 'Unexpected runtime error';
+      appendCrashLog('window', msg, event.error?.stack);
+      if (crashRecoveryEnabledRef.current) {
+        saveRecoverySnapshot(projectRef.current, 'crash', msg);
+      }
+    };
+
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      const reason = event.reason;
+      const msg =
+        reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : 'Unhandled rejection';
+      appendCrashLog('promise', msg, reason instanceof Error ? reason.stack : undefined);
+      if (crashRecoveryEnabledRef.current) {
+        saveRecoverySnapshot(projectRef.current, 'crash', msg);
+      }
+    };
+
+    const onCleanUnload = () => {
+      if (crashRecoveryEnabledRef.current) {
+        saveRecoverySnapshot(projectRef.current, 'unload');
+      }
+      markSessionCleanExit();
+    };
+
+    window.addEventListener('error', onWindowError);
+    window.addEventListener('unhandledrejection', onUnhandledRejection);
+    window.addEventListener('beforeunload', onCleanUnload);
+    window.addEventListener('pagehide', onCleanUnload);
+    return () => {
+      unregister();
+      window.removeEventListener('error', onWindowError);
+      window.removeEventListener('unhandledrejection', onUnhandledRejection);
+      window.removeEventListener('beforeunload', onCleanUnload);
+      window.removeEventListener('pagehide', onCleanUnload);
+    };
+  }, []);
+
+  // Periodic background crash-recovery snapshot (every 30s while workspace is open)
+  useEffect(() => {
+    if (!hasOpenedWorkspace || showSplash || prefs.crashRecoveryEnabled === false) return;
+    const timer = window.setInterval(() => {
+      saveRecoverySnapshot(projectRef.current, 'auto');
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [hasOpenedWorkspace, showSplash, prefs.crashRecoveryEnabled]);
+
   // One-time gentle pulse on first workspace open so new users spot the Side Bar & Studio Bar toggles
   const dismissArrowPulse = useCallback(() => {
     setShowArrowPulse(false);
@@ -914,7 +1003,22 @@ export default function App() {
     audioEngine.stop();
     setIsPlaying(false);
     setPlayheadBeat(0);
+    setActiveNotes(new Set());
+    setSustainedNotes(new Set());
+    setSustainPedalDown(false);
   }, [stopRecordingSession]);
+
+  const handlePanicAllNotesOff = useCallback(() => {
+    const tid = selectedTrackIdRef.current;
+    if (tid) {
+      audioEngine.handleCc(tid, 64, 0);
+    }
+    audioEngine.stop();
+    setIsPlaying(false);
+    setActiveNotes(new Set());
+    setSustainedNotes(new Set());
+    setSustainPedalDown(false);
+  }, []);
 
   const handleTransportStop = useCallback(() => {
     if (isRecordingRef.current) {
@@ -1094,6 +1198,12 @@ export default function App() {
         next.add(pitch);
         return next;
       });
+      setSustainedNotes((prev) => {
+        if (!prev.has(pitch)) return prev;
+        const next = new Set(prev);
+        next.delete(pitch);
+        return next;
+      });
       if (isRecordingRef.current && midiRecordClipRef.current?.trackId === track.id) {
         recordingNoteStartRef.current.set(pitch, {
           startBeat: playheadRef.current,
@@ -1117,6 +1227,14 @@ export default function App() {
         next.delete(pitch);
         return next;
       });
+      if (sustainPedalDownRef.current) {
+        setSustainedNotes((prev) => {
+          if (prev.has(pitch)) return prev;
+          const next = new Set(prev);
+          next.add(pitch);
+          return next;
+        });
+      }
 
       const recClip = midiRecordClipRef.current;
       if (recStart && recClip && recStart.trackId === recClip.trackId) {
@@ -1191,8 +1309,17 @@ export default function App() {
       } else if (msg.type === 'noteoff') {
         triggerNoteOff(msg.note);
       } else if (msg.type === 'cc') {
+        const ccNum = msg.ccNumber ?? 0;
+        const ccVal = msg.ccValue ?? 0;
         if (track) {
-          audioEngine.handleCc(track.id, msg.ccNumber ?? 0, msg.ccValue ?? 0);
+          audioEngine.handleCc(track.id, ccNum, ccVal);
+        }
+        if (ccNum === 64) {
+          const isDown = ccVal >= 0.5;
+          setSustainPedalDown(isDown);
+          if (!isDown) {
+            setSustainedNotes(new Set());
+          }
         }
       }
     });
@@ -3496,6 +3623,7 @@ export default function App() {
               }
             : undefined
         }
+        onOpenAbout={() => setShowAbout(true)}
         updateAvailable={
           updateState?.status === 'available' || updateState?.status === 'downloaded'
         }
@@ -3807,6 +3935,8 @@ export default function App() {
             onUpdateAutomation={handleUpdateAutomation}
             onRequestAddAutomation={handleRequestAddAutomation}
             automationRevealRequest={automationRevealRequest}
+            liveChordNotes={liveChordNotes}
+            sustainPedalDown={sustainPedalDown}
           />
 
           {/* Sleek Edge Arrow Handle to Collapse / Expand Studio Dock (state-aware visibility + proximity fade) */}
@@ -4116,6 +4246,7 @@ export default function App() {
                         track={selectedTrack}
                         master={project.master}
                         masterWaveform={meters.masterWaveform}
+                        bpm={project.bpm}
                         octave={octave}
                         activeNotes={activeNotes}
                         onOctaveChange={setOctave}
@@ -4276,10 +4407,35 @@ export default function App() {
 
       {/* Modals */}
       {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
+      {showAbout && (
+        <AboutModal
+          appVersion={updateState?.currentVersion || APP_VERSION_FALLBACK}
+          onClose={() => setShowAbout(false)}
+          onCheckUpdates={
+            window.hexaUpdater
+              ? () => {
+                  setShowAbout(false);
+                  setCustomizeTab('updates');
+                  setShowCustomize(true);
+                  window.hexaUpdater?.checkForUpdates().catch(() => {});
+                }
+              : undefined
+          }
+          onOpenReleasePage={
+            window.hexaUpdater
+              ? () => {
+                  window.hexaUpdater?.openReleasePage().catch(() => {});
+                }
+              : undefined
+          }
+        />
+      )}
       {showCustomize && (
         <CustomizeModal
           prefs={prefs}
           initialTab={customizeTab}
+          appVersion={updateState?.currentVersion || APP_VERSION_FALLBACK}
+          project={project}
           updateState={updateState}
           pluginsState={pluginsState}
           midiDevices={midiDevices}
@@ -4297,6 +4453,13 @@ export default function App() {
           onOpenReleasePage={() => {
             window.hexaUpdater?.openReleasePage().catch(() => {});
           }}
+          onOpenAbout={() => setShowAbout(true)}
+          onPanicAllNotesOff={handlePanicAllNotesOff}
+          onResetPreferences={() => {
+            setPrefs(DEFAULT_PREFERENCES);
+            showToast('Preferences reset to defaults');
+          }}
+          onNotify={showToast}
           onUpdateConfig={async (cfg) => {
             if (!window.hexaUpdater) return { ok: false, error: 'Updater unavailable' };
             const res = await window.hexaUpdater.updateConfig(cfg);
@@ -4416,17 +4579,11 @@ export default function App() {
             </div>
             <span className="h-4 w-px" style={{ backgroundColor: 'var(--border-strong)' }} />
             <div className="flex items-center gap-2">
-              <img
-                src="./logo.png"
-                alt=""
-                aria-hidden="true"
-                width={16}
-                height={16}
-                draggable={false}
-                className="w-4 h-4 rounded-[4px] object-cover shrink-0"
-              />
-              <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                Hexa — {project.name}
+              <span className="text-[12.5px] font-bold tracking-[0.12em]" style={{ color: 'var(--text-primary)' }}>
+                HEXA
+              </span>
+              <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                — {project.name}
               </span>
             </div>
             <button
@@ -4449,6 +4606,24 @@ export default function App() {
           appVersion={updateState?.currentVersion || APP_VERSION_FALLBACK}
           hasActiveProject={hasOpenedWorkspace}
           activeProjectName={project.name}
+          updateState={updateState}
+          onCheckUpdates={
+            window.hexaUpdater
+              ? () => {
+                  window.hexaUpdater?.checkForUpdates().catch(() => {});
+                }
+              : () => {
+                  setCustomizeTab('updates');
+                  setShowCustomize(true);
+                }
+          }
+          onDownloadUpdate={() => {
+            window.hexaUpdater?.downloadUpdate().catch(() => {});
+          }}
+          onInstallUpdate={() => {
+            setShowUpdateConfirm(true);
+          }}
+          onOpenAbout={() => setShowAbout(true)}
           onReturnToActive={() => setShowStartupPage(false)}
           onCreateBlank={() => {
             handleStop();
@@ -4817,6 +4992,110 @@ export default function App() {
           });
         }}
       />
+      {/* Crash Recovery Prompt (shown after an unclean shutdown) */}
+      {!showSplash && recoveryPrompt && (
+        <div
+          className="fixed inset-0 z-[185] flex items-center justify-center p-4 backdrop-blur-sm"
+          style={{ backgroundColor: 'rgba(0, 0, 0, 0.65)' }}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border p-6 shadow-2xl space-y-4 select-none"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-strong)',
+              boxShadow: '0 28px 80px rgba(0, 0, 0, 0.65)',
+            }}
+          >
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-mono uppercase tracking-[0.12em]" style={{ color: '#e09f3e' }}>
+                Session Recovery
+              </div>
+              <h2 className="text-[17px] font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+                Recover your unsaved session?
+              </h2>
+              <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                HEXA closed unexpectedly last time. A recovery snapshot was saved before exit.
+              </p>
+            </div>
+
+            <div
+              className="rounded-lg border p-3.5 space-y-1"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div className="text-[13px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                {recoveryPrompt.projectName}
+              </div>
+              <div className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                {recoveryPrompt.trackCount} track{recoveryPrompt.trackCount === 1 ? '' : 's'} · {recoveryPrompt.clipCount} clip{recoveryPrompt.clipCount === 1 ? '' : 's'} · Saved {new Date(recoveryPrompt.savedAt).toLocaleString()}
+              </div>
+              {recoveryPrompt.errorSummary && (
+                <div className="text-[10.5px] font-mono pt-1 break-words" style={{ color: '#e09f3e' }}>
+                  {recoveryPrompt.errorSummary}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  clearRecoverySnapshot();
+                  setRecoveryPrompt(null);
+                  markSessionActive();
+                }}
+                className="px-3.5 py-2 rounded-md border text-[12px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                style={{
+                  backgroundColor: 'transparent',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                Discard
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  downloadProjectBackupJson(recoveryPrompt.project, 'recovery');
+                }}
+                className="px-3.5 py-2 rounded-md border text-[12px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                Download Backup
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleStop();
+                  const recovered = recoveryPrompt.project;
+                  projectRef.current = recovered;
+                  historyRef.current = { past: [], future: [] };
+                  setProject(recovered);
+                  const firstTrack = recovered.tracks[0]?.id || null;
+                  setSelectedTrackId(firstTrack);
+                  setSelectedTrackIds(firstTrack ? [firstTrack] : []);
+                  const firstClip = recovered.tracks[0]?.clips[0]?.id || null;
+                  setSelectedClipId(firstClip);
+                  setSelectedClipIds(firstClip ? [firstClip] : []);
+                  setHistory({ past: [], future: [] });
+                  setHasOpenedWorkspace(true);
+                  setShowStartupPage(false);
+                  setRecoveryPrompt(null);
+                  markSessionActive();
+                  showToast(`Recovered "${recovered.name}"`);
+                }}
+                className="px-4 py-2 rounded-md text-[12px] font-semibold cursor-pointer"
+                style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}
+              >
+                Recover Session
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -91,6 +91,9 @@ public:
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise(const juce::String& commandLine) override {
+#if defined(_WIN32)
+        SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+#endif
         engine_ = std::make_unique<hexa::AudioHostEngine>();
 
         if (commandLine.contains("--self-test")) {
@@ -143,6 +146,9 @@ private:
     }
 
     void runStdinLoop() {
+#if defined(_WIN32)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
         if (!hasValidStdinPipe()) {
             // Stay alive rather than silently exiting when launched without stdin handle
             return;

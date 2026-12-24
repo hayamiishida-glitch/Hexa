@@ -20,6 +20,7 @@ import {
   Keyboard,
   Cpu,
   HardDrive,
+  Info,
 } from 'lucide-react';
 import { ProjectData, ScaleId, WorkspacePreferences } from '../types/daw';
 import { beatsToSeconds, formatBarBeatTick, formatTimeMMSS, NOTE_NAMES } from '../utils/music';
@@ -84,6 +85,7 @@ interface TransportBarProps {
   onOpenMidiPrefs?: () => void;
   onOpenShortcuts?: () => void;
   onOpenUpdates?: () => void;
+  onOpenAbout?: () => void;
   updateAvailable?: boolean;
   appVersion?: string;
   onOpenExport: () => void;
@@ -123,6 +125,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onOpenMidiPrefs,
   onOpenShortcuts,
   onOpenUpdates,
+  onOpenAbout,
   updateAvailable = false,
   appVersion,
   onOpenExport,
@@ -167,110 +170,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
         borderColor: 'var(--border-subtle)',
       }}
     >
-      {/* Left Zone: macOS Window Controls + Hexa Brand Logo Menu + Project Name */}
+      {/* Left Zone: Hexa Brand Logo Menu + Project Name */}
       <div className="flex items-center gap-3 min-w-0 shrink-0">
-        {/* macOS Traffic-Light Window Controls (Close / Minimize / Maximize) */}
-        <div
-          className="group/win flex items-center gap-2 pl-0.5 pr-1 shrink-0"
-          role="group"
-          aria-label="Window controls"
-        >
-          <button
-            type="button"
-            onClick={onWindowClose}
-            aria-label="Close window"
-            title="Close"
-            className="w-3 h-3 rounded-full flex items-center justify-center cursor-pointer transition-all active:brightness-90 focus:outline-none"
-            style={{
-              backgroundColor: '#ff5f57',
-              boxShadow: 'inset 0 0 0 0.5px rgba(0, 0, 0, 0.24)',
-            }}
-          >
-            <svg
-              width="6"
-              height="6"
-              viewBox="0 0 8 8"
-              className="opacity-0 group-hover/win:opacity-100 transition-opacity duration-100"
-              aria-hidden="true"
-            >
-              <path
-                d="M1.4 1.4L6.6 6.6M6.6 1.4L1.4 6.6"
-                stroke="#4d0000"
-                strokeWidth="1.45"
-                strokeLinecap="round"
-              />
-            </svg>
-          </button>
-          <button
-            type="button"
-            onClick={onWindowMinimize}
-            aria-label="Minimize window"
-            title="Minimize"
-            className="w-3 h-3 rounded-full flex items-center justify-center cursor-pointer transition-all active:brightness-90 focus:outline-none"
-            style={{
-              backgroundColor: '#febc2e',
-              boxShadow: 'inset 0 0 0 0.5px rgba(0, 0, 0, 0.24)',
-            }}
-          >
-            <svg
-              width="6"
-              height="6"
-              viewBox="0 0 8 8"
-              className="opacity-0 group-hover/win:opacity-100 transition-opacity duration-100"
-              aria-hidden="true"
-            >
-              <path
-                d="M1.2 4H6.8"
-                stroke="#7a4e00"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
-            </svg>
-          </button>
-          <button
-            type="button"
-            onClick={onWindowMaximize}
-            aria-label={isMaximized ? 'Exit fullscreen' : 'Maximize window'}
-            title={isMaximized ? 'Restore' : 'Maximize'}
-            className="w-3 h-3 rounded-full flex items-center justify-center cursor-pointer transition-all active:brightness-90 focus:outline-none"
-            style={{
-              backgroundColor: '#28c840',
-              boxShadow: 'inset 0 0 0 0.5px rgba(0, 0, 0, 0.24)',
-            }}
-          >
-            <svg
-              width="6"
-              height="6"
-              viewBox="0 0 8 8"
-              className="opacity-0 group-hover/win:opacity-100 transition-opacity duration-100"
-              aria-hidden="true"
-            >
-              {isMaximized ? (
-                <path
-                  d="M1.4 3.4H3.4V1.4M6.6 4.6H4.6V6.6"
-                  fill="none"
-                  stroke="#004a0b"
-                  strokeWidth="1.25"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              ) : (
-                <path
-                  d="M1.5 2.5L5.5 6.5M5.5 2.5H6.5V6.5H2.5V5.5"
-                  fill="#004a0b"
-                  stroke="none"
-                />
-              )}
-            </svg>
-          </button>
-        </div>
-
-        <span
-          aria-hidden="true"
-          className="h-4 w-px shrink-0"
-          style={{ backgroundColor: 'var(--border-strong)' }}
-        />
-
         <div className="relative shrink-0">
           <button
             onClick={() => setShowHexaMenu((v) => !v)}
@@ -282,21 +183,11 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             aria-expanded={showHexaMenu}
             title="Hexa menu — Project & Export"
           >
-            {/* Hexa Logo Mark */}
-            <img
-              src="./logo.png"
-              alt=""
-              aria-hidden="true"
-              width={20}
-              height={20}
-              draggable={false}
-              className="w-5 h-5 rounded-[5px] object-cover shrink-0 border border-white/10"
-            />
             <span
-              className="text-[15px] font-semibold tracking-[-0.025em] whitespace-nowrap"
+              className="text-[14px] font-bold tracking-[0.14em] whitespace-nowrap"
               style={{ color: 'var(--text-primary)' }}
             >
-              Hexa
+              HEXA
             </span>
             {updateAvailable && (
               <span
@@ -466,6 +357,20 @@ export const TransportBar: React.FC<TransportBarProps> = ({
                   <SlidersHorizontal size={13} />
                   <span>Preferences…</span>
                 </button>
+                {onOpenAbout && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setShowHexaMenu(false);
+                      onOpenAbout();
+                    }}
+                    className="flex items-center gap-2.5 w-full px-2.5 py-1.5 rounded-md text-[12px] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors text-left"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    <Info size={13} />
+                    <span>About HEXA…</span>
+                  </button>
+                )}
               </div>
             </>
           )}
@@ -882,6 +787,108 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             <span>?</span>
           </button>
         )}
+
+        <span
+          aria-hidden="true"
+          className="h-4 w-px mx-1 shrink-0"
+          style={{ backgroundColor: 'var(--border-strong)' }}
+        />
+
+        {/* Window Controls on Right Side (Minimize / Maximize / Close) */}
+        <div
+          className="group/win flex items-center gap-2 pl-0.5 pr-0.5 shrink-0"
+          role="group"
+          aria-label="Window controls"
+        >
+          <button
+            type="button"
+            onClick={onWindowMinimize}
+            aria-label="Minimize window"
+            title="Minimize"
+            className="w-3 h-3 rounded-full flex items-center justify-center cursor-pointer transition-all active:brightness-90 focus:outline-none"
+            style={{
+              backgroundColor: '#febc2e',
+              boxShadow: 'inset 0 0 0 0.5px rgba(0, 0, 0, 0.24)',
+            }}
+          >
+            <svg
+              width="6"
+              height="6"
+              viewBox="0 0 8 8"
+              className="opacity-0 group-hover/win:opacity-100 transition-opacity duration-100"
+              aria-hidden="true"
+            >
+              <path
+                d="M1.2 4H6.8"
+                stroke="#7a4e00"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            onClick={onWindowMaximize}
+            aria-label={isMaximized ? 'Exit fullscreen' : 'Maximize window'}
+            title={isMaximized ? 'Restore' : 'Maximize'}
+            className="w-3 h-3 rounded-full flex items-center justify-center cursor-pointer transition-all active:brightness-90 focus:outline-none"
+            style={{
+              backgroundColor: '#28c840',
+              boxShadow: 'inset 0 0 0 0.5px rgba(0, 0, 0, 0.24)',
+            }}
+          >
+            <svg
+              width="6"
+              height="6"
+              viewBox="0 0 8 8"
+              className="opacity-0 group-hover/win:opacity-100 transition-opacity duration-100"
+              aria-hidden="true"
+            >
+              {isMaximized ? (
+                <path
+                  d="M1.4 3.4H3.4V1.4M6.6 4.6H4.6V6.6"
+                  fill="none"
+                  stroke="#004a0b"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              ) : (
+                <path
+                  d="M1.5 2.5L5.5 6.5M5.5 2.5H6.5V6.5H2.5V5.5"
+                  fill="#004a0b"
+                  stroke="none"
+                />
+              )}
+            </svg>
+          </button>
+          <button
+            type="button"
+            onClick={onWindowClose}
+            aria-label="Close window"
+            title="Close"
+            className="w-3 h-3 rounded-full flex items-center justify-center cursor-pointer transition-all active:brightness-90 focus:outline-none"
+            style={{
+              backgroundColor: '#ff5f57',
+              boxShadow: 'inset 0 0 0 0.5px rgba(0, 0, 0, 0.24)',
+            }}
+          >
+            <svg
+              width="6"
+              height="6"
+              viewBox="0 0 8 8"
+              className="opacity-0 group-hover/win:opacity-100 transition-opacity duration-100"
+              aria-hidden="true"
+            >
+              <path
+                d="M1.4 1.4L6.6 6.6M6.6 1.4L1.4 6.6"
+                stroke="#4d0000"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+        </div>
       </div>
     </header>
   );

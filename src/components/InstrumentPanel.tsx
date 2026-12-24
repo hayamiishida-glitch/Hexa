@@ -1,11 +1,80 @@
-import React, { useMemo, useState } from 'react';
-import { ChevronLeft, ChevronRight, SlidersHorizontal, Waves, Activity } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  ChevronLeft,
+  ChevronRight,
+  Lock,
+  RotateCcw,
+  Shuffle,
+  SlidersHorizontal,
+  Volume2,
+  Waves,
+} from 'lucide-react';
 import { AutomationParamId, DRUM_LANES, InstrumentKind, InstrumentParams, SynthWaveform, Track } from '../types/daw';
 import { INSTRUMENT_LABELS, INSTRUMENT_PRESETS } from '../data/presets';
 import { isBlackKey, NOTE_KEY_LABELS } from '../utils/music';
 import { audioEngine } from '../audio/engine';
 import { Knob } from './Knob';
 import { UserPresetButton } from './UserPresetButton';
+
+const ADSR_SHAPES: { label: string; patch: Pick<InstrumentParams, 'attack' | 'decay' | 'sustain' | 'release'> }[] = [
+  { label: 'Pluck', patch: { attack: 0.004, decay: 0.16, sustain: 0.08, release: 0.18 } },
+  { label: 'Keys', patch: { attack: 0.008, decay: 0.34, sustain: 0.42, release: 0.36 } },
+  { label: 'Lead', patch: { attack: 0.012, decay: 0.22, sustain: 0.78, release: 0.24 } },
+  { label: 'Pad', patch: { attack: 0.38, decay: 0.55, sustain: 0.76, release: 1.15 } },
+  { label: 'Swell', patch: { attack: 0.85, decay: 0.4, sustain: 0.82, release: 1.55 } },
+];
+
+const FILTER_CHARACTERS: { label: string; cutoff: number; resonance: number; drive: number }[] = [
+  { label: 'Warm', cutoff: 950, resonance: 1.1, drive: 0.18 },
+  { label: 'Bal', cutoff: 2600, resonance: 1.5, drive: 0.1 },
+  { label: 'Bright', cutoff: 6800, resonance: 1.2, drive: 0.08 },
+  { label: 'Reso', cutoff: 1900, resonance: 5.4, drive: 0.24 },
+];
+
+const DRUM_CHARACTERS: { label: string; tone: number; decay: number; cutoff: number; drive: number }[] = [
+  { label: 'Tight', tone: 0.58, decay: 0.14, cutoff: 8200, drive: 0.08 },
+  { label: 'Punch', tone: 0.5, decay: 0.26, cutoff: 9200, drive: 0.22 },
+  { label: 'Fat', tone: 0.32, decay: 0.46, cutoff: 6400, drive: 0.36 },
+  { label: 'Lo-Fi', tone: 0.26, decay: 0.22, cutoff: 2800, drive: 0.44 },
+];
+
+type ChordModeId = 'single' | 'oct' | '5th' | 'maj' | 'min' | '7th';
+
+const CHORD_MODES: { id: ChordModeId; label: string; intervals: number[] }[] = [
+  { id: 'single', label: '1', intervals: [0] },
+  { id: 'oct', label: 'Oct', intervals: [0, 12] },
+  { id: '5th', label: '5th', intervals: [0, 7] },
+  { id: 'maj', label: 'Maj', intervals: [0, 4, 7] },
+  { id: 'min', label: 'Min', intervals: [0, 3, 7] },
+  { id: '7th', label: '7th', intervals: [0, 4, 7, 10] },
+];
+
+function mutateInstrumentParams(inst: InstrumentParams): Partial<InstrumentParams> {
+  const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+  const jitter = (base: number, span: number, min: number, max: number) =>
+    clamp(base + (Math.random() * 2 - 1) * span, min, max);
+
+  if (inst.kind === 'drum-kit') {
+    return {
+      tone: Number(jitter(inst.tone, 0.25, 0.1, 0.95).toFixed(2)),
+      decay: Number(jitter(inst.decay, 0.18, 0.08, 0.72).toFixed(2)),
+      cutoff: Math.round(jitter(inst.cutoff, 2600, 1400, 12000) / 100) * 100,
+      drive: Number(jitter(inst.drive, 0.22, 0, 0.75).toFixed(2)),
+    };
+  }
+  return {
+    cutoff: Math.round(jitter(inst.cutoff, 1800, 260, 9200) / 40) * 40,
+    resonance: Number(jitter(inst.resonance, 2.2, 0.6, 8.2).toFixed(1)),
+    attack: Number(jitter(inst.attack, 0.09, 0.004, 0.85).toFixed(3)),
+    decay: Number(jitter(inst.decay, 0.24, 0.04, 1.3).toFixed(2)),
+    sustain: Number(jitter(inst.sustain, 0.28, 0.08, 0.95).toFixed(2)),
+    release: Number(jitter(inst.release, 0.35, 0.05, 1.9).toFixed(2)),
+    drive: Number(jitter(inst.drive, 0.18, 0, 0.7).toFixed(2)),
+    detune: Math.round(jitter(inst.detune, 8, 0, 28)),
+    tone: Number(jitter(inst.tone, 0.22, 0.1, 0.95).toFixed(2)),
+  };
+}
 
 interface InstrumentPanelProps {
   track: Track | null;
@@ -121,7 +190,56 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
   onAddAutomation,
   onNotify,
 }) => {
-  const [mouseDownPitch, setMouseDownPitch] = useState<number | null>(null);
+  const [mouseDownPitches, setMouseDownPitches] = useState<number[]>([]);
+  const [chordMode, setChordMode] = useState<ChordModeId>('single');
+  const [holdEnabled, setHoldEnabled] = useState(false);
+  const latchedPitchesRef = useRef<number[]>([]);
+  const onNoteOffRef = useRef(onNoteOff);
+  onNoteOffRef.current = onNoteOff;
+
+  const releaseLatchedNotes = useCallback(() => {
+    if (latchedPitchesRef.current.length === 0) return;
+    for (const p of latchedPitchesRef.current) {
+      onNoteOffRef.current(p);
+    }
+    latchedPitchesRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      releaseLatchedNotes();
+    };
+  }, [releaseLatchedNotes, track?.id]);
+
+  const getChordPitches = useCallback(
+    (rootPitch: number): number[] => {
+      const mode = CHORD_MODES.find((m) => m.id === chordMode) ?? CHORD_MODES[0];
+      return mode.intervals.map((i) => Math.max(0, Math.min(127, rootPitch + i)));
+    },
+    [chordMode]
+  );
+
+  const pressKey = useCallback(
+    (rootPitch: number) => {
+      const pitches = getChordPitches(rootPitch);
+      if (holdEnabled) {
+        releaseLatchedNotes();
+        for (const p of pitches) onNoteOn(p);
+        latchedPitchesRef.current = pitches;
+        return;
+      }
+      setMouseDownPitches(pitches);
+      for (const p of pitches) onNoteOn(p);
+    },
+    [getChordPitches, holdEnabled, onNoteOn, releaseLatchedNotes]
+  );
+
+  const releasePressedKeys = useCallback(() => {
+    if (holdEnabled || mouseDownPitches.length === 0) return;
+    for (const p of mouseDownPitches) onNoteOff(p);
+    setMouseDownPitches([]);
+  }, [holdEnabled, mouseDownPitches, onNoteOff]);
+
   const automatedParams = useMemo(() => {
     const s = new Set<AutomationParamId>();
     if (track?.automation) {
@@ -207,6 +325,16 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
     boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.03)',
   };
 
+  const defaultPreset = presets.find((p) => p.presetName === inst.presetName) ?? presets[0];
+
+  const handleAudition = () => {
+    const root = inst.kind === 'drum-kit' ? 36 : 60;
+    const pitches = inst.kind === 'drum-kit' ? [36, 42] : getChordPitches(root);
+    pitches.forEach((p, idx) => {
+      audioEngine.previewNote(track, p, idx === 0 ? 0.84 : 0.62, inst.kind === 'drum-kit' ? 0.28 : 0.48);
+    });
+  };
+
   return (
     <div className="flex flex-col h-full overflow-hidden">
       {/* Upper Modular Synth Rack */}
@@ -216,40 +344,88 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
       >
         {/* Module 1: Instrument Voice, Presets & Oscillator Wave */}
         <div
-          className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 w-[214px] overflow-hidden"
+          className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 w-[224px] overflow-hidden"
           style={cardStyle}
         >
           <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: accent, opacity: 0.9 }} />
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center justify-between gap-1">
               <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
                 <Waves size={10} style={{ color: accent }} />
                 <span>Voice</span>
               </span>
-              <UserPresetButton<InstrumentParams>
-                scope="instrument"
-                category={inst.kind}
-                label="Save / Load"
-                accent={accent}
-                compact
-                getCurrentData={() => ({ ...inst })}
-                onLoadData={(data, name) => {
-                  const nextPreset: InstrumentParams = {
-                    ...inst,
-                    ...data,
-                    kind: inst.kind,
-                    presetName: name,
-                  };
-                  onApplyPreset(track.id, nextPreset);
-                  audioEngine.previewNote(
-                    { ...track, instrument: nextPreset },
-                    inst.kind === 'drum-kit' ? 36 : 60,
-                    0.8,
-                    0.35
-                  );
-                }}
-                onNotify={onNotify}
-              />
+              <div className="flex items-center gap-0.5">
+                <UserPresetButton<InstrumentParams>
+                  scope="instrument"
+                  category={inst.kind}
+                  label="Save"
+                  accent={accent}
+                  compact
+                  getCurrentData={() => ({ ...inst })}
+                  onLoadData={(data, name) => {
+                    const nextPreset: InstrumentParams = {
+                      ...inst,
+                      ...data,
+                      kind: inst.kind,
+                      presetName: name,
+                    };
+                    onApplyPreset(track.id, nextPreset);
+                    audioEngine.previewNote(
+                      { ...track, instrument: nextPreset },
+                      inst.kind === 'drum-kit' ? 36 : 60,
+                      0.8,
+                      0.35
+                    );
+                  }}
+                  onNotify={onNotify}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const patch = mutateInstrumentParams(inst);
+                    onUpdateInstrument(track.id, patch);
+                    audioEngine.previewNote(
+                      { ...track, instrument: { ...inst, ...patch } },
+                      inst.kind === 'drum-kit' ? 36 : 60,
+                      0.8,
+                      0.32
+                    );
+                  }}
+                  className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                  title="Subtle randomize"
+                >
+                  <Shuffle size={10} />
+                </button>
+                {defaultPreset && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onApplyPreset(track.id, defaultPreset);
+                      audioEngine.previewNote(
+                        { ...track, instrument: defaultPreset },
+                        inst.kind === 'drum-kit' ? 36 : 60,
+                        0.8,
+                        0.32
+                      );
+                    }}
+                    className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                    style={{ color: 'var(--text-muted)' }}
+                    title="Reset to preset defaults"
+                  >
+                    <RotateCcw size={10} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleAudition}
+                  className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                  style={{ color: accent }}
+                  title={inst.kind === 'drum-kit' ? 'Audition kit' : 'Audition C4 / chord'}
+                >
+                  <Volume2 size={11} />
+                </button>
+              </div>
             </div>
 
             <select
@@ -328,18 +504,42 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
         {inst.kind === 'drum-kit' ? (
           /* Drum Kit Shaper Module */
           <div
-            className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 min-w-[290px] flex-1 max-w-[440px] overflow-hidden"
+            className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 min-w-[320px] flex-1 max-w-[460px] overflow-hidden"
             style={cardStyle}
           >
             <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: accent, opacity: 0.7 }} />
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
                 <SlidersHorizontal size={11} style={{ color: accent }} />
                 <span>Drum Shaper</span>
               </span>
-              <span className="font-mono text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-                8-Pad Kit
-              </span>
+              <div className="flex items-center gap-1">
+                {DRUM_CHARACTERS.map((dc) => {
+                  const active = Math.abs(inst.decay - dc.decay) < 0.04 && Math.abs(inst.drive - dc.drive) < 0.06;
+                  return (
+                    <button
+                      key={dc.label}
+                      type="button"
+                      onClick={() =>
+                        onUpdateInstrument(track.id, {
+                          tone: dc.tone,
+                          decay: dc.decay,
+                          cutoff: dc.cutoff,
+                          drive: dc.drive,
+                        })
+                      }
+                      className="px-1.5 py-0.5 rounded border text-[9px] font-medium cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: active ? `color-mix(in srgb, ${accent} 18%, var(--bg-sunken))` : 'var(--bg-sunken)',
+                        borderColor: active ? accent : 'var(--border-subtle)',
+                        color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                      }}
+                    >
+                      {dc.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div
@@ -422,26 +622,49 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
           </div>
         ) : (
           <>
-            {/* Module 2: Amp Envelope (ADSR) with Live Curve Display */}
+            {/* Module 2: Amp Envelope (ADSR) with Live Curve & Quick Shapes */}
             <div
-              className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 w-[238px] overflow-hidden"
+              className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 w-[262px] overflow-hidden"
               style={cardStyle}
             >
               <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: accent, opacity: 0.7 }} />
-              <div className="flex items-center justify-between">
-                <span className="text-[10.5px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[10px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
                   Envelope · ADSR
                 </span>
-                <span className="font-mono text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-                  Amp
+                <span className="font-mono tabular-nums text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                  {inst.attack < 0.1 ? `${Math.round(inst.attack * 1000)}ms` : `${inst.attack.toFixed(1)}s`} · {Math.round(inst.sustain * 100)}%
                 </span>
+              </div>
+
+              <div className="grid grid-cols-5 gap-0.5 mt-1">
+                {ADSR_SHAPES.map((s) => {
+                  const active =
+                    Math.abs(inst.attack - s.patch.attack) < 0.025 &&
+                    Math.abs(inst.sustain - s.patch.sustain) < 0.08;
+                  return (
+                    <button
+                      key={s.label}
+                      type="button"
+                      onClick={() => onUpdateInstrument(track.id, s.patch)}
+                      className="py-0.5 rounded border text-[9px] font-medium cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: active ? `color-mix(in srgb, ${accent} 18%, var(--bg-sunken))` : 'var(--bg-sunken)',
+                        borderColor: active ? accent : 'var(--border-subtle)',
+                        color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                      }}
+                    >
+                      {s.label}
+                    </button>
+                  );
+                })}
               </div>
 
               <div
                 className="rounded-md border px-1 py-0.5 my-1"
                 style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)' }}
               >
-                <svg width="100%" height={36} viewBox="0 0 156 36" preserveAspectRatio="none">
+                <svg width="100%" height={32} viewBox="0 0 156 36" preserveAspectRatio="none">
                   <line x1={0} y1={18} x2={156} y2={18} stroke="var(--border-subtle)" strokeWidth={0.75} strokeDasharray="2 3" />
                   {adsr && (
                     <>
@@ -462,7 +685,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   min={0.002}
                   max={1.2}
                   step={0.005}
-                  size={36}
+                  size={34}
                   defaultValue={0.01}
                   color={accent}
                   formatValue={(v) => (v < 0.1 ? `${Math.round(v * 1000)}ms` : `${v.toFixed(2)}s`)}
@@ -477,7 +700,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   min={0.02}
                   max={1.5}
                   step={0.01}
-                  size={36}
+                  size={34}
                   defaultValue={0.28}
                   color={accent}
                   formatValue={(v) => `${v.toFixed(2)}s`}
@@ -492,7 +715,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   min={0}
                   max={1}
                   step={0.01}
-                  size={36}
+                  size={34}
                   defaultValue={0.45}
                   color={accent}
                   formatValue={(v) => `${Math.round(v * 100)}%`}
@@ -507,7 +730,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   min={0.02}
                   max={2.4}
                   step={0.02}
-                  size={36}
+                  size={34}
                   defaultValue={0.4}
                   color={accent}
                   formatValue={(v) => `${v.toFixed(2)}s`}
@@ -519,26 +742,53 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
               </div>
             </div>
 
-            {/* Module 3: Filter & Character with Live Response Curve */}
+            {/* Module 3: Filter & Character with Live Response Curve & Drive */}
             <div
-              className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 w-[206px] overflow-hidden"
+              className="relative flex flex-col justify-between p-2 rounded-lg border shrink-0 w-[252px] overflow-hidden"
               style={cardStyle}
             >
               <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: accent, opacity: 0.7 }} />
-              <div className="flex items-center justify-between">
-                <span className="text-[10.5px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
-                  Filter & Tone
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[10px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
+                  Filter &amp; Drive
                 </span>
-                <span className="font-mono text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-                  LP12
+                <span className="font-mono tabular-nums text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                  LP12 · {inst.cutoff >= 1000 ? `${(inst.cutoff / 1000).toFixed(1)}k` : `${Math.round(inst.cutoff)}Hz`}
                 </span>
+              </div>
+
+              <div className="grid grid-cols-4 gap-0.5 mt-1">
+                {FILTER_CHARACTERS.map((fc) => {
+                  const active = Math.abs(inst.cutoff - fc.cutoff) < 250 && Math.abs(inst.resonance - fc.resonance) < 0.8;
+                  return (
+                    <button
+                      key={fc.label}
+                      type="button"
+                      onClick={() =>
+                        onUpdateInstrument(track.id, {
+                          cutoff: fc.cutoff,
+                          resonance: fc.resonance,
+                          drive: fc.drive,
+                        })
+                      }
+                      className="py-0.5 rounded border text-[9px] font-medium cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: active ? `color-mix(in srgb, ${accent} 18%, var(--bg-sunken))` : 'var(--bg-sunken)',
+                        borderColor: active ? accent : 'var(--border-subtle)',
+                        color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                      }}
+                    >
+                      {fc.label}
+                    </button>
+                  );
+                })}
               </div>
 
               <div
                 className="rounded-md border px-1 py-0.5 my-1"
                 style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)' }}
               >
-                <svg width="100%" height={36} viewBox="0 0 128 36" preserveAspectRatio="none">
+                <svg width="100%" height={32} viewBox="0 0 128 36" preserveAspectRatio="none">
                   <line x1={0} y1={18} x2={128} y2={18} stroke="var(--border-subtle)" strokeWidth={0.75} strokeDasharray="2 3" />
                   {filterCurve && (
                     <>
@@ -549,14 +799,14 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                 </svg>
               </div>
 
-              <div className="flex items-center justify-around gap-1">
+              <div className="flex items-center justify-between gap-1">
                 <Knob
                   label="Cutoff"
                   value={inst.cutoff}
                   min={180}
                   max={10000}
                   step={40}
-                  size={36}
+                  size={34}
                   defaultValue={2400}
                   color={accent}
                   formatValue={(v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`)}
@@ -571,7 +821,7 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   min={0.5}
                   max={10}
                   step={0.1}
-                  size={36}
+                  size={34}
                   defaultValue={1.4}
                   color={accent}
                   formatValue={(v) => v.toFixed(1)}
@@ -581,12 +831,27 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                   onAddAutomation={handleTrackAuto}
                 />
                 <Knob
+                  label="Drive"
+                  value={inst.drive}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  size={34}
+                  defaultValue={0.1}
+                  color={accent}
+                  formatValue={(v) => `${Math.round(v * 100)}%`}
+                  onChange={(drive) => onUpdateInstrument(track.id, { drive })}
+                  automationParam="inst.drive"
+                  hasAutomation={automatedParams.has('inst.drive')}
+                  onAddAutomation={handleTrackAuto}
+                />
+                <Knob
                   label={inst.kind === 'electric-piano' ? 'Tine' : inst.kind === 'bass-synth' ? 'Sub' : 'Detune'}
                   value={inst.kind === 'poly-synth' || inst.kind === 'warm-pad' ? inst.detune : inst.tone}
                   min={0}
                   max={inst.kind === 'poly-synth' || inst.kind === 'warm-pad' ? 30 : 1}
                   step={inst.kind === 'poly-synth' || inst.kind === 'warm-pad' ? 1 : 0.01}
-                  size={36}
+                  size={34}
                   defaultValue={inst.kind === 'poly-synth' || inst.kind === 'warm-pad' ? 10 : 0.5}
                   color={accent}
                   formatValue={(v) =>
@@ -617,12 +882,12 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
           style={cardStyle}
         >
           <div className="flex items-center justify-between">
-            <span className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
+            <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.08em]" style={{ color: 'var(--text-secondary)' }}>
               <Activity size={11} style={{ color: accent }} />
               <span>Scope</span>
             </span>
-            <span className="font-mono text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-              Live
+            <span className="font-mono tabular-nums text-[9px]" style={{ color: 'var(--text-muted)' }}>
+              Drive {Math.round(inst.drive * 100)}%
             </span>
           </div>
           <div
@@ -640,11 +905,10 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                 stroke={accent}
                 strokeWidth={1.9}
                 strokeLinecap="round"
-                style={{ filter: `drop-shadow(0 0 4px ${accent}55)` }}
               />
             </svg>
           </div>
-          <div className="flex items-center justify-between text-[9.5px] font-mono" style={{ color: 'var(--text-muted)' }}>
+          <div className="flex items-center justify-between text-[9px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
             <span>{inst.kind === 'drum-kit' ? 'Percussion' : inst.waveform.toUpperCase()}</span>
             <span>{activeNotes.size > 0 ? `${activeNotes.size} active` : 'Ready'}</span>
           </div>
@@ -691,53 +955,88 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
           </div>
         ) : (
           <>
-            {/* Compact Octave Control Module */}
+            {/* Compact Octave, Chord & Hold Play Tools */}
             <div
-              className="flex flex-col items-center justify-center gap-1 shrink-0 w-[68px] h-full rounded-md border"
+              className="flex flex-col justify-between gap-1 shrink-0 w-[138px] h-full rounded-md border px-1.5 py-1"
               style={{
                 backgroundColor: 'var(--bg-sunken)',
                 borderColor: 'var(--border-subtle)',
               }}
             >
-              <span className="text-[9px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                Oct
-              </span>
-              <div className="flex items-center gap-1">
+              <div className="flex items-center justify-between gap-1">
+                <div className="flex items-center gap-0.5">
+                  <button
+                    onClick={() => onOctaveChange(Math.max(1, octave - 1))}
+                    className="p-0.5 rounded border hover:bg-[var(--bg-hover)] cursor-pointer"
+                    style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                    aria-label="Octave down"
+                  >
+                    <ChevronLeft size={10} />
+                  </button>
+                  <span className="font-mono tabular-nums text-[10px] font-bold w-6 text-center" style={{ color: 'var(--text-primary)' }}>
+                    C{octave}
+                  </span>
+                  <button
+                    onClick={() => onOctaveChange(Math.min(6, octave + 1))}
+                    className="p-0.5 rounded border hover:bg-[var(--bg-hover)] cursor-pointer"
+                    style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                    aria-label="Octave up"
+                  >
+                    <ChevronRight size={10} />
+                  </button>
+                </div>
+
                 <button
-                  onClick={() => onOctaveChange(Math.max(1, octave - 1))}
-                  className="p-0.5 rounded border hover:bg-[var(--bg-hover)] cursor-pointer"
-                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
-                  aria-label="Octave down"
+                  type="button"
+                  onClick={() => {
+                    if (holdEnabled) {
+                      releaseLatchedNotes();
+                      setHoldEnabled(false);
+                    } else {
+                      setHoldEnabled(true);
+                    }
+                  }}
+                  className="flex items-center gap-1 px-1.5 py-0.5 rounded border text-[9px] font-semibold cursor-pointer transition-colors"
+                  style={{
+                    backgroundColor: holdEnabled ? `color-mix(in srgb, ${accent} 22%, var(--bg-elevated))` : 'var(--bg-elevated)',
+                    borderColor: holdEnabled ? accent : 'var(--border-strong)',
+                    color: holdEnabled ? accent : 'var(--text-muted)',
+                  }}
+                  title="Hold / latch played notes while tweaking knobs"
                 >
-                  <ChevronLeft size={11} />
-                </button>
-                <span className="font-mono text-[11px] font-bold w-3.5 text-center" style={{ color: 'var(--text-primary)' }}>
-                  {octave}
-                </span>
-                <button
-                  onClick={() => onOctaveChange(Math.min(6, octave + 1))}
-                  className="p-0.5 rounded border hover:bg-[var(--bg-hover)] cursor-pointer"
-                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
-                  aria-label="Octave up"
-                >
-                  <ChevronRight size={11} />
+                  <Lock size={8} />
+                  <span>Hold</span>
                 </button>
               </div>
-              <span className="font-mono text-[8.5px]" style={{ color: 'var(--text-muted)' }}>
-                Keys A–L
-              </span>
+
+              <div className="grid grid-cols-6 gap-0.5">
+                {CHORD_MODES.map((m) => {
+                  const active = chordMode === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setChordMode(m.id)}
+                      className="py-0.5 rounded border text-[8.5px] font-mono cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: active ? `color-mix(in srgb, ${accent} 20%, var(--bg-elevated))` : 'var(--bg-elevated)',
+                        borderColor: active ? accent : 'var(--border-subtle)',
+                        color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                      }}
+                      title={`Chord helper: ${m.label}`}
+                    >
+                      {m.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             {/* Tactile Piano Keys */}
             <div
               className="relative flex flex-1 h-full select-none rounded-md overflow-hidden border"
               style={{ borderColor: 'var(--border-strong)' }}
-              onPointerLeave={() => {
-                if (mouseDownPitch !== null) {
-                  onNoteOff(mouseDownPitch);
-                  setMouseDownPitch(null);
-                }
-              }}
+              onPointerLeave={releasePressedKeys}
             >
               {whiteNotes.map((pitch) => {
                 const isPressed = activeNotes.has(pitch);
@@ -748,13 +1047,9 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                     key={pitch}
                     onPointerDown={(e) => {
                       e.preventDefault();
-                      setMouseDownPitch(pitch);
-                      onNoteOn(pitch);
+                      pressKey(pitch);
                     }}
-                    onPointerUp={() => {
-                      onNoteOff(pitch);
-                      setMouseDownPitch(null);
-                    }}
+                    onPointerUp={releasePressedKeys}
                     className="flex-1 h-full rounded-b-[2px] border-r last:border-r-0 flex items-end justify-center pb-1.5 cursor-pointer transition-colors"
                     style={{
                       backgroundColor: isPressed ? accent : '#e9edf3',
@@ -786,13 +1081,11 @@ export const InstrumentPanel: React.FC<InstrumentPanelProps> = ({
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       e.preventDefault();
-                      setMouseDownPitch(pitch);
-                      onNoteOn(pitch);
+                      pressKey(pitch);
                     }}
                     onPointerUp={(e) => {
                       e.stopPropagation();
-                      onNoteOff(pitch);
-                      setMouseDownPitch(null);
+                      releasePressedKeys();
                     }}
                     className="absolute top-0 rounded-b-[3px] border z-10 flex items-end justify-center pb-1 cursor-pointer transition-colors"
                     style={{

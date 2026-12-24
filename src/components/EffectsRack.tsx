@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   Check,
+  ChevronLeft,
   ChevronRight,
   ExternalLink,
   Keyboard,
@@ -12,6 +13,7 @@ import {
   Plus,
   Power,
   RotateCcw,
+  Shuffle,
   Sliders,
   Trash2,
   Volume2,
@@ -52,6 +54,7 @@ interface EffectsRackProps {
   track: Track | null;
   master: MasterEffects;
   masterWaveform?: number[];
+  bpm?: number;
   octave?: number;
   activeNotes?: Set<number>;
   onOctaveChange?: (oct: number) => void;
@@ -138,6 +141,95 @@ const REVERB_PRESETS: { name: string; patch: Partial<ReverbEffect> }[] = [
   { name: 'Hall', patch: { presetName: 'Hall', decay: 3.8, preDelay: 38, size: 0.85, damping: 4600, lowCut: 120, earlyLevel: 0.35, width: 0.95, mix: 0.32 } },
   { name: 'Cathedral', patch: { presetName: 'Cathedral', decay: 5.4, preDelay: 55, size: 0.98, damping: 3800, lowCut: 180, earlyLevel: 0.28, width: 1.0, mix: 0.38 } },
 ];
+
+const DRIVE_PRESETS: { name: string; amount: number }[] = [
+  { name: 'Subtle', amount: 0.14 },
+  { name: 'Tape Warm', amount: 0.32 },
+  { name: 'Tube Grit', amount: 0.52 },
+  { name: 'Crunch', amount: 0.74 },
+  { name: 'Heavy', amount: 0.92 },
+];
+
+const COMP_PRESETS: { name: string; threshold: number; ratio: number; makeup: number }[] = [
+  { name: 'Gentle', threshold: -14, ratio: 2, makeup: 1 },
+  { name: 'Vocal Level', threshold: -20, ratio: 3.5, makeup: 3 },
+  { name: 'Drum Punch', threshold: -18, ratio: 4.5, makeup: 2.5 },
+  { name: 'Bus Glue', threshold: -12, ratio: 2.5, makeup: 1.5 },
+  { name: 'Smash', threshold: -30, ratio: 8, makeup: 6 },
+];
+
+const MASTER_COMP_PRESETS: { name: string; threshold: number; ratio: number }[] = [
+  { name: 'Transparent', threshold: -8, ratio: 2 },
+  { name: 'Bus Glue', threshold: -12, ratio: 2.5 },
+  { name: 'Broadcast', threshold: -16, ratio: 4 },
+  { name: 'Loud Master', threshold: -10, ratio: 8 },
+];
+
+const DELAY_SYNC_OPTIONS: { id: string; label: string; beats: number }[] = [
+  { id: '1/16', label: '1/16', beats: 0.25 },
+  { id: '1/8', label: '1/8', beats: 0.5 },
+  { id: '1/8d', label: '1/8D', beats: 0.75 },
+  { id: '1/4', label: '1/4', beats: 1 },
+  { id: '1/4d', label: '1/4D', beats: 1.5 },
+  { id: '1/2', label: '1/2', beats: 2 },
+];
+
+const DELAY_PRESETS: { name: string; time: number; feedback: number; mix: number }[] = [
+  { name: 'Slapback', time: 0.11, feedback: 0.16, mix: 0.24 },
+  { name: 'Short 1/8', time: 0.25, feedback: 0.3, mix: 0.22 },
+  { name: 'Quarter', time: 0.5, feedback: 0.34, mix: 0.24 },
+  { name: 'Dub Echo', time: 0.375, feedback: 0.62, mix: 0.36 },
+  { name: 'Ambient', time: 0.68, feedback: 0.52, mix: 0.34 },
+];
+
+const SLOT_SHORT_LABELS: Record<string, string> = {
+  eq: 'EQ',
+  drive: 'Drive',
+  compressor: 'Comp',
+  delay: 'Delay',
+  reverb: 'Reverb',
+  reverse: 'Reverse',
+};
+
+function computeSyncDelaySec(beats: number, bpm: number): number {
+  const safeBpm = Math.max(40, Math.min(240, bpm || 120));
+  const raw = (60 / safeBpm) * beats;
+  return Math.max(0.05, Math.min(1.0, Math.round(raw * 1000) / 1000));
+}
+
+function getMatchingDelaySync(timeSec: number, bpm: number): string | null {
+  for (const opt of DELAY_SYNC_OPTIONS) {
+    const target = computeSyncDelaySec(opt.beats, bpm);
+    if (Math.abs(timeSec - target) < 0.012) return opt.label;
+  }
+  return null;
+}
+
+function mutateInstrumentParams(inst: InstrumentParams): Partial<InstrumentParams> {
+  const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+  const jitter = (base: number, span: number, min: number, max: number) =>
+    clamp(base + (Math.random() * 2 - 1) * span, min, max);
+
+  if (inst.kind === 'drum-kit') {
+    return {
+      tone: Number(jitter(inst.tone, 0.25, 0.1, 0.95).toFixed(2)),
+      decay: Number(jitter(inst.decay, 0.18, 0.08, 0.72).toFixed(2)),
+      cutoff: Math.round(jitter(inst.cutoff, 2600, 1400, 12000) / 100) * 100,
+      drive: Number(jitter(inst.drive, 0.22, 0, 0.75).toFixed(2)),
+    };
+  }
+  return {
+    cutoff: Math.round(jitter(inst.cutoff, 1800, 260, 9200) / 40) * 40,
+    resonance: Number(jitter(inst.resonance, 2.2, 0.6, 8.2).toFixed(1)),
+    attack: Number(jitter(inst.attack, 0.09, 0.004, 0.85).toFixed(3)),
+    decay: Number(jitter(inst.decay, 0.24, 0.04, 1.3).toFixed(2)),
+    sustain: Number(jitter(inst.sustain, 0.28, 0.08, 0.95).toFixed(2)),
+    release: Number(jitter(inst.release, 0.35, 0.05, 1.9).toFixed(2)),
+    drive: Number(jitter(inst.drive, 0.18, 0, 0.7).toFixed(2)),
+    detune: Math.round(jitter(inst.detune, 8, 0, 28)),
+    tone: Number(jitter(inst.tone, 0.22, 0.1, 0.95).toFixed(2)),
+  };
+}
 
 const EQ_MIN_FREQ = 20;
 const EQ_MAX_FREQ = 20000;
@@ -1507,13 +1599,23 @@ const DriveCurveViz: React.FC<{ amount: number; color: string; enabled: boolean 
     const y = ((1 + k) * x) / (1 + k * Math.abs(x));
     pts.push(`${i === 0 ? 'M' : 'L'} ${(t * 116).toFixed(1)} ${(28 - y * 22).toFixed(1)}`);
   }
+  const curveLabel = amount < 0.25 ? 'Soft Clip' : amount < 0.5 ? 'Tape Sat' : amount < 0.78 ? 'Tube Drive' : 'Hard Sat';
   return (
-    <svg width="100%" height={68} viewBox="0 0 116 56" className="rounded-md border" style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', opacity: enabled ? 1 : 0.4 }}>
-      <line x1={0} y1={28} x2={116} y2={28} stroke="var(--border-subtle)" strokeWidth={0.8} strokeDasharray="2 3" />
-      <line x1={58} y1={0} x2={58} y2={56} stroke="var(--border-subtle)" strokeWidth={0.8} strokeDasharray="2 3" />
-      <line x1={0} y1={50} x2={116} y2={6} stroke="var(--border-strong)" strokeWidth={0.8} opacity={0.45} />
-      <path d={pts.join(' ')} fill="none" stroke={enabled ? color : 'var(--text-muted)'} strokeWidth={2} strokeLinecap="round" />
-    </svg>
+    <div
+      className="relative rounded-md border overflow-hidden"
+      style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', opacity: enabled ? 1 : 0.4 }}
+    >
+      <svg width="100%" height={68} viewBox="0 0 116 56" className="block">
+        <line x1={0} y1={28} x2={116} y2={28} stroke="var(--border-subtle)" strokeWidth={0.8} strokeDasharray="2 3" />
+        <line x1={58} y1={0} x2={58} y2={56} stroke="var(--border-subtle)" strokeWidth={0.8} strokeDasharray="2 3" />
+        <line x1={0} y1={50} x2={116} y2={6} stroke="var(--border-strong)" strokeWidth={0.8} opacity={0.45} />
+        <path d={pts.join(' ')} fill="none" stroke={enabled ? color : 'var(--text-muted)'} strokeWidth={2} strokeLinecap="round" />
+      </svg>
+      <div className="absolute top-1 inset-x-1.5 flex items-center justify-between text-[8.5px] font-mono tabular-nums pointer-events-none" style={{ color: 'var(--text-muted)' }}>
+        <span>{curveLabel}</span>
+        <span>{Math.round(amount * 100)}%</span>
+      </div>
+    </div>
   );
 };
 
@@ -1730,10 +1832,24 @@ const CompLiveViz: React.FC<{
 };
 
 // Delay tap visualizer
-const DelayTapsViz: React.FC<{ time: number; feedback: number; mix: number; color: string; enabled: boolean }> = ({ time, feedback, mix, color, enabled }) => {
+const DelayTapsViz: React.FC<{
+  time: number;
+  feedback: number;
+  mix: number;
+  color: string;
+  enabled: boolean;
+  syncLabel?: string | null;
+}> = ({ time, feedback, mix, color, enabled, syncLabel }) => {
   const bars = 7;
   return (
-    <div className="flex items-end justify-between gap-1 px-2.5 py-2 h-[68px] rounded-md border" style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', opacity: enabled ? 1 : 0.4 }}>
+    <div
+      className="relative flex items-end justify-between gap-1 px-2.5 pt-4 pb-1.5 h-[62px] rounded-md border"
+      style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', opacity: enabled ? 1 : 0.4 }}
+    >
+      <div className="absolute top-1 inset-x-2 flex items-center justify-between text-[8.5px] font-mono tabular-nums pointer-events-none" style={{ color: 'var(--text-muted)' }}>
+        <span>{syncLabel ? `Sync ${syncLabel}` : 'Free Time'}</span>
+        <span>{Math.round(time * 1000)} ms</span>
+      </div>
       {Array.from({ length: bars }).map((_, i) => {
         const hPct = i === 0 ? 100 : Math.max(8, Math.pow(feedback, i) * mix * 125);
         const spacing = Math.min(100, Math.round(time * 100));
@@ -1967,20 +2083,13 @@ const DetailedReverbModule: React.FC<DetailedReverbModuleProps> = ({
       <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: accentColor, opacity: reverb.enabled ? 0.9 : 0.15 }} />
 
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <span
-            className="w-2 h-2 rounded-full"
-            style={{
-              backgroundColor: reverb.enabled ? accentColor : 'var(--border-strong)',
-              boxShadow: reverb.enabled ? `0 0 8px ${accentColor}` : 'none',
-            }}
-          />
-          <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
             {title}
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1 shrink-0">
           <select
             value={reverb.presetName || 'Custom'}
             onChange={(e) => {
@@ -2010,6 +2119,16 @@ const DetailedReverbModule: React.FC<DetailedReverbModuleProps> = ({
             getCurrentData={() => ({ ...reverb })}
             onLoadData={(data, name) => onChange({ ...data, presetName: name })}
           />
+
+          <button
+            type="button"
+            onClick={() => onChange({ ...REVERB_PRESETS[0].patch, enabled: reverb.enabled })}
+            className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+            title={`Reset ${title} to Room default`}
+          >
+            <RotateCcw size={11} />
+          </button>
 
           <button
             onClick={() => onChange({ enabled: !reverb.enabled })}
@@ -2214,6 +2333,16 @@ const ReverseModule: React.FC<ReverseModuleProps> = ({
             getCurrentData={() => ({ ...reverse })}
             onLoadData={(data) => onChange({ ...data })}
           />
+
+          <button
+            type="button"
+            onClick={() => onChange({ ...createDefaultReverseEffect(), enabled: reverse.enabled })}
+            className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+            title="Reset Reverse FX"
+          >
+            <RotateCcw size={11} />
+          </button>
 
           <button
             onClick={() => onChange({ enabled: !reverse.enabled })}
@@ -2485,6 +2614,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
   track,
   master,
   masterWaveform = [],
+  bpm = 120,
   octave = 4,
   activeNotes = new Set(),
   onOctaveChange,
@@ -2509,6 +2639,10 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
 }) => {
   const activeTarget = target === 'master' || !track ? 'master' : 'track';
   const [showFullSynthView, setShowFullSynthView] = useState(false);
+  const [bypassSnapshots, setBypassSnapshots] = useState<Record<string, Record<string, boolean>>>({});
+  const [abSlotByTarget, setAbSlotByTarget] = useState<Record<string, 'A' | 'B'>>({});
+  const [abStore, setAbStore] = useState<Record<string, { A?: unknown; B?: unknown }>>({});
+  const addFxBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const automatedParams = React.useMemo(() => {
     const s = new Set<AutomationParamId>();
@@ -2646,6 +2780,155 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
     }
   };
 
+  const targetKey = activeTarget === 'master' ? '__master__' : track?.id ?? '__none__';
+  const activeAbSlot: 'A' | 'B' = abSlotByTarget[targetKey] ?? 'A';
+
+  const isChainAllBypassed = (() => {
+    if (activeTarget === 'master') {
+      return masterChain.length > 0 && masterChain.every((s) => !master[s].enabled);
+    }
+    if (!fx || trackChain.length === 0) return false;
+    return trackChain.every((s) => {
+      const mod = s === 'reverse' ? fx.reverse : fx[s];
+      return !mod?.enabled;
+    });
+  })();
+
+  const handleToggleBypassAll = () => {
+    if (activeTarget === 'master') {
+      if (masterChain.length === 0) return;
+      if (!isChainAllBypassed) {
+        const snap: Record<string, boolean> = {};
+        for (const s of masterChain) snap[s] = master[s].enabled;
+        setBypassSnapshots((prev) => ({ ...prev, [targetKey]: snap }));
+        const patch: Partial<MasterEffects> = {};
+        for (const s of masterChain) {
+          patch[s] = { ...master[s], enabled: false } as never;
+        }
+        onUpdateMasterEffects(patch);
+      } else {
+        const snap = bypassSnapshots[targetKey];
+        const patch: Partial<MasterEffects> = {};
+        for (const s of masterChain) {
+          const restore = snap ? (snap[s] ?? true) : true;
+          patch[s] = { ...master[s], enabled: restore } as never;
+        }
+        onUpdateMasterEffects(patch);
+      }
+      return;
+    }
+    if (!track || !fx || trackChain.length === 0) return;
+    if (!isChainAllBypassed) {
+      const snap: Record<string, boolean> = {};
+      for (const s of trackChain) {
+        const mod = s === 'reverse' ? fx.reverse ?? createDefaultReverseEffect() : fx[s];
+        snap[s] = mod.enabled;
+      }
+      setBypassSnapshots((prev) => ({ ...prev, [targetKey]: snap }));
+      const next: TrackEffects = { ...fx };
+      for (const s of trackChain) {
+        if (s === 'reverse') {
+          next.reverse = { ...(fx.reverse ?? createDefaultReverseEffect()), enabled: false };
+        } else {
+          next[s] = { ...fx[s], enabled: false } as never;
+        }
+      }
+      onUpdateTrackEffects(track.id, next);
+    } else {
+      const snap = bypassSnapshots[targetKey];
+      const next: TrackEffects = { ...fx };
+      for (const s of trackChain) {
+        const restore = snap ? (snap[s] ?? true) : true;
+        if (s === 'reverse') {
+          next.reverse = { ...(fx.reverse ?? createDefaultReverseEffect()), enabled: restore };
+        } else {
+          next[s] = { ...fx[s], enabled: restore } as never;
+        }
+      }
+      onUpdateTrackEffects(track.id, next);
+    }
+  };
+
+  const handleToggleAbCompare = () => {
+    const nextSlot: 'A' | 'B' = activeAbSlot === 'A' ? 'B' : 'A';
+    const currentSnapshot =
+      activeTarget === 'master'
+        ? JSON.parse(JSON.stringify(master))
+        : fx
+        ? JSON.parse(JSON.stringify(fx))
+        : null;
+    if (!currentSnapshot) return;
+
+    const existingForTarget = abStore[targetKey] ?? {};
+    const targetSnapshot = existingForTarget[nextSlot];
+    setAbStore((prev) => ({
+      ...prev,
+      [targetKey]: {
+        ...existingForTarget,
+        [activeAbSlot]: currentSnapshot,
+      },
+    }));
+    setAbSlotByTarget((prev) => ({ ...prev, [targetKey]: nextSlot }));
+
+    if (targetSnapshot) {
+      if (activeTarget === 'master') {
+        onUpdateMasterEffects({ ...(targetSnapshot as MasterEffects), volume: master.volume });
+      } else if (track) {
+        onUpdateTrackEffects(track.id, targetSnapshot as TrackEffects);
+      }
+      onNotify?.(`Switched FX snapshot to ${nextSlot}`);
+    } else {
+      onNotify?.(`Saved snapshot ${activeAbSlot} · editing ${nextSlot}`);
+    }
+  };
+
+  const moveChainSlot = (slot: string, dir: -1 | 1) => {
+    if (activeTarget === 'master') {
+      const idx = masterChain.indexOf(slot as MasterEffectSlotId);
+      const nextIdx = idx + dir;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= masterChain.length) return;
+      const next = [...masterChain];
+      const [moved] = next.splice(idx, 1);
+      next.splice(nextIdx, 0, moved);
+      onUpdateMasterEffects({ chain: next });
+    } else if (track && fx) {
+      const idx = trackChain.indexOf(slot as EffectSlotId);
+      const nextIdx = idx + dir;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= trackChain.length) return;
+      const next = [...trackChain];
+      const [moved] = next.splice(idx, 1);
+      next.splice(nextIdx, 0, moved);
+      onUpdateTrackEffects(track.id, { ...fx, chain: next });
+    }
+  };
+
+  const toggleSlotEnabled = (slot: string) => {
+    if (activeTarget === 'master') {
+      const ms = slot as MasterEffectSlotId;
+      onUpdateMasterEffects({ [ms]: { ...master[ms], enabled: !master[ms].enabled } } as Partial<MasterEffects>);
+    } else if (track && fx) {
+      const ts = slot as EffectSlotId;
+      if (ts === 'reverse') {
+        const rev = fx.reverse ?? createDefaultReverseEffect();
+        onUpdateTrackEffects(track.id, { ...fx, reverse: { ...rev, enabled: !rev.enabled } });
+      } else {
+        onUpdateTrackEffects(track.id, { ...fx, [ts]: { ...fx[ts], enabled: !fx[ts].enabled } });
+      }
+    }
+  };
+
+  const removeSlotById = (slot: string) => {
+    if (activeTarget === 'master') removeMasterFx(slot as MasterEffectSlotId);
+    else removeTrackFx(slot as EffectSlotId);
+  };
+
+  const isSlotEnabled = (slot: string): boolean => {
+    if (activeTarget === 'master') return Boolean(master[slot as MasterEffectSlotId]?.enabled);
+    if (!fx) return false;
+    if (slot === 'reverse') return Boolean(fx.reverse?.enabled);
+    return Boolean(fx[slot as Exclude<EffectSlotId, 'reverse'>]?.enabled);
+  };
+
   const renderToggle = (enabled: boolean, onToggle: () => void, label: string, color: string) => (
     <button
       onClick={onToggle}
@@ -2658,6 +2941,18 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
     >
       <Power size={10} />
       <span>{enabled ? 'On' : 'Off'}</span>
+    </button>
+  );
+
+  const renderResetBtn = (label: string, onReset: () => void) => (
+    <button
+      type="button"
+      onClick={onReset}
+      className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+      style={{ color: 'var(--text-muted)' }}
+      title={`Reset ${label}`}
+    >
+      <RotateCcw size={11} />
     </button>
   );
 
@@ -2694,10 +2989,11 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
       );
     }
     if (slot === 'drive') {
+      const activeDrivePreset = DRIVE_PRESETS.find((p) => Math.abs(p.amount - fx.drive.amount) < 0.03)?.name ?? 'Custom';
       return (
         <div
           key="drive"
-          className={`${cardClass} w-44`}
+          className={`${cardClass} w-[224px]`}
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: fx.drive.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
@@ -2705,10 +3001,29 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
         >
           <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: trackColor, opacity: fx.drive.enabled ? 0.9 : 0.15 }} />
           <div className="flex items-center justify-between gap-1">
-            <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+            <span className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
               Warm Drive
             </span>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
+              <select
+                value={activeDrivePreset}
+                onChange={(e) => {
+                  const found = DRIVE_PRESETS.find((p) => p.name === e.target.value);
+                  if (found) onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, amount: found.amount } });
+                }}
+                className="rounded border px-1 py-0.5 text-[9.5px] font-mono outline-none cursor-pointer"
+                style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                aria-label="Drive preset"
+              >
+                {DRIVE_PRESETS.map((p) => (
+                  <option key={p.name} value={p.name} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                    {p.name}
+                  </option>
+                ))}
+                <option value="Custom" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                  Custom
+                </option>
+              </select>
               <UserPresetButton
                 scope="effect"
                 category="drive"
@@ -2718,6 +3033,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                 getCurrentData={() => ({ ...fx.drive })}
                 onLoadData={(data) => onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, ...(data as Partial<typeof fx.drive>) } })}
               />
+              {renderResetBtn('Warm Drive', () => onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, amount: 0.2 } }))}
               {renderToggle(
                 fx.drive.enabled,
                 () => onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, enabled: !fx.drive.enabled } }),
@@ -2730,7 +3046,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
           <div className="my-1.5">
             <DriveCurveViz amount={fx.drive.amount} color={trackColor} enabled={fx.drive.enabled} />
           </div>
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2.5">
             <Knob
               label="Warmth"
               value={fx.drive.amount}
@@ -2747,36 +3063,47 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               hasAutomation={automatedParams.has('fx.drive.amount')}
               onAddAutomation={handleTrackAuto}
             />
-            <div className="flex flex-col gap-1 flex-1">
+            <div className="grid grid-cols-2 gap-1 flex-1">
               {[
-                { label: 'Soft', amt: 0.18 },
-                { label: 'Tape', amt: 0.45 },
-                { label: 'Crunch', amt: 0.8 },
-              ].map((p) => (
-                <button
-                  key={p.label}
-                  disabled={!fx.drive.enabled}
-                  onClick={() => onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, amount: p.amt } })}
-                  className="py-0.5 rounded border text-[9.5px] font-mono cursor-pointer disabled:opacity-40 hover:bg-[var(--bg-hover)]"
-                  style={{
-                    backgroundColor: Math.abs(fx.drive.amount - p.amt) < 0.08 ? `color-mix(in srgb, ${trackColor} 18%, var(--bg-sunken))` : 'var(--bg-sunken)',
-                    borderColor: Math.abs(fx.drive.amount - p.amt) < 0.08 ? trackColor : 'var(--border-subtle)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  {p.label}
-                </button>
-              ))}
+                { label: 'Soft', amt: 0.14 },
+                { label: 'Tape', amt: 0.36 },
+                { label: 'Tube', amt: 0.58 },
+                { label: 'Crunch', amt: 0.82 },
+              ].map((p) => {
+                const selected = Math.abs(fx.drive.amount - p.amt) < 0.08;
+                return (
+                  <button
+                    key={p.label}
+                    type="button"
+                    disabled={!fx.drive.enabled}
+                    onClick={() => onUpdateTrackEffects(track.id, { ...fx, drive: { ...fx.drive, amount: p.amt } })}
+                    className="py-1 rounded border text-[9.5px] font-medium cursor-pointer disabled:opacity-40 hover:bg-[var(--bg-hover)] transition-colors"
+                    style={{
+                      backgroundColor: selected ? `color-mix(in srgb, ${trackColor} 18%, var(--bg-sunken))` : 'var(--bg-sunken)',
+                      borderColor: selected ? trackColor : 'var(--border-subtle)',
+                      color: selected ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
       );
     }
     if (slot === 'compressor') {
+      const activeCompPreset =
+        COMP_PRESETS.find(
+          (p) =>
+            Math.abs(p.threshold - fx.compressor.threshold) < 1 &&
+            Math.abs(p.ratio - fx.compressor.ratio) < 0.3
+        )?.name ?? 'Custom';
       return (
         <div
           key="compressor"
-          className={`${cardClass} w-[272px]`}
+          className={`${cardClass} w-[294px]`}
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: fx.compressor.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
@@ -2784,10 +3111,34 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
         >
           <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: trackColor, opacity: fx.compressor.enabled ? 0.9 : 0.15 }} />
           <div className="flex items-center justify-between gap-1">
-            <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+            <span className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
               Compressor
             </span>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
+              <select
+                value={activeCompPreset}
+                onChange={(e) => {
+                  const found = COMP_PRESETS.find((p) => p.name === e.target.value);
+                  if (found) {
+                    onUpdateTrackEffects(track.id, {
+                      ...fx,
+                      compressor: { ...fx.compressor, threshold: found.threshold, ratio: found.ratio, makeup: found.makeup },
+                    });
+                  }
+                }}
+                className="rounded border px-1 py-0.5 text-[9.5px] font-mono outline-none cursor-pointer"
+                style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                aria-label="Compressor preset"
+              >
+                {COMP_PRESETS.map((p) => (
+                  <option key={p.name} value={p.name} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                    {p.name}
+                  </option>
+                ))}
+                <option value="Custom" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                  Custom
+                </option>
+              </select>
               <UserPresetButton
                 scope="effect"
                 category="compressor"
@@ -2797,6 +3148,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                 getCurrentData={() => ({ ...fx.compressor })}
                 onLoadData={(data) => onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, ...(data as Partial<typeof fx.compressor>) } })}
               />
+              {renderResetBtn('Compressor', () =>
+                onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, threshold: -18, ratio: 3, makeup: 2 } })
+              )}
               {renderToggle(
                 fx.compressor.enabled,
                 () => onUpdateTrackEffects(track.id, { ...fx, compressor: { ...fx.compressor, enabled: !fx.compressor.enabled } }),
@@ -2870,10 +3224,15 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
       );
     }
     if (slot === 'delay') {
+      const matchedSync = getMatchingDelaySync(fx.delay.time, bpm);
+      const activeDelayPreset =
+        DELAY_PRESETS.find(
+          (p) => Math.abs(p.time - fx.delay.time) < 0.02 && Math.abs(p.feedback - fx.delay.feedback) < 0.04
+        )?.name ?? 'Custom';
       return (
         <div
           key="delay"
-          className={`${cardClass} w-60`}
+          className={`${cardClass} w-[292px]`}
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: fx.delay.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
@@ -2881,10 +3240,34 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
         >
           <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: trackColor, opacity: fx.delay.enabled ? 0.9 : 0.15 }} />
           <div className="flex items-center justify-between gap-1">
-            <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+            <span className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
               Echo Delay
             </span>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
+              <select
+                value={activeDelayPreset}
+                onChange={(e) => {
+                  const found = DELAY_PRESETS.find((p) => p.name === e.target.value);
+                  if (found) {
+                    onUpdateTrackEffects(track.id, {
+                      ...fx,
+                      delay: { ...fx.delay, time: found.time, feedback: found.feedback, mix: found.mix },
+                    });
+                  }
+                }}
+                className="rounded border px-1 py-0.5 text-[9.5px] font-mono outline-none cursor-pointer"
+                style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                aria-label="Delay preset"
+              >
+                {DELAY_PRESETS.map((p) => (
+                  <option key={p.name} value={p.name} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                    {p.name}
+                  </option>
+                ))}
+                <option value="Custom" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                  Custom
+                </option>
+              </select>
               <UserPresetButton
                 scope="effect"
                 category="delay"
@@ -2894,6 +3277,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                 getCurrentData={() => ({ ...fx.delay })}
                 onLoadData={(data) => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, ...(data as Partial<typeof fx.delay>) } })}
               />
+              {renderResetBtn('Echo Delay', () =>
+                onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, time: 0.375, feedback: 0.32, mix: 0.2 } })
+              )}
               {renderToggle(
                 fx.delay.enabled,
                 () => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, enabled: !fx.delay.enabled } }),
@@ -2903,8 +3289,38 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               {renderRemoveBtn('Echo Delay', () => removeTrackFx('delay'))}
             </div>
           </div>
-          <div className="my-1.5">
-            <DelayTapsViz time={fx.delay.time} feedback={fx.delay.feedback} mix={fx.delay.mix} color={trackColor} enabled={fx.delay.enabled} />
+          <div className="my-1">
+            <DelayTapsViz
+              time={fx.delay.time}
+              feedback={fx.delay.feedback}
+              mix={fx.delay.mix}
+              color={trackColor}
+              enabled={fx.delay.enabled}
+              syncLabel={matchedSync}
+            />
+          </div>
+          <div className="grid grid-cols-6 gap-0.5 mb-1">
+            {DELAY_SYNC_OPTIONS.map((opt) => {
+              const targetSec = computeSyncDelaySec(opt.beats, bpm);
+              const active = matchedSync === opt.label;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={!fx.delay.enabled}
+                  onClick={() => onUpdateTrackEffects(track.id, { ...fx, delay: { ...fx.delay, time: targetSec } })}
+                  className="py-0.5 rounded border text-[9px] font-mono tabular-nums cursor-pointer disabled:opacity-40 hover:bg-[var(--bg-hover)] transition-colors"
+                  style={{
+                    backgroundColor: active ? `color-mix(in srgb, ${trackColor} 20%, var(--bg-sunken))` : 'var(--bg-sunken)',
+                    borderColor: active ? trackColor : 'var(--border-subtle)',
+                    color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                  }}
+                  title={`Sync to ${opt.label} at ${Math.round(bpm)} BPM (${Math.round(targetSec * 1000)}ms)`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
           </div>
           <div className="flex items-center justify-around">
             <Knob
@@ -2913,7 +3329,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               min={0.05}
               max={1.0}
               step={0.01}
-              size={34}
+              size={32}
               defaultValue={0.375}
               disabled={!fx.delay.enabled}
               color={trackColor}
@@ -2929,7 +3345,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               min={0}
               max={0.82}
               step={0.01}
-              size={34}
+              size={32}
               defaultValue={0.32}
               disabled={!fx.delay.enabled}
               color={trackColor}
@@ -2945,7 +3361,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               min={0}
               max={0.9}
               step={0.01}
-              size={34}
+              size={32}
               defaultValue={0.2}
               disabled={!fx.delay.enabled}
               color={trackColor}
@@ -3010,10 +3426,16 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
       );
     }
     if (slot === 'compressor') {
+      const activeMasterPreset =
+        MASTER_COMP_PRESETS.find(
+          (p) =>
+            Math.abs(p.threshold - master.compressor.threshold) < 1 &&
+            Math.abs(p.ratio - master.compressor.ratio) < 0.3
+        )?.name ?? 'Custom';
       return (
         <div
           key="compressor"
-          className={`${cardClass} w-[272px]`}
+          className={`${cardClass} w-[294px]`}
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: master.compressor.enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
@@ -3021,10 +3443,33 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
         >
           <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: 'var(--accent)', opacity: master.compressor.enabled ? 0.9 : 0.15 }} />
           <div className="flex items-center justify-between gap-1">
-            <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+            <span className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
               Limiter / Glue
             </span>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
+              <select
+                value={activeMasterPreset}
+                onChange={(e) => {
+                  const found = MASTER_COMP_PRESETS.find((p) => p.name === e.target.value);
+                  if (found) {
+                    onUpdateMasterEffects({
+                      compressor: { ...master.compressor, threshold: found.threshold, ratio: found.ratio },
+                    });
+                  }
+                }}
+                className="rounded border px-1 py-0.5 text-[9.5px] font-mono outline-none cursor-pointer"
+                style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                aria-label="Master limiter preset"
+              >
+                {MASTER_COMP_PRESETS.map((p) => (
+                  <option key={p.name} value={p.name} style={{ backgroundColor: 'var(--bg-surface)' }}>
+                    {p.name}
+                  </option>
+                ))}
+                <option value="Custom" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                  Custom
+                </option>
+              </select>
               <UserPresetButton
                 scope="effect"
                 category="compressor"
@@ -3034,6 +3479,9 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                 getCurrentData={() => ({ ...master.compressor })}
                 onLoadData={(data) => onUpdateMasterEffects({ compressor: { ...master.compressor, ...(data as Partial<typeof master.compressor>) } })}
               />
+              {renderResetBtn('Limiter / Glue', () =>
+                onUpdateMasterEffects({ compressor: { ...master.compressor, threshold: -12, ratio: 2.5 } })
+              )}
               {renderToggle(
                 master.compressor.enabled,
                 () => onUpdateMasterEffects({ compressor: { ...master.compressor, enabled: !master.compressor.enabled } }),
@@ -3103,10 +3551,10 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
     <div className="flex flex-col h-full overflow-hidden">
       {/* Header strip */}
       <div
-        className="flex items-center justify-between gap-2 px-3 h-8 shrink-0 border-b text-[11px] overflow-hidden"
+        className="flex items-center justify-between gap-2 px-3 h-9 shrink-0 border-b text-[11px] overflow-hidden"
         style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
       >
-        <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
+        <div className="flex items-center gap-2 min-w-0 flex-1 overflow-x-auto no-scrollbar">
           <div
             className="flex items-center p-0.5 rounded border shrink-0"
             style={{ backgroundColor: 'var(--bg-sunken)', borderColor: 'var(--border-subtle)' }}
@@ -3133,11 +3581,12 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               Master Bus
             </button>
           </div>
+
           {showFullSynthView && hasBuiltinInstrumentCard ? (
             <button
               type="button"
               onClick={() => setShowFullSynthView(false)}
-              className="flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-semibold cursor-pointer hover:bg-[var(--bg-hover)] whitespace-nowrap"
+              className="flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-semibold cursor-pointer hover:bg-[var(--bg-hover)] whitespace-nowrap shrink-0"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--accent)',
@@ -3145,16 +3594,137 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               }}
             >
               <ArrowLeft size={11} />
-              <span>Back to Plug-ins Chain</span>
+              <span>Back to FX Chain</span>
             </button>
+          ) : activeChainIds.length > 0 ? (
+            <div className="flex items-center gap-1 min-w-0 shrink-0 pl-1 border-l" style={{ borderColor: 'var(--border-subtle)' }}>
+              {activeChainIds.map((slot, idx) => {
+                const enabled = isSlotEnabled(slot);
+                const label = SLOT_SHORT_LABELS[slot] ?? slot;
+                return (
+                  <div
+                    key={slot}
+                    className="flex items-center gap-0.5 rounded border px-1 py-0.5 shrink-0"
+                    style={{
+                      backgroundColor: enabled ? 'var(--bg-surface)' : 'var(--bg-sunken)',
+                      borderColor: enabled ? 'var(--border-strong)' : 'var(--border-subtle)',
+                      opacity: enabled ? 1 : 0.65,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleSlotEnabled(slot)}
+                      className="flex items-center gap-1 px-1 text-[10px] font-medium cursor-pointer"
+                      style={{ color: enabled ? 'var(--text-primary)' : 'var(--text-muted)' }}
+                      title={`${enabled ? 'Bypass' : 'Enable'} ${label}`}
+                    >
+                      <Power size={9} style={{ color: enabled ? (activeTarget === 'master' ? 'var(--accent)' : trackColor) : 'var(--text-muted)' }} />
+                      <span>{label}</span>
+                    </button>
+                    {activeChainIds.length > 1 && (
+                      <div className="flex items-center">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => moveChainSlot(slot, -1)}
+                          className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-25"
+                          style={{ color: 'var(--text-muted)' }}
+                          title="Move left in rack"
+                        >
+                          <ChevronLeft size={9} />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === activeChainIds.length - 1}
+                          onClick={() => moveChainSlot(slot, 1)}
+                          className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-25"
+                          style={{ color: 'var(--text-muted)' }}
+                          title="Move right in rack"
+                        >
+                          <ChevronRight size={9} />
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => removeSlotById(slot)}
+                      className="p-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                      style={{ color: 'var(--text-muted)' }}
+                      title={`Remove ${label}`}
+                    >
+                      <X size={9} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           ) : (
             <span className="hidden md:inline truncate min-w-0" style={{ color: 'var(--text-muted)' }}>
-              · Drag plug-ins from Side bar or right-click empty space to add · Double-click EQ for Big Mode
+              {Math.round(bpm)} BPM · Add a plug-in to shape this {activeTarget === 'master' ? 'bus' : 'track'}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
+          {!showFullSynthView && (
+            <>
+              <button
+                ref={addFxBtnRef}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const x = Math.min(window.innerWidth - 224, Math.max(8, rect.left));
+                  const y = Math.min(window.innerHeight - 250, Math.max(8, rect.bottom + 4));
+                  setCtxMenu({ x, y });
+                }}
+                className="flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-semibold hover:bg-[var(--bg-hover)] cursor-pointer whitespace-nowrap"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-primary)',
+                }}
+                title="Add built-in FX plug-in"
+              >
+                <Plus size={11} style={{ color: activeTarget === 'master' ? 'var(--accent)' : trackColor }} />
+                <span>Add FX</span>
+              </button>
+
+              {activeChainIds.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleToggleBypassAll}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer whitespace-nowrap"
+                    style={{
+                      backgroundColor: isChainAllBypassed ? 'color-mix(in srgb, #e09f3e 16%, var(--bg-surface))' : 'var(--bg-surface)',
+                      borderColor: isChainAllBypassed ? '#e09f3e' : 'var(--border-subtle)',
+                      color: isChainAllBypassed ? '#e09f3e' : 'var(--text-secondary)',
+                    }}
+                    title="Bypass or re-enable all FX in this chain"
+                  >
+                    <Power size={10} />
+                    <span>{isChainAllBypassed ? 'Bypassed' : 'Bypass All'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleAbCompare}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-mono font-semibold hover:bg-[var(--bg-hover)] cursor-pointer whitespace-nowrap"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: activeAbSlot === 'B' ? 'var(--accent)' : 'var(--border-subtle)',
+                      color: activeAbSlot === 'B' ? 'var(--accent)' : 'var(--text-secondary)',
+                    }}
+                    title="Compare A/B FX chain snapshots"
+                  >
+                    <span>A/B: {activeAbSlot}</span>
+                  </button>
+                </>
+              )}
+            </>
+          )}
+
           {hasBuiltinInstrumentCard && !showFullSynthView && (
             <button
               type="button"
@@ -3168,17 +3738,18 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
               title="Open full synth ADSR curves & playable keyboard"
             >
               <Maximize2 size={10} style={{ color: trackColor }} />
-              <span>Full Synth &amp; Keys</span>
+              <span>Synth &amp; Keys</span>
             </button>
           )}
           {currentChainLength > 0 && !showFullSynthView && (
             <button
               onClick={handleClearChain}
-              className="flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 whitespace-nowrap"
-              style={{ color: 'var(--text-secondary)' }}
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer shrink-0 whitespace-nowrap"
+              style={{ color: 'var(--text-muted)' }}
+              title="Clear all plug-ins on this chain"
             >
-              <RotateCcw size={11} />
-              <span>Clear Plug-ins</span>
+              <Trash2 size={11} />
+              <span className="hidden sm:inline">Clear</span>
             </button>
           )}
         </div>
@@ -3606,9 +4177,16 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                   {(() => {
                     const inst = track.instrument;
                     const kindPresets = INSTRUMENT_PRESETS[inst.kind] || [];
+                    const defaultPreset = kindPresets.find((p) => p.presetName === inst.presetName) ?? kindPresets[0];
+                    const quickWaves: { id: InstrumentParams['waveform']; label: string }[] = [
+                      { id: 'sawtooth', label: 'Saw' },
+                      { id: 'square', label: 'Sqr' },
+                      { id: 'triangle', label: 'Tri' },
+                      { id: 'sine', label: 'Sin' },
+                    ];
                     return (
                       <div
-                        className="relative flex flex-col justify-between p-2.5 rounded-lg border shrink-0 w-[288px] overflow-hidden"
+                        className="relative flex flex-col justify-between p-2.5 rounded-lg border shrink-0 w-[312px] overflow-hidden"
                         style={{
                           backgroundColor: 'var(--bg-surface)',
                           borderColor: 'var(--border-strong)',
@@ -3617,20 +4195,75 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                         <div className="absolute inset-x-0 top-0 h-[2px]" style={{ backgroundColor: trackColor, opacity: 0.9 }} />
                         <div className="flex items-center justify-between gap-1.5">
                           <div className="flex items-center gap-1.5 min-w-0">
-                            <span
-                              className="px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold uppercase shrink-0"
-                              style={{
-                                backgroundColor: `color-mix(in srgb, ${trackColor} 18%, transparent)`,
-                                color: trackColor,
-                              }}
-                            >
-                              {inst.kind === 'drum-kit' ? 'DRUMS' : 'SYNTH'}
-                            </span>
                             <span className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
                               {INSTRUMENT_LABELS[inst.kind]}
                             </span>
+                            <span className="text-[9.5px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
+                              · {inst.kind === 'drum-kit' ? 'Drums' : 'Synth'}
+                            </span>
                           </div>
-                          <div className="flex items-center gap-1 shrink-0">
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <UserPresetButton<InstrumentParams>
+                              scope="instrument"
+                              category={inst.kind}
+                              label="Save"
+                              accent={trackColor}
+                              compact
+                              getCurrentData={() => ({ ...inst })}
+                              onLoadData={(data, name) => {
+                                const nextPreset: InstrumentParams = {
+                                  ...inst,
+                                  ...data,
+                                  kind: inst.kind,
+                                  presetName: name,
+                                };
+                                onApplyPreset?.(track.id, nextPreset);
+                                audioEngine.previewNote(
+                                  { ...track, instrument: nextPreset },
+                                  inst.kind === 'drum-kit' ? 36 : 60,
+                                  0.82,
+                                  0.35
+                                );
+                              }}
+                              onNotify={onNotify}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const patch = mutateInstrumentParams(inst);
+                                onUpdateInstrument(track.id, patch);
+                                audioEngine.previewNote(
+                                  { ...track, instrument: { ...inst, ...patch } },
+                                  inst.kind === 'drum-kit' ? 36 : 60,
+                                  0.8,
+                                  0.32
+                                );
+                              }}
+                              className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                              style={{ color: 'var(--text-muted)' }}
+                              title="Subtle randomize"
+                            >
+                              <Shuffle size={11} />
+                            </button>
+                            {defaultPreset && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onApplyPreset?.(track.id, defaultPreset);
+                                  audioEngine.previewNote(
+                                    { ...track, instrument: defaultPreset },
+                                    inst.kind === 'drum-kit' ? 36 : 60,
+                                    0.8,
+                                    0.32
+                                  );
+                                }}
+                                className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                                style={{ color: 'var(--text-muted)' }}
+                                title="Reset to preset defaults"
+                              >
+                                <RotateCcw size={11} />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() =>
@@ -3641,12 +4274,11 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                                   0.35
                                 )
                               }
-                              className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer text-[9.5px] font-medium"
+                              className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
                               style={{ color: trackColor }}
-                              title="Audition instrument sound"
+                              title="Audition sound"
                             >
                               <Volume2 size={11} />
-                              <span>Test</span>
                             </button>
                             <button
                               type="button"
@@ -3717,7 +4349,30 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                           )}
                         </div>
 
-                        <div className="my-1.5">
+                        {inst.kind !== 'drum-kit' && (
+                          <div className="grid grid-cols-4 gap-1 mt-1">
+                            {quickWaves.map((w) => {
+                              const active = inst.waveform === w.id;
+                              return (
+                                <button
+                                  key={w.id}
+                                  type="button"
+                                  onClick={() => onUpdateInstrument(track.id, { waveform: w.id })}
+                                  className="py-0.5 rounded border text-[9px] font-mono cursor-pointer transition-colors"
+                                  style={{
+                                    backgroundColor: active ? `color-mix(in srgb, ${trackColor} 18%, var(--bg-sunken))` : 'var(--bg-sunken)',
+                                    borderColor: active ? trackColor : 'var(--border-subtle)',
+                                    color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                                  }}
+                                >
+                                  {w.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <div className="my-1">
                           <CompactInstrumentViz inst={inst} color={trackColor} />
                         </div>
 
@@ -3785,14 +4440,14 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                             />
                           </div>
                         ) : (
-                          <div className="flex items-center justify-around gap-1 pt-0.5">
+                          <div className="flex items-center justify-between gap-0.5 pt-0.5">
                             <Knob
                               label="Cutoff"
                               value={inst.cutoff}
                               min={180}
                               max={10000}
                               step={40}
-                              size={32}
+                              size={30}
                               defaultValue={2400}
                               color={trackColor}
                               formatValue={(v) => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`)}
@@ -3807,7 +4462,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                               min={0.5}
                               max={10}
                               step={0.1}
-                              size={32}
+                              size={30}
                               defaultValue={1.4}
                               color={trackColor}
                               formatValue={(v) => v.toFixed(1)}
@@ -3817,12 +4472,27 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                               onAddAutomation={handleTrackAuto}
                             />
                             <Knob
+                              label="Drive"
+                              value={inst.drive}
+                              min={0}
+                              max={1}
+                              step={0.01}
+                              size={30}
+                              defaultValue={0.1}
+                              color={trackColor}
+                              formatValue={(v) => `${Math.round(v * 100)}%`}
+                              onChange={(drive) => onUpdateInstrument(track.id, { drive })}
+                              automationParam="inst.drive"
+                              hasAutomation={automatedParams.has('inst.drive')}
+                              onAddAutomation={handleTrackAuto}
+                            />
+                            <Knob
                               label="Attack"
                               value={inst.attack}
                               min={0.002}
                               max={1.2}
                               step={0.005}
-                              size={32}
+                              size={30}
                               defaultValue={0.01}
                               color={trackColor}
                               formatValue={(v) => (v < 0.1 ? `${Math.round(v * 1000)}ms` : `${v.toFixed(2)}s`)}
@@ -3837,7 +4507,7 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
                               min={0.02}
                               max={2.4}
                               step={0.02}
-                              size={32}
+                              size={30}
                               defaultValue={0.4}
                               color={trackColor}
                               formatValue={(v) => `${v.toFixed(2)}s`}

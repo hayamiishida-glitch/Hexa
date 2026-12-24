@@ -21,8 +21,14 @@ import {
   Search,
   Radio,
   Activity,
+  ShieldAlert,
+  Info,
+  Upload,
+  VolumeX,
+  Save,
+  Bell,
 } from 'lucide-react';
-import { AccentId, DensityId, ThemeId, WorkspacePreferences } from '../types/daw';
+import { AccentId, DensityId, ProjectData, ThemeId, WorkspacePreferences } from '../types/daw';
 import { DEFAULT_PREFERENCES } from '../data/starterProject';
 import { audioEngine, AudioHardwareInfo } from '../audio/engine';
 import {
@@ -31,6 +37,16 @@ import {
   MidiNoteEvent,
   midiManager,
 } from '../utils/midiControllers';
+import {
+  CrashLogEntry,
+  RecoverySnapshot,
+  clearCrashLog,
+  clearRecoverySnapshot,
+  downloadProjectBackupJson,
+  getCrashLog,
+  loadRecoverySnapshot,
+  saveRecoverySnapshot,
+} from '../utils/crashRecovery';
 
 export type PrefTab =
   | 'general'
@@ -39,11 +55,14 @@ export type PrefTab =
   | 'plugins'
   | 'midi'
   | 'storage'
+  | 'recovery'
   | 'updates';
 
 interface CustomizeModalProps {
   prefs: WorkspacePreferences;
   initialTab?: PrefTab;
+  appVersion?: string;
+  project?: ProjectData | null;
   updateState?: HexaUpdateState | null;
   pluginsState?: HexaPluginsState | null;
   midiDevices?: DetectedMidiDevice[];
@@ -53,6 +72,10 @@ interface CustomizeModalProps {
   onDownloadUpdate?: () => void;
   onInstallUpdate?: () => void;
   onOpenReleasePage?: () => void;
+  onOpenAbout?: () => void;
+  onPanicAllNotesOff?: () => void;
+  onResetPreferences?: () => void;
+  onNotify?: (msg: string) => void;
   onUpdateConfig?: (cfg: {
     githubRepo?: string;
     autoCheck?: boolean;
@@ -119,6 +142,8 @@ function formatBytesMB(bytes: number): string {
 export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   prefs,
   initialTab = 'general',
+  appVersion,
+  project = null,
   updateState = null,
   pluginsState: propPluginsState = null,
   midiDevices: propMidiDevices = [],
@@ -128,6 +153,10 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   onDownloadUpdate,
   onInstallUpdate,
   onOpenReleasePage,
+  onOpenAbout,
+  onPanicAllNotesOff,
+  onResetPreferences,
+  onNotify,
   onUpdateConfig,
   onChange,
   onClose,
@@ -148,6 +177,12 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
   const [pluginSearch, setPluginSearch] = useState('');
   const [midiSearch, setMidiSearch] = useState('');
   const [localMidiDevices, setLocalMidiDevices] = useState<DetectedMidiDevice[]>(propMidiDevices);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
+  const [testToneBusy, setTestToneBusy] = useState(false);
+  const [recoverySnap, setRecoverySnap] = useState<RecoverySnapshot | null>(() => loadRecoverySnapshot());
+  const [crashLogs, setCrashLogs] = useState<CrashLogEntry[]>(() => getCrashLog());
+  const importPrefsInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const pluginsState = propPluginsState ?? localPluginsState;
   const setPlugins = useCallback(
@@ -181,6 +216,81 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
     if (tab !== 'plugins' || !window.hexaPlugins) return;
     window.hexaPlugins.getState().then(setPlugins).catch(() => {});
   }, [tab, setPlugins]);
+
+  useEffect(() => {
+    if (tab !== 'recovery') return;
+    setRecoverySnap(loadRecoverySnapshot());
+    setCrashLogs(getCrashLog());
+  }, [tab]);
+
+  const handlePlayTestTone = useCallback(() => {
+    if (testToneBusy) return;
+    setTestToneBusy(true);
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) {
+        setHwMessage('Audio output is unavailable in this environment.');
+        setTestToneBusy(false);
+        return;
+      }
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(440, ctx.currentTime);
+      gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.14, ctx.currentTime + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.58);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.6);
+      window.setTimeout(() => {
+        void ctx.close().catch(() => {});
+        setTestToneBusy(false);
+      }, 650);
+    } catch {
+      setHwMessage('Could not play test tone.');
+      setTestToneBusy(false);
+    }
+  }, [testToneBusy]);
+
+  const handleExportSettings = useCallback(() => {
+    try {
+      const blob = new Blob([JSON.stringify(prefs, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'hexa-preferences.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setSettingsMsg('Exported preferences to hexa-preferences.json.');
+      onNotify?.('Exported preferences JSON');
+    } catch {
+      setSettingsMsg('Failed to export preferences.');
+    }
+  }, [prefs, onNotify]);
+
+  const handleImportSettingsFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as Partial<WorkspacePreferences>;
+        if (!parsed || typeof parsed !== 'object') {
+          setSettingsMsg('Invalid preferences file.');
+          return;
+        }
+        onChange(parsed);
+        setSettingsMsg(`Imported preferences from ${file.name}.`);
+        onNotify?.('Imported preferences');
+      } catch {
+        setSettingsMsg('Could not parse JSON preferences file.');
+      }
+    },
+    [onChange, onNotify]
+  );
 
   useEffect(() => {
     if (tab !== 'midi') return;
@@ -238,21 +348,38 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl rounded-xl border shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
+        className="w-full max-w-4xl h-[82vh] max-h-[700px] rounded-xl border shadow-2xl overflow-hidden flex flex-col"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
         }}
         onClick={(e) => e.stopPropagation()}
       >
+        <input
+          ref={importPrefsInputRef}
+          type="file"
+          accept=".json,application/json"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleImportSettingsFile(f);
+            e.target.value = '';
+          }}
+        />
+
         {/* Header */}
         <div
-          className="flex items-center justify-between px-4 py-3 border-b shrink-0"
-          style={{ borderColor: 'var(--border-subtle)' }}
+          className="flex items-center justify-between px-5 py-3 border-b shrink-0"
+          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)' }}
         >
-          <h2 className="text-[14px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-            Preferences
-          </h2>
+          <div className="flex items-baseline gap-2.5 min-w-0">
+            <h2 className="text-[14px] font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+              Settings
+            </h2>
+            <span className="text-[11px] font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+              {tab}
+            </span>
+          </div>
           <button
             onClick={onClose}
             className="p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
@@ -263,54 +390,109 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
           </button>
         </div>
 
-        {/* Tabs */}
-        <div
-          className="flex items-center gap-1 px-3 pt-2.5 pb-2 border-b shrink-0 overflow-x-auto"
-          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
-        >
-          {(
-            [
-              { id: 'general', label: 'General', icon: Sliders },
-              { id: 'appearance', label: 'Appearance', icon: Palette },
-              { id: 'audio', label: 'Audio', icon: Volume2 },
-              { id: 'plugins', label: 'Plugins', icon: Puzzle },
-              { id: 'midi', label: 'MIDI', icon: Keyboard },
-              { id: 'storage', label: 'Storage', icon: HardDrive },
-              { id: 'updates', label: 'Updates', icon: Download },
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            const showDot =
-              item.id === 'updates' &&
-              (updateState?.status === 'available' || updateState?.status === 'downloaded');
-            return (
-              <button
-                key={item.id}
-                onClick={() => setTab(item.id)}
-                className="relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0"
-                style={{
-                  backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
-                  color: active ? 'var(--text-primary)' : 'var(--text-muted)',
-                  boxShadow: active ? 'inset 0 0 0 1px var(--border-strong)' : 'none',
-                }}
-              >
-                <Icon size={13} style={{ color: active ? 'var(--accent)' : undefined }} />
-                <span>{item.label}</span>
-                {showDot && (
-                  <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                    style={{ backgroundColor: 'var(--accent)' }}
-                    aria-label="Update available"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
+        {/* Two-Pane Body */}
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          {/* Left Category Rail */}
+          <aside
+            className="w-48 shrink-0 border-r flex flex-col justify-between p-2.5 overflow-y-auto"
+            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
+          >
+            <div className="space-y-4">
+              {(
+                [
+                  {
+                    group: 'Workspace',
+                    items: [
+                      { id: 'general', label: 'General', icon: Sliders },
+                      { id: 'appearance', label: 'Appearance', icon: Palette },
+                    ],
+                  },
+                  {
+                    group: 'Engine',
+                    items: [
+                      { id: 'audio', label: 'Audio', icon: Volume2 },
+                      { id: 'plugins', label: 'Plugins', icon: Puzzle },
+                      { id: 'midi', label: 'MIDI', icon: Keyboard },
+                    ],
+                  },
+                  {
+                    group: 'System',
+                    items: [
+                      { id: 'storage', label: 'Storage', icon: HardDrive },
+                      { id: 'recovery', label: 'Recovery', icon: ShieldAlert },
+                      { id: 'updates', label: 'Updates', icon: Download },
+                    ],
+                  },
+                ] as const
+              ).map((section) => (
+                <div key={section.group} className="space-y-0.5">
+                  <div
+                    className="px-2.5 pb-1 text-[9.5px] font-semibold uppercase tracking-[0.12em]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {section.group}
+                  </div>
+                  {section.items.map((item) => {
+                    const Icon = item.icon;
+                    const active = tab === item.id;
+                    const showDot =
+                      (item.id === 'updates' &&
+                        (updateState?.status === 'available' || updateState?.status === 'downloaded')) ||
+                      (item.id === 'recovery' && crashLogs.length > 0);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setTab(item.id)}
+                        className="relative flex items-center justify-between gap-2 w-full px-2.5 py-1.5 rounded-md text-[12px] font-medium cursor-pointer transition-colors text-left"
+                        style={{
+                          backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
+                          color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                          boxShadow: active ? 'inset 0 0 0 1px var(--border-strong)' : 'none',
+                        }}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <Icon size={13.5} style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }} />
+                          <span className="truncate">{item.label}</span>
+                        </span>
+                        {showDot && (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{ backgroundColor: item.id === 'recovery' ? '#e09f3e' : 'var(--accent)' }}
+                            aria-hidden="true"
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
 
-        {/* Content */}
-        <div className="p-4 space-y-5 overflow-y-auto flex-1">
+            {/* Bottom About Shortcut */}
+            <div className="pt-3 mt-3 border-t space-y-1" style={{ borderColor: 'var(--border-subtle)' }}>
+              {onOpenAbout && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenAbout();
+                  }}
+                  className="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-md text-[12px] font-medium hover:bg-[var(--bg-hover)] cursor-pointer text-left"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <Info size={13.5} style={{ color: 'var(--text-muted)' }} />
+                  <span>About HEXA</span>
+                </button>
+              )}
+              <div className="px-2.5 text-[10px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                HEXA {appVersion ? `v${appVersion}` : ''} · Qikoi
+              </div>
+            </div>
+          </aside>
+
+          {/* Content Pane */}
+          <div className="p-5 space-y-5 overflow-y-auto flex-1 min-w-0">
           {tab === 'general' && (
             <>
               {/* Track Behavior */}
@@ -488,6 +670,102 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                   Automatically saves your active project to your Hexa library without interrupting playback.
                 </p>
               </div>
+
+              {/* Metronome & Recording Count-In */}
+              <div className="space-y-2">
+                <div className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  Metronome & Count-In
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <label
+                    className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-md border cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: prefs.metronomeEnabled ? 'var(--accent)' : 'var(--border-subtle)',
+                    }}
+                  >
+                    <span className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                      Metronome Click
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(prefs.metronomeEnabled)}
+                      onChange={(e) => onChange({ metronomeEnabled: e.target.checked })}
+                      className="accent-[var(--accent)] w-4 h-4"
+                    />
+                  </label>
+                  <label
+                    className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-md border"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                      Count-In
+                    </span>
+                    <select
+                      aria-label="Recording Count-In Bars"
+                      value={prefs.countInBars ?? 0}
+                      onChange={(e) => onChange({ countInBars: Number(e.target.value) })}
+                      className="rounded border px-2 py-1 text-[11.5px] font-mono outline-none cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--bg-sunken)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <option value={0}>Off</option>
+                      <option value={1}>1 Bar</option>
+                      <option value={2}>2 Bars</option>
+                      <option value={4}>4 Bars</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              {/* Settings Backup & Transfer */}
+              <div
+                className="p-3.5 rounded-lg border space-y-2.5"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                  Preferences Backup
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleExportSettings}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <Download size={12} />
+                    <span>Export Settings (.json)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => importPrefsInputRef.current?.click()}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <Upload size={12} />
+                    <span>Import Settings (.json)</span>
+                  </button>
+                </div>
+                {settingsMsg && (
+                  <div className="text-[11px]" style={{ color: 'var(--accent)' }}>
+                    {settingsMsg}
+                  </div>
+                )}
+              </div>
             </>
           )}
 
@@ -561,23 +839,59 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
           {tab === 'audio' && (
             <div className="space-y-4">
               {/* Header action row */}
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                  Select your audio interface hardware and routing buses.
+                  Select your audio interface hardware, routing buses, and test output.
                 </div>
-                <button
-                  onClick={() => void refreshDevices(true)}
-                  disabled={hwLoading}
-                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50 shrink-0"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    borderColor: 'var(--border-strong)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <RefreshCw size={11} className={hwLoading ? 'animate-spin' : ''} />
-                  <span>{hwInfo?.hasLabels ? 'Refresh Devices' : 'Detect Hardware'}</span>
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handlePlayTestTone}
+                    disabled={testToneBusy}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                    title="Play a brief 440 Hz sine wave to test speakers or headphones"
+                  >
+                    <Bell size={11} style={{ color: 'var(--accent)' }} />
+                    <span>{testToneBusy ? 'Playing…' : 'Test Tone'}</span>
+                  </button>
+                  {onPanicAllNotesOff && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onPanicAllNotesOff();
+                        onNotify?.('Sent All Notes & Pedal Off');
+                      }}
+                      className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'rgba(224,106,90,0.45)',
+                        color: '#e06a5a',
+                      }}
+                      title="Stop all sounding notes and reset sustain pedal"
+                    >
+                      <VolumeX size={11} />
+                      <span>Panic Off</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => void refreshDevices(true)}
+                    disabled={hwLoading}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <RefreshCw size={11} className={hwLoading ? 'animate-spin' : ''} />
+                    <span>{hwInfo?.hasLabels ? 'Refresh Devices' : 'Detect Hardware'}</span>
+                  </button>
+                </div>
               </div>
 
               {hwMessage && (
@@ -1838,6 +2152,185 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
             </div>
           )}
 
+          {tab === 'recovery' && (
+            <div className="space-y-4">
+              {/* Toggle */}
+              <label
+                className="flex items-start justify-between gap-3 px-3.5 py-3 rounded-lg border cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: prefs.crashRecoveryEnabled !== false ? 'var(--accent)' : 'var(--border-subtle)',
+                }}
+              >
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    Crash Prevention & Session Recovery
+                  </div>
+                  <div className="text-[11px] mt-0.5 leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                    Automatically saves a recovery snapshot periodically and before an unexpected error or crash. Prompts you to restore on next launch.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.crashRecoveryEnabled !== false}
+                  onChange={(e) => onChange({ crashRecoveryEnabled: e.target.checked })}
+                  className="accent-[var(--accent)] mt-1 shrink-0 w-4 h-4"
+                />
+              </label>
+
+              {/* Current Recovery Snapshot */}
+              <div
+                className="p-3.5 rounded-lg border space-y-3"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    Latest Recovery Snapshot
+                  </div>
+                  {recoverySnap && (
+                    <span className="text-[10.5px] font-mono uppercase" style={{ color: 'var(--text-muted)' }}>
+                      {recoverySnap.reason}
+                    </span>
+                  )}
+                </div>
+
+                {recoverySnap ? (
+                  <div className="space-y-1 text-[12px]">
+                    <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {recoverySnap.projectName}
+                    </div>
+                    <div className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {recoverySnap.trackCount} track{recoverySnap.trackCount === 1 ? '' : 's'} · {recoverySnap.clipCount} clip{recoverySnap.clipCount === 1 ? '' : 's'} · Saved {new Date(recoverySnap.savedAt).toLocaleString()}
+                    </div>
+                    {recoverySnap.errorSummary && (
+                      <div className="text-[11px] font-mono" style={{ color: '#e09f3e' }}>
+                        Last error: {recoverySnap.errorSummary}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                    No recovery snapshot stored yet.
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {project && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ok = saveRecoverySnapshot(project, 'manual');
+                        if (ok) {
+                          setRecoverySnap(loadRecoverySnapshot());
+                          onNotify?.('Saved recovery snapshot');
+                        }
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                      style={{
+                        backgroundColor: 'var(--bg-surface)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <Save size={12} />
+                      <span>Save Snapshot Now</span>
+                    </button>
+                  )}
+                  {(recoverySnap?.project || project) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = recoverySnap?.project || project;
+                        if (target) downloadProjectBackupJson(target, 'backup');
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                      style={{
+                        backgroundColor: 'var(--bg-surface)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <Download size={12} />
+                      <span>Download Backup (.json)</span>
+                    </button>
+                  )}
+                  {recoverySnap && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearRecoverySnapshot();
+                        setRecoverySnap(null);
+                      }}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11.5px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+                      style={{
+                        backgroundColor: 'transparent',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-muted)',
+                      }}
+                    >
+                      <Trash2 size={12} />
+                      <span>Clear Snapshot</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Crash & Error Log */}
+              <div
+                className="p-3.5 rounded-lg border space-y-2.5"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      Error & Crash Log
+                    </span>
+                    <span className="text-[10.5px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {crashLogs.length}
+                    </span>
+                  </div>
+                  {crashLogs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearCrashLog();
+                        setCrashLogs([]);
+                      }}
+                      className="text-[11px] font-medium hover:underline cursor-pointer"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      Clear Log
+                    </button>
+                  )}
+                </div>
+
+                {crashLogs.length === 0 ? (
+                  <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                    No errors recorded. HEXA is running cleanly.
+                  </div>
+                ) : (
+                  <div className="max-h-48 overflow-y-auto divide-y rounded-md border" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sunken)' }}>
+                    {crashLogs.map((entry) => (
+                      <div key={entry.id} className="px-3 py-2 space-y-0.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                        <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono">
+                          <span className="uppercase" style={{ color: '#e09f3e' }}>
+                            {entry.source}
+                          </span>
+                          <span style={{ color: 'var(--text-muted)' }}>
+                            {new Date(entry.timestamp).toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="text-[11.5px] font-mono break-words" style={{ color: 'var(--text-primary)' }}>
+                          {entry.message}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {tab === 'updates' && (
             <div className="space-y-4">
               {!updateState ? (
@@ -2115,21 +2608,61 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
               )}
             </div>
           )}
+          </div>
         </div>
 
         {/* Footer */}
         <div
-          className="flex items-center justify-between px-4 py-3 border-t shrink-0"
+          className="flex items-center justify-between px-5 py-3 border-t shrink-0"
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
         >
-          <button
-            onClick={() => onChange(DEFAULT_PREFERENCES)}
-            className="flex items-center gap-1.5 text-[12px] font-medium hover:underline cursor-pointer"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            <RotateCcw size={12} />
-            <span>Reset defaults</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {confirmReset ? (
+              <>
+                <span className="text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                  Reset all settings?
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onResetPreferences) {
+                      onResetPreferences();
+                    } else {
+                      onChange(DEFAULT_PREFERENCES);
+                    }
+                    setConfirmReset(false);
+                    setSettingsMsg('Preferences reset to defaults.');
+                  }}
+                  className="px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer"
+                  style={{ backgroundColor: '#ef4b53', color: '#ffffff' }}
+                >
+                  Confirm Reset
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmReset(false)}
+                  className="px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmReset(true)}
+                className="flex items-center gap-1.5 text-[12px] font-medium hover:underline cursor-pointer"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <RotateCcw size={12} />
+                <span>Reset defaults</span>
+              </button>
+            )}
+          </div>
           <button
             onClick={onClose}
             className="px-4 py-1.5 rounded-md text-[12px] font-semibold cursor-pointer"

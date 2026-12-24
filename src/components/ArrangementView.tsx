@@ -59,6 +59,7 @@ import {
   detectChordsFromProjectMidi,
   formatPitchClass,
   getChordAtBeat,
+  identifyChordFromWeights,
   isPercussionClip,
   isPercussionTrack,
   mergeMidiAndAudioChords,
@@ -171,6 +172,8 @@ interface ArrangementViewProps {
   onMoveTrack?: (draggedTrackId: string, targetTrackId: string | null, position: 'before' | 'after' | 'into') => void;
   onRequestAddAutomation?: (trackId: string, param: AutomationParamId, currentNorm: number) => void;
   automationRevealRequest?: { trackId: string; param: AutomationParamId; nonce: number } | null;
+  liveChordNotes?: Set<number>;
+  sustainPedalDown?: boolean;
 }
 
 const RULER_HEIGHT = 28;
@@ -225,6 +228,8 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
   onMoveTrack,
   onRequestAddAutomation,
   automationRevealRequest,
+  liveChordNotes,
+  sustainPedalDown = false,
 }) => {
   const lastNonZeroSnapRef = useRef(prefs.snapBeats > 0 ? prefs.snapBeats : 0.25);
   if (prefs.snapBeats > 0) {
@@ -1136,6 +1141,28 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
     [detectedChords, playheadBeat]
   );
 
+  const liveChordMatch = React.useMemo(() => {
+    if (!liveChordNotes || liveChordNotes.size < 3) return null;
+    const weights = new Array<number>(12).fill(0);
+    let lowestPitch = Infinity;
+    liveChordNotes.forEach((pitch) => {
+      if (pitch < lowestPitch) lowestPitch = pitch;
+      const pc = ((Math.round(pitch) % 12) + 12) % 12;
+      weights[pc] += 1;
+    });
+    if (!Number.isFinite(lowestPitch)) return null;
+    const keyInfo = getKeyAtBeat(project, playheadBeat);
+    return identifyChordFromWeights(
+      weights,
+      ((Math.round(lowestPitch) % 12) + 12) % 12,
+      keyInfo.root,
+      keyInfo.scale,
+      3
+    );
+  }, [liveChordNotes, project, playheadBeat]);
+
+  const displayChord = liveChordMatch ?? activeChordAtPlayhead;
+
   const trackAtClientY = (clientY: number): Track | null => {
     const el = vScrollRef.current;
     if (!el || visibleTracks.length === 0) return null;
@@ -1689,23 +1716,37 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                   <span
                     className="font-mono font-semibold truncate"
                     style={{
-                      color: activeChordAtPlayhead
-                        ? activeChordAtPlayhead.inKey
-                          ? getKeyColor(activeChordAtPlayhead.root)
+                      color: displayChord
+                        ? displayChord.inKey
+                          ? getKeyColor(displayChord.root)
                           : '#e09f3e'
                         : 'var(--text-muted)',
                     }}
                     title={
-                      activeChordAtPlayhead
+                      liveChordMatch
+                        ? `Live Chord${sustainPedalDown ? ' (Sustained)' : ''}: ${liveChordMatch.symbol} — ${liveChordMatch.qualityLabel} (${liveChordMatch.romanNumeral})`
+                        : activeChordAtPlayhead
                         ? `Chord Identifier: ${activeChordAtPlayhead.symbol} — ${activeChordAtPlayhead.qualityLabel} (${activeChordAtPlayhead.romanNumeral})`
                         : 'Chord Identifier: play a full chord (3+ notes) to identify'
                     }
                   >
-                    {activeChordAtPlayhead ? activeChordAtPlayhead.symbol : 'Chord ID'}
+                    {displayChord ? displayChord.symbol : 'Chord ID'}
                   </span>
-                  {activeChordAtPlayhead && (
+                  {displayChord && (
                     <span className="font-mono text-[9px] shrink-0" style={{ color: 'var(--text-muted)' }}>
-                      {activeChordAtPlayhead.romanNumeral}
+                      {displayChord.romanNumeral}
+                    </span>
+                  )}
+                  {liveChordMatch && sustainPedalDown && (
+                    <span
+                      className="font-mono text-[8.5px] uppercase tracking-[0.04em] px-1 rounded shrink-0 border"
+                      style={{
+                        color: 'var(--accent)',
+                        borderColor: 'color-mix(in srgb, var(--accent) 45%, transparent)',
+                        backgroundColor: 'var(--accent-soft)',
+                      }}
+                    >
+                      Sus
                     </span>
                   )}
                 </div>
@@ -1760,10 +1801,31 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               >
                 {detectedChords.length === 0 ? (
                   <div
-                    className="absolute inset-y-0 left-2 flex items-center text-[9.5px] font-mono pointer-events-none"
-                    style={{ color: 'var(--text-muted)' }}
+                    className="absolute inset-y-0 left-2 flex items-center gap-2 text-[9.5px] font-mono pointer-events-none"
+                    style={{ color: liveChordMatch ? 'var(--text-primary)' : 'var(--text-muted)' }}
                   >
-                    Chord Identifier — play or record full chords (3+ notes) to display them here
+                    {liveChordMatch ? (
+                      <>
+                        <span
+                          className="font-semibold"
+                          style={{
+                            color: liveChordMatch.inKey ? getKeyColor(liveChordMatch.root) : '#e09f3e',
+                          }}
+                        >
+                          {liveChordMatch.symbol}
+                        </span>
+                        <span style={{ color: 'var(--text-secondary)' }}>
+                          {liveChordMatch.qualityLabel} · {liveChordMatch.romanNumeral}
+                        </span>
+                        <span style={{ color: sustainPedalDown ? 'var(--accent)' : 'var(--text-muted)' }}>
+                          {sustainPedalDown ? '· Sustain Pedal Hold' : '· Live'}
+                        </span>
+                      </>
+                    ) : (
+                      <span>
+                        Chord Identifier — play or record full chords (3+ notes) to display them here
+                      </span>
+                    )}
                   </div>
                 ) : (
                   detectedChords.map((chord) => {
@@ -2944,7 +3006,7 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                 const beat = Math.max(0, activeSnap > 0 ? snapValue(rawBeat, activeSnap) : rawBeat);
                 handleFileDropOnTarget(e, null, beat);
               }}
-              className="relative flex-1 min-w-0 overflow-hidden"
+              className="relative flex flex-col flex-1 min-w-0 overflow-hidden"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 cursor: isMiddlePanning ? 'grabbing' : undefined,
@@ -2952,14 +3014,15 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
             >
               <div
                 ref={lanesTrackRef}
-                className="relative will-change-transform"
+                className="relative flex flex-col flex-1 will-change-transform"
                 style={{
                   width: timelineWidth,
+                  minWidth: '100%',
                   transform: `translate3d(${-scrollLeftRef.current}px, 0, 0)`,
                 }}
               >
                 {/* Track Lanes */}
-                <div className="relative" style={{ minHeight: visibleTracks.length === 0 ? 220 : undefined }}>
+                <div className="relative flex-1" style={{ minHeight: visibleTracks.length === 0 ? 220 : undefined }}>
               {/* Background Vertical Grid Lines (follows active snap mode & visibility preference) */}
               {prefs.showWaveformGrid && (prefs.gridLineOpacity ?? 1) > 0 && (() => {
                 const barPx = beatsPerBar * pxPerBeat;
@@ -2998,19 +3061,6 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
                   />
                 );
               })()}
-
-              {visibleTracks.length === 0 && (
-                <div
-                  className="flex flex-col items-center justify-center h-44 border border-dashed rounded-lg m-6 text-center text-[var(--text-muted)] gap-2 select-none pointer-events-none"
-                  style={{ borderColor: 'var(--border-subtle)', width: Math.min(timelineWidth - 48, 560) }}
-                >
-                  <Music2 size={24} className="opacity-40" />
-                  <p className="text-xs font-medium text-[var(--text-secondary)]">Drop Audio or MIDI Files Here</p>
-                  <p className="text-[11px] opacity-75">
-                    Drop audio (.wav, .mp3) or MIDI (.mid) anywhere to automatically create a track
-                  </p>
-                </div>
-              )}
 
               {/* Lanes & Clips */}
               {visibleTracks.map((track) => {
@@ -3638,6 +3688,26 @@ export const ArrangementView: React.FC<ArrangementViewProps> = ({
               />
               </div>
               </div>
+
+              {visibleTracks.length === 0 && (
+                <div className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none select-none z-10">
+                  <div
+                    className="flex flex-col items-center justify-center px-10 py-8 border border-dashed rounded-xl text-center gap-2 max-w-[440px] w-full"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      borderColor: 'var(--border-strong)',
+                    }}
+                  >
+                    <Music2 size={22} className="opacity-65" style={{ color: 'var(--text-secondary)' }} />
+                    <p className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      Drop Audio or MIDI Files Here
+                    </p>
+                    <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                      Drop audio (.wav, .mp3) or MIDI (.mid) anywhere to automatically create a track
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

@@ -10,6 +10,11 @@ import {
   ArrowRight,
   Clock,
   X,
+  RefreshCw,
+  Download,
+  CheckCircle2,
+  AlertCircle,
+  Info,
 } from 'lucide-react';
 import { ProjectData } from '../types/daw';
 import { importDawProjectFile } from '../utils/dawproject';
@@ -20,6 +25,11 @@ interface StartupPageProps {
   appVersion: string;
   hasActiveProject?: boolean;
   activeProjectName?: string;
+  updateState?: HexaUpdateState | null;
+  onCheckUpdates?: () => void;
+  onDownloadUpdate?: () => void;
+  onInstallUpdate?: () => void;
+  onOpenAbout?: () => void;
   onReturnToActive?: () => void;
   onCreateBlank: () => void;
   onOpenStarter: () => void;
@@ -55,6 +65,11 @@ export const StartupPage: React.FC<StartupPageProps> = ({
   appVersion,
   hasActiveProject = false,
   activeProjectName,
+  updateState = null,
+  onCheckUpdates,
+  onDownloadUpdate,
+  onInstallUpdate,
+  onOpenAbout,
   onReturnToActive,
   onCreateBlank,
   onOpenStarter,
@@ -111,21 +126,89 @@ export const StartupPage: React.FC<StartupPageProps> = ({
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex items-center gap-3">
-          <img
-            src="./logo.png"
-            alt="Hexa Studio"
-            width={28}
-            height={28}
-            draggable={false}
-            className="w-7 h-7 rounded-[7px] object-cover shrink-0 border border-white/10"
-          />
-          <span className="text-[16px] font-bold tracking-tight">Hexa Studio</span>
+          <span className="text-[16px] font-bold tracking-[0.14em]" style={{ color: 'var(--text-primary)' }}>
+            HEXA
+          </span>
           <span className="font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
             v{appVersion}
           </span>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2">
+          {onCheckUpdates && (
+            <button
+              type="button"
+              onClick={() => {
+                if (updateState?.status === 'downloaded' && onInstallUpdate) {
+                  onInstallUpdate();
+                } else if (updateState?.status === 'available' && onDownloadUpdate) {
+                  onDownloadUpdate();
+                } else {
+                  onCheckUpdates();
+                }
+              }}
+              disabled={updateState?.status === 'checking' || updateState?.status === 'downloading'}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-[12px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-wait"
+              style={{
+                backgroundColor:
+                  updateState?.status === 'available' || updateState?.status === 'downloaded'
+                    ? 'var(--accent-soft)'
+                    : 'var(--bg-elevated)',
+                borderColor:
+                  updateState?.status === 'available' || updateState?.status === 'downloaded'
+                    ? 'var(--accent)'
+                    : 'var(--border-subtle)',
+                color:
+                  updateState?.status === 'available' || updateState?.status === 'downloaded'
+                    ? 'var(--accent)'
+                    : 'var(--text-secondary)',
+              }}
+              title="Check for HEXA updates"
+            >
+              {updateState?.status === 'checking' || updateState?.status === 'downloading' ? (
+                <RefreshCw size={13} className="animate-spin" />
+              ) : updateState?.status === 'available' || updateState?.status === 'downloaded' ? (
+                <Download size={13} />
+              ) : updateState?.status === 'not-available' ? (
+                <CheckCircle2 size={13} style={{ color: '#34b37e' }} />
+              ) : updateState?.status === 'error' ? (
+                <AlertCircle size={13} style={{ color: '#e06a5a' }} />
+              ) : (
+                <RefreshCw size={13} />
+              )}
+              <span>
+                {updateState?.status === 'checking'
+                  ? 'Checking…'
+                  : updateState?.status === 'downloading'
+                  ? `Downloading ${updateState.downloadPercent ?? 0}%`
+                  : updateState?.status === 'downloaded'
+                  ? `Install v${updateState.latestVersion || ''}`
+                  : updateState?.status === 'available'
+                  ? `Update to v${updateState.latestVersion || ''}`
+                  : updateState?.status === 'not-available'
+                  ? 'Up to date'
+                  : 'Check for Updates'}
+              </span>
+            </button>
+          )}
+
+          {onOpenAbout && (
+            <button
+              type="button"
+              onClick={onOpenAbout}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-[12px] font-medium cursor-pointer hover:bg-[var(--bg-hover)] whitespace-nowrap shrink-0"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+              title="About HEXA"
+            >
+              <Info size={13} />
+              <span>About</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onOpenStorageSettings}
@@ -137,7 +220,7 @@ export const StartupPage: React.FC<StartupPageProps> = ({
             }}
           >
             <Settings2 size={13} />
-            <span>Storage & Preferences</span>
+            <span>Preferences</span>
           </button>
 
           {hasActiveProject && onReturnToActive && (
@@ -273,6 +356,62 @@ export const StartupPage: React.FC<StartupPageProps> = ({
                 </button>
               )}
             </div>
+
+            {/* Inline Update Status Detail (when checked / available / error) */}
+            {updateState &&
+              (updateState.status === 'available' ||
+                updateState.status === 'downloaded' ||
+                updateState.status === 'error' ||
+                updateState.status === 'not-available') && (
+                <div
+                  className="pt-4 border-t flex items-start gap-2.5 text-[12px]"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  {updateState.status === 'error' ? (
+                    <AlertCircle size={14} className="shrink-0 mt-0.5" style={{ color: '#e06a5a' }} />
+                  ) : updateState.status === 'not-available' ? (
+                    <CheckCircle2 size={14} className="shrink-0 mt-0.5" style={{ color: '#34b37e' }} />
+                  ) : (
+                    <Download size={14} className="shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
+                  )}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {updateState.status === 'error'
+                        ? 'Update check failed'
+                        : updateState.status === 'not-available'
+                        ? `You’re on the latest version (v${updateState.currentVersion || appVersion})`
+                        : updateState.status === 'downloaded'
+                        ? `HEXA v${updateState.latestVersion || ''} is ready to install`
+                        : `HEXA v${updateState.latestVersion || ''} is available`}
+                    </div>
+                    {updateState.status === 'error' && updateState.error && (
+                      <div className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                        {updateState.error}
+                      </div>
+                    )}
+                    {updateState.status === 'available' && onDownloadUpdate && (
+                      <button
+                        type="button"
+                        onClick={onDownloadUpdate}
+                        className="text-[11.5px] font-semibold hover:underline cursor-pointer"
+                        style={{ color: 'var(--accent)' }}
+                      >
+                        Download update
+                      </button>
+                    )}
+                    {updateState.status === 'downloaded' && onInstallUpdate && (
+                      <button
+                        type="button"
+                        onClick={onInstallUpdate}
+                        className="text-[11.5px] font-semibold hover:underline cursor-pointer"
+                        style={{ color: 'var(--accent)' }}
+                      >
+                        Install & restart
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
           </div>
 
           {/* Right Column: Recent Projects List */}

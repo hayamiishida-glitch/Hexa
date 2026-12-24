@@ -383,6 +383,7 @@ export interface WorkspacePreferences {
   audioOutputChannels: number;
   followPlayhead: boolean;
   autoSaveIntervalMinutes: number; // 0 = off, otherwise interval in minutes (1, 5, 10, 15, 30)
+  crashRecoveryEnabled?: boolean;
 }
 
 export interface DrumLane {

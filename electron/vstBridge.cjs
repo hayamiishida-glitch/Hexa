@@ -1,8 +1,22 @@
 const { app } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const readline = require('readline');
+
+function boostProcessPriority(proc) {
+  if (!proc || !proc.pid || !os.setPriority) return;
+  try {
+    const prio =
+      os.constants?.priority?.PRIORITY_HIGH !== undefined
+        ? os.constants.priority.PRIORITY_HIGH
+        : -10;
+    os.setPriority(proc.pid, prio);
+  } catch {
+    // Ignore if OS restricts priority elevation
+  }
+}
 
 // ============================================================================
 // Binary Wire Protocol Constants (matches native/hexa-vst-bridge/hexa_vst_bridge.cpp)
@@ -173,6 +187,7 @@ class BinaryBridgeClient {
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
         });
+        boostProcessPriority(proc);
         this.proc = proc;
         this.rxBuffer = Buffer.alloc(0);
 
@@ -267,8 +282,8 @@ class BinaryBridgeClient {
       throw new Error(this.describeFailure('Plugin host process could not start'));
     }
     const reqId = this.nextReqId++;
-    const body = payloadBuf ? Buffer.from(payloadBuf) : Buffer.alloc(0);
-    const hdr = Buffer.alloc(HEADER_BYTES);
+    const body = Buffer.isBuffer(payloadBuf) ? payloadBuf : payloadBuf ? Buffer.from(payloadBuf) : Buffer.alloc(0);
+    const hdr = Buffer.allocUnsafe(HEADER_BYTES);
     hdr.writeUInt32LE(WIRE_MAGIC, 0);
     hdr.writeUInt16LE(msgType, 4);
     hdr.writeUInt16LE(0, 6);
@@ -444,6 +459,7 @@ class JuceHostClient {
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
         });
+        boostProcessPriority(proc);
         this.proc = proc;
         this.rl = readline.createInterface({ input: proc.stdout });
 
@@ -697,7 +713,7 @@ function createVstBridgeManager() {
 
       const format = detectFormat(filePath, opts.format);
       const sampleRate = Number(opts.sampleRate) || 48000;
-      const blockSize = Math.max(1024, Number(opts.blockSize) || 1024);
+      const blockSize = Math.max(64, Math.min(2048, Number(opts.blockSize) || 256));
 
       // Build ordered backend attempts:
       // - VST3 & AU prefer JUCE HexaNativeHost (full COM/Cocoa + native GUI + ASIO/WASAPI), fallback to hexa-vst-bridge

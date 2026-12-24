@@ -253,6 +253,9 @@ class DawAudioEngine {
   private nativeRoundTripLatencyMs = 0;
   private activeDriverName: string | undefined;
   private micMonitorGain: GainNode | null = null;
+  private micMonitorConnected = false;
+  private micMonitorEnabled = false;
+  private micMonitorDisconnectTimer: number | null = null;
   private micBuf = new Float32Array(new ArrayBuffer(1024 * 4));
   private mediaRecorder: MediaRecorder | null = null;
   private recordSessionId = 0;
@@ -1537,14 +1540,35 @@ class DawAudioEngine {
     this.onBeatUpdate?.(this.playheadBeat);
   }
 
+  private getActiveVstCompensationSec(): number {
+    if (!this.project || this.channels.size === 0) return 0;
+    const anySolo = this.project.tracks.some((tr) => tr.solo);
+    const sr = Math.max(8000, this.ctx?.sampleRate || this.preferredSampleRate);
+    const vstProfile = computeVstBridgeProfile(this.preferredBufferSize, this.safeMode);
+    const prefillSec = vstProfile.prefillFrames / sr;
+    let maxDelaySec = 0;
+    for (const track of this.project.tracks) {
+      if (track.muted || (anySolo && !track.solo)) continue;
+      const ch = this.channels.get(track.id);
+      if (!ch || !ch.vstInsert.isActive()) continue;
+      const measuredSec = Math.max(0, ch.vstInsert.getMeasuredLatencyMs() / 1000);
+      const trackLatencySec = prefillSec + measuredSec;
+      if (trackLatencySec > maxDelaySec) {
+        maxDelaySec = trackLatencySec;
+      }
+    }
+    return Math.max(0, Math.min(0.12, maxDelaySec));
+  }
+
   private scheduleWindow(ctx: AudioContext, startBeat: number, endBeat: number): void {
     if (!this.project) return;
     const bpm = this.project.bpm;
     const beatsPerBar = this.project.timeSignature[0];
     const anySolo = this.project.tracks.some((tr) => tr.solo);
     const baseAudioTime = ctx.currentTime;
+    const pdcSec = this.getActiveVstCompensationSec();
 
-    // Metronome click
+    // Metronome click (delayed by active 3rd-party VST bridge latency so it stays locked in time)
     if (this.metronomeEnabled && this.masterGain) {
       const firstBeatInt = Math.ceil(startBeat);
       const lastBeatInt = Math.floor(endBeat);
@@ -1555,7 +1579,7 @@ class DawAudioEngine {
           scheduleMetronomeClick(
             ctx,
             this.masterGain,
-            baseAudioTime + delaySec,
+            baseAudioTime + delaySec + pdcSec,
             b % beatsPerBar === 0
           );
         }
@@ -1565,6 +1589,7 @@ class DawAudioEngine {
     this.project.tracks.forEach((track) => {
       if (track.muted || (anySolo && !track.solo)) return;
       const ch = this.getOrCreateChannel(track);
+      const trackPdcSec = ch.vstInsert.isActive() ? 0 : pdcSec;
 
       track.clips.forEach((clip) => {
         if (clip.type === 'audio' && clip.audioId) {
@@ -1582,7 +1607,7 @@ class DawAudioEngine {
             g.gain.value = clip.gain ?? 1;
             src.connect(g);
             g.connect(ch.input);
-            src.start(baseAudioTime + delaySec, offsetSec, durSec);
+            src.start(baseAudioTime + delaySec + trackPdcSec, offsetSec, durSec);
             this.activeAudioSources.push(src);
           }
           return;
@@ -1634,7 +1659,11 @@ class DawAudioEngine {
                     };
               const ccTimer = window.setTimeout(() => {
                 if (!this.isPlaying) return;
-                window.hexaVst?.sendMidi(instId, [msg]).catch(() => {});
+                if (ch.vstInsert.isActive()) {
+                  ch.vstInsert.enqueueMidi([msg]);
+                } else {
+                  window.hexaVst?.sendMidi(instId, [msg]).catch(() => {});
+                }
               }, delayMs);
               this.scheduledVstMidiTimers.push(ccTimer);
             }
@@ -1658,10 +1687,20 @@ class DawAudioEngine {
 
               const onTimer = window.setTimeout(() => {
                 if (!this.isPlaying) return;
-                window.hexaVst?.sendMidi(instId, [{ deltaFrames: 0, status: 0x90, data1: pitch, data2: vel }]).catch(() => {});
+                const ev = { deltaFrames: 0, status: 0x90, data1: pitch, data2: vel };
+                if (ch.vstInsert.isActive()) {
+                  ch.vstInsert.enqueueMidi([ev]);
+                } else {
+                  window.hexaVst?.sendMidi(instId, [ev]).catch(() => {});
+                }
               }, delayMs);
               const offTimer = window.setTimeout(() => {
-                window.hexaVst?.sendMidi(instId, [{ deltaFrames: 0, status: 0x80, data1: pitch, data2: 0 }]).catch(() => {});
+                const ev = { deltaFrames: 0, status: 0x80, data1: pitch, data2: 0 };
+                if (ch.vstInsert.isActive()) {
+                  ch.vstInsert.enqueueMidi([ev]);
+                } else {
+                  window.hexaVst?.sendMidi(instId, [ev]).catch(() => {});
+                }
               }, delayMs + durMs);
               this.scheduledVstMidiTimers.push(onTimer, offTimer);
             } else {
@@ -1671,7 +1710,7 @@ class DawAudioEngine {
                 this.getEffectiveInstrumentAtBeat(track, absStart),
                 note.pitch,
                 note.velocity,
-                baseAudioTime + delaySec,
+                baseAudioTime + delaySec + trackPdcSec,
                 durSec,
                 this.buildNoteExpressionModulation(clip, note.startBeat, maxDurBeats, bpm)
               );
@@ -1762,9 +1801,12 @@ class DawAudioEngine {
     const vstSession = this.vstSessions.get(track.id);
     if (track.vstPlugin?.enabled && track.vstPlugin.isInstrument && vstSession?.instanceId && window.hexaVst) {
       const vel = Math.max(1, Math.min(127, Math.round(velocity * 127)));
-      window.hexaVst.sendMidi(vstSession.instanceId, [
-        { deltaFrames: 0, status: 0x90, data1: Math.max(0, Math.min(127, Math.round(pitch))), data2: vel },
-      ]).catch(() => {});
+      const ev = { deltaFrames: 0, status: 0x90, data1: Math.max(0, Math.min(127, Math.round(pitch))), data2: vel };
+      if (ch.vstInsert.isActive()) {
+        ch.vstInsert.enqueueMidi([ev]);
+      } else {
+        window.hexaVst.sendMidi(vstSession.instanceId, [ev]).catch(() => {});
+      }
       return;
     }
 
@@ -1782,9 +1824,13 @@ class DawAudioEngine {
     const vstSession = this.vstSessions.get(trackId);
     const track = this.project?.tracks.find((t) => t.id === trackId);
     if (track?.vstPlugin?.enabled && track.vstPlugin.isInstrument && vstSession?.instanceId && window.hexaVst) {
-      window.hexaVst.sendMidi(vstSession.instanceId, [
-        { deltaFrames: 0, status: 0x80, data1: Math.max(0, Math.min(127, Math.round(pitch))), data2: 0 },
-      ]).catch(() => {});
+      const ev = { deltaFrames: 0, status: 0x80, data1: Math.max(0, Math.min(127, Math.round(pitch))), data2: 0 };
+      const ch = this.channels.get(trackId);
+      if (ch?.vstInsert.isActive()) {
+        ch.vstInsert.enqueueMidi([ev]);
+      } else {
+        window.hexaVst.sendMidi(vstSession.instanceId, [ev]).catch(() => {});
+      }
       return;
     }
 
@@ -1805,14 +1851,18 @@ class DawAudioEngine {
     const track = this.project?.tracks.find((t) => t.id === trackId);
     const vstSession = this.vstSessions.get(trackId);
     if (track?.vstPlugin?.enabled && track.vstPlugin.isInstrument && vstSession?.instanceId && window.hexaVst) {
-      window.hexaVst.sendMidi(vstSession.instanceId, [
-        {
-          deltaFrames: 0,
-          status: 0xb0,
-          data1: Math.max(0, Math.min(127, Math.round(ccNumber))),
-          data2: Math.max(0, Math.min(127, Math.round(value * 127))),
-        },
-      ]).catch(() => {});
+      const ev = {
+        deltaFrames: 0,
+        status: 0xb0,
+        data1: Math.max(0, Math.min(127, Math.round(ccNumber))),
+        data2: Math.max(0, Math.min(127, Math.round(value * 127))),
+      };
+      const ch = this.channels.get(trackId);
+      if (ch?.vstInsert.isActive()) {
+        ch.vstInsert.enqueueMidi([ev]);
+      } else {
+        window.hexaVst.sendMidi(vstSession.instanceId, [ev]).catch(() => {});
+      }
     }
 
     if (ccNumber === 64) {
@@ -1841,9 +1891,19 @@ class DawAudioEngine {
     if (track.vstPlugin?.enabled && track.vstPlugin.isInstrument && vstSession?.instanceId && window.hexaVst) {
       const p = Math.max(0, Math.min(127, Math.round(pitch)));
       const vel = Math.max(1, Math.min(127, Math.round(velocity * 127)));
-      window.hexaVst.sendMidi(vstSession.instanceId, [{ deltaFrames: 0, status: 0x90, data1: p, data2: vel }]).catch(() => {});
+      const onEv = { deltaFrames: 0, status: 0x90, data1: p, data2: vel };
+      if (ch.vstInsert.isActive()) {
+        ch.vstInsert.enqueueMidi([onEv]);
+      } else {
+        window.hexaVst.sendMidi(vstSession.instanceId, [onEv]).catch(() => {});
+      }
       window.setTimeout(() => {
-        window.hexaVst?.sendMidi(vstSession.instanceId, [{ deltaFrames: 0, status: 0x80, data1: p, data2: 0 }]).catch(() => {});
+        const offEv = { deltaFrames: 0, status: 0x80, data1: p, data2: 0 };
+        if (ch.vstInsert.isActive()) {
+          ch.vstInsert.enqueueMidi([offEv]);
+        } else {
+          window.hexaVst?.sendMidi(vstSession.instanceId, [offEv]).catch(() => {});
+        }
       }, Math.max(50, Math.round(durationSec * 1000)));
       return;
     }
@@ -2193,7 +2253,15 @@ class DawAudioEngine {
     const sr = Math.max(8000, sampleRate || 48000);
     const bs = Math.max(32, Math.min(4096, bufferSize || 256));
     const vstProfile = computeVstBridgeProfile(bs, safeMode);
-    const vstMs = Math.round(((vstProfile.prefillFrames / sr) * 1000) * 10) / 10;
+    const prefillMs = (vstProfile.prefillFrames / sr) * 1000;
+    let maxMeasuredVstMs = 0;
+    this.channels.forEach((ch) => {
+      if (ch.vstInsert.isActive()) {
+        const measured = ch.vstInsert.getMeasuredLatencyMs();
+        if (measured > maxMeasuredVstMs) maxMeasuredVstMs = measured;
+      }
+    });
+    const vstMs = Math.round(Math.max(prefillMs, maxMeasuredVstMs) * 10) / 10;
 
     let baseMs = 0;
     let outputMs = 0;
@@ -2469,6 +2537,10 @@ class DawAudioEngine {
   }
 
   private releaseMicStream(): void {
+    if (this.micMonitorDisconnectTimer !== null) {
+      window.clearTimeout(this.micMonitorDisconnectTimer);
+      this.micMonitorDisconnectTimer = null;
+    }
     if (this.micStream) {
       try {
         this.micStream.getTracks().forEach((t) => t.stop());
@@ -2480,6 +2552,14 @@ class DawAudioEngine {
       this.micSource?.disconnect();
     } catch {
       // ignore
+    }
+    if (this.micMonitorConnected) {
+      try {
+        this.micMonitorGain?.disconnect();
+      } catch {
+        // ignore
+      }
+      this.micMonitorConnected = false;
     }
     this.micSource = null;
     this.micStream = null;
@@ -2496,17 +2576,23 @@ class DawAudioEngine {
     try {
       const ctx = this.ensureContext();
       const targetLatencySec = Math.max(
-        0.002,
-        Math.min(0.1, this.preferredBufferSize / Math.max(8000, this.preferredSampleRate))
+        0.001,
+        Math.min(0.02, this.preferredBufferSize / Math.max(8000, this.preferredSampleRate))
       );
-      const baseAudio: MediaTrackConstraints & { latency?: ConstrainDouble } = {
+      const baseAudio = {
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false,
-        latency: { ideal: targetLatencySec },
+        googEchoCancellation: false,
+        googAutoGainControl: false,
+        googNoiseSuppression: false,
+        googHighpassFilter: false,
+        googTypingNoiseDetection: false,
+        googAudioMirroring: false,
+        latency: { ideal: targetLatencySec, min: 0.001, max: 0.02 },
         sampleRate: { ideal: this.preferredSampleRate },
         channelCount: { ideal: Math.max(1, Math.min(8, this.preferredInputChannels)) },
-      };
+      } as MediaTrackConstraints;
       const constraints: MediaTrackConstraints =
         this.selectedInputDeviceId && this.selectedInputDeviceId !== 'default'
           ? { ...baseAudio, deviceId: { exact: this.selectedInputDeviceId } }
@@ -2537,10 +2623,13 @@ class DawAudioEngine {
       this.micAnalyser.smoothingTimeConstant = 0;
       this.micMonitorGain = ctx.createGain();
       this.micMonitorGain.gain.value = 0;
+      this.micMonitorConnected = false;
 
       this.micSource.connect(this.micAnalyser);
       this.micSource.connect(this.micMonitorGain);
-      this.micMonitorGain.connect(ctx.destination);
+      if (this.micMonitorEnabled) {
+        this.setMonitor(true);
+      }
       return true;
     } catch {
       return false;
@@ -2548,8 +2637,41 @@ class DawAudioEngine {
   }
 
   public setMonitor(enabled: boolean): void {
-    if (this.micMonitorGain && this.ctx) {
-      this.micMonitorGain.gain.setTargetAtTime(enabled ? 0.65 : 0, this.ctx.currentTime, 0.02);
+    this.micMonitorEnabled = enabled;
+    if (this.micMonitorDisconnectTimer !== null) {
+      window.clearTimeout(this.micMonitorDisconnectTimer);
+      this.micMonitorDisconnectTimer = null;
+    }
+    if (!this.micMonitorGain || !this.ctx) return;
+
+    if (enabled) {
+      if (this.ctx.state === 'suspended') {
+        void this.ctx.resume().catch(() => {});
+      }
+      if (!this.micMonitorConnected) {
+        try {
+          this.micMonitorGain.connect(this.ctx.destination);
+          this.micMonitorConnected = true;
+        } catch {
+          // ignore
+        }
+      }
+      this.micMonitorGain.gain.setTargetAtTime(0.65, this.ctx.currentTime, 0.004);
+    } else {
+      this.micMonitorGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.004);
+      if (this.micMonitorConnected) {
+        this.micMonitorDisconnectTimer = window.setTimeout(() => {
+          this.micMonitorDisconnectTimer = null;
+          if (!this.micMonitorEnabled && this.micMonitorConnected) {
+            try {
+              this.micMonitorGain?.disconnect();
+            } catch {
+              // ignore
+            }
+            this.micMonitorConnected = false;
+          }
+        }, 30);
+      }
     }
   }
 

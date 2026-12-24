@@ -331,4 +331,5 @@ export const DEFAULT_PREFERENCES: WorkspacePreferences = {
   audioOutputChannels: 2,
   followPlayhead: true,
   autoSaveIntervalMinutes: 5,
+  crashRecoveryEnabled: true,
 };
